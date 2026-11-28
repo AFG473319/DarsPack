@@ -356,6 +356,7 @@ STRINGS = {
         "pkg_cancelled": "عملیات لغو شد.",
         "pkg_empty": "این بسته فایلی برای وارد کردن ندارد.",
         "lock_open_failed": "باز کردن پوشه‌ی کتابخانه ممکن نشد: {path}",
+        "library_open_failed_msg": "کتابخانه در «{path}» باز نشد ({err}). پایگاه داده ممکن است خراب یا قفل شده باشد؛ فایل‌هایت دست‌نخورده مانده‌اند و برنامه بسته می‌شود. با راهنمای بازگردانی پشتیبان می‌توانی داده‌ها را برگردانی.",
     },
     "en": {
         "app_title": "DarsPack",
@@ -701,6 +702,7 @@ STRINGS = {
         "pkg_cancelled": "Operation cancelled.",
         "pkg_empty": "This package contains no files to import.",
         "lock_open_failed": "Could not open the library folder: {path}",
+        "library_open_failed_msg": "The library at \"{path}\" could not be opened ({err}). The database may be corrupt or locked; your files are untouched and the app now closes. Use the backup restore guide to recover your data.",
     },
 }
 

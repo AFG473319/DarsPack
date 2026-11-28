@@ -1842,7 +1842,9 @@ class SettingsDialog(QDialog):
         self.font_size.setSuffix(" pt")
         try:
             _font_size = int(settings.get("font_size", 10))
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
+            # OverflowError: json turns 1e400 into float("inf") and
+            # int(inf) raises it (same gap as sanitize_settings in app.py)
             _font_size = 10  # damaged value (H5): fall back, don't crash
         self.font_size.setValue(max(8, min(18, _font_size)))
 
