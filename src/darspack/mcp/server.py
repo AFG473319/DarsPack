@@ -798,7 +798,11 @@ class DarsPackMcpServer:
                     "id": msg_id,
                     "error": {"code": -32602, "message": "Invalid params"},
                 }
-            if tool_name not in self.tools:
+            # A non-str name (a client bug sending {"name": ["x"]}) would
+            # raise TypeError on the dict membership below — OUTSIDE every
+            # per-tool guard — and kill the whole server process, i.e.
+            # the agent connection. Validate the type first.
+            if not isinstance(tool_name, str) or tool_name not in self.tools:
                 return {
                     "jsonrpc": "2.0",
                     "id": msg_id,
@@ -961,6 +965,14 @@ def _write_json_line(payload: dict) -> None:
 
 def run_stdio_server(library_path: Path | str | None = None) -> None:
     """Run MCP server over standard input/output (line-delimited JSON-RPC)."""
+    # Either stream can be None (launched under pythonw or with closed
+    # pipes) — the process would then die with a bare AttributeError that
+    # the connecting agent can only see as "process exited", so bail out
+    # with a stderr line before anything is opened.
+    if sys.stdin is None or sys.stdout is None:
+        print("darspack.mcp: stdin/stdout are not connected to pipes",
+              file=sys.stderr)
+        return 2
     server = DarsPackMcpServer(library_path)
     # Binary stdio for clean UTF-8 JSON streaming.  Grab the real streams
     # *before* guarding sys.stdout.
@@ -973,13 +985,26 @@ def run_stdio_server(library_path: Path | str | None = None) -> None:
             line = stdin.readline()
             if not line:
                 break
-            line_str = line.decode("utf-8", "replace").strip()
+            # A client writing with an utf-8-sig codec prefixes the first
+            # line with a BOM, which json.loads rejects; the request
+            # would then be dropped silently and the client would wait
+            # forever for a reply that never comes.
+            line_str = line.decode("utf-8", "replace").lstrip("\ufeff").strip()
             if not line_str:
                 continue
 
             try:
                 req = json.loads(line_str)
             except Exception:
+                # A corrupted line must still be answered: JSON-RPC's
+                # -32700 parse error tells the client something went
+                # wrong instead of hanging it on a request it thinks it
+                # already sent.
+                resp = {"jsonrpc": "2.0", "id": None, "error": {
+                    "code": -32700, "message": "Parse error"}}
+                out_data = (json.dumps(resp) + "\n").encode("utf-8")
+                stdout.write(out_data)
+                stdout.flush()
                 continue
 
             resp = server.handle_request(req)
