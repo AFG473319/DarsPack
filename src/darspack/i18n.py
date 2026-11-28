@@ -716,7 +716,10 @@ def language() -> str:
 
 def tr(key: str, lang: str | None = None) -> str:
     active = lang or _current
-    return STRINGS[active].get(key, STRINGS["fa"].get(key, key))
+    # an explicit lang outside the table ("fa-IR", "de") must fall back
+    # to fa, not raise KeyError — set_language validates, this does not
+    table = STRINGS.get(active, STRINGS["fa"])
+    return table.get(key, STRINGS["fa"].get(key, key))
 
 
 def num(value, lang: str | None = None) -> str:

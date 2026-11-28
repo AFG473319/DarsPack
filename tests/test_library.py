@@ -533,6 +533,35 @@ def test_empty_trash_skips_directories_and_stray_meta(tmp_path):
         assert not (lib.trash_meta_dir / "notes.txt").exists()
 
 
+def test_empty_trash_meta_matching_is_json_aware(tmp_path, monkeypatch):
+    """Regression (2026-11-28): the meta-keep check sliced m.name[:-5]
+    blindly, so a stray 5-char name sliced to "" and matched the trash
+    DIRECTORY itself — the stray was kept forever. Only real *.json
+    names may protect metadata now; the sidecar of a file that survives
+    the empty pass (locked) must still be kept."""
+    root = tmp_path / "lib"
+    with Library(root) as lib:
+        lib.trash_dir.mkdir(exist_ok=True)
+        lib.trash_meta_dir.mkdir(exist_ok=True)
+        (lib.trash_meta_dir / "12345").write_text("stray", encoding="utf-8")
+        (lib.trash_dir / "kept.pdf").write_bytes(b"kept")
+        (lib.trash_meta_dir / "kept.pdf.json").write_text(
+            json.dumps({"original_name": "kept.pdf"}), encoding="utf-8")
+        locked = lib.trash_dir / "kept.pdf"
+        real_unlink = Path.unlink
+
+        def fake_unlink(self, missing_ok=False):
+            if self == locked:
+                raise PermissionError("open in another program")
+            return real_unlink(self, missing_ok=missing_ok)
+
+        monkeypatch.setattr(Path, "unlink", fake_unlink)
+        res = lib.empty_trash()
+        assert res["failed"] == 1 and res["failed_names"] == ["kept.pdf"]
+        assert not (lib.trash_meta_dir / "12345").exists()  # stray gone
+        assert (lib.trash_meta_dir / "kept.pdf.json").is_file()  # meta kept
+
+
 def test_health_check_returns_count_and_logs(tmp_path):
     """health_check's return value is the UI's «n فایل مشکل دارد» number,
     and the healthcheck log row is the audit trail — both pinned here.

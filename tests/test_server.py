@@ -1040,8 +1040,7 @@ def test_upload_with_short_body_is_400_incomplete(server):
     """The client declares 50 bytes but sends 10 and half-closes: the read
     loop ends at EOF with remaining > 0 → «incomplete», nothing imported.
     (A client that stalls WITHOUT the half-close burns the 5 s handler
-    timeout instead — that TimeoutError is an OSError, so the current code
-    answers 507 «space»; the fast EOF path is the one pinned here.)"""
+    timeout — that path answers «incomplete» too, see the stall test.)"""
     share, lib = server
     parts = urllib.parse.urlsplit(
         f"http://127.0.0.1:{share.port}/api/upload?pin={share.pin}&name=x.pdf")
@@ -1208,3 +1207,29 @@ def test_local_ips_survives_an_interface_error(monkeypatch):
     monkeypatch.setattr(server_mod.socket, "gethostname", lambda: "broken-host")
     ips = local_ips()
     assert isinstance(ips, list) and ips == ["127.0.0.1"]
+
+
+def test_upload_stalled_body_is_400_incomplete_not_507(server):
+    """Regression (2026-11-28): a client that declares more bytes than it
+    sends and then STALLS (no EOF) used to burn the 5 s handler timeout —
+    and TimeoutError, being an OSError subclass, surfaced as 507 «space»,
+    a lie about the disk. A stalled body is an incomplete upload: 400.
+    (The 5 s wait is the handler's real socket timeout; costs one test.)"""
+    share, lib = server
+    parts = urllib.parse.urlsplit(
+        f"http://127.0.0.1:{share.port}/api/upload?pin={share.pin}&name=x.pdf")
+    conn = http.client.HTTPConnection(parts.hostname, parts.port, timeout=15)
+    try:
+        conn.request("POST", parts.path + "?" + parts.query,
+                     body=b"0123456789",          # 10 of the declared 50
+                     headers={"Content-Length": "50"})
+        # NO half-close: the handler blocks in rfile.read until its
+        # 5 s socket timeout, then must answer 400 incomplete
+        res = conn.getresponse()
+        status, body = res.status, res.read()
+    finally:
+        conn.close()
+    assert status == 400
+    assert json.loads(body) == {"error": "incomplete"}
+    assert lib.conn.execute(
+        "SELECT COUNT(*) c FROM files").fetchone()["c"] == 2

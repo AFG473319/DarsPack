@@ -482,29 +482,26 @@ def test_import_file_display_name_with_path_separator(lib, sample):
     assert row["stored_name"].startswith("0000")   # internal, no slash
 
 
-def test_import_paths_blank_string_becomes_error(lib):
-    # a whitespace-only path in the batch (drag-and-drop quirk) reports
-    # as an error instead of crashing
-    results = import_paths(lib, ["   "])
-    assert len(results) == 1
-    assert results[0].status == "error"
+# (test_import_paths_blank_string_becomes_error was removed with the
+# 2026-11-28 fix: blank/whitespace strings are now SKIPPED by iter_files
+# instead of erroring — see test_blank_string_in_batch_is_skipped)
 
 
-def test_quirk_blank_string_in_batch_means_current_directory(lib, monkeypatch):
-    """known quirk (⚖️): Path("") normalizes to Path('.'), so a blank
-    string in an import batch silently expands to the WHOLE current
-    working directory — import_paths([""]) once vacuumed the repo tree
-    into the test library. Pinned as-is; the safe fix is skipping
-    blank strings in iter_files, together with this test."""
+def test_blank_string_in_batch_is_skipped(lib, monkeypatch):
+    """A blank string used to normalize to Path('.') and silently walk the
+    WHOLE current working directory into the import (found by the
+    2026-11-28 audit — the quirk test once vacuumed the repo). Fixed:
+    blank strings are skipped like None, in both the string and the
+    stripped-whitespace sense."""
     from darspack.core import importer
 
     seen = []
 
     def fake_walk(root, onerror=None, **kwargs):
         seen.append(Path(root))
-        return iter(())                      # walk nothing, really
+        return iter(())
 
     monkeypatch.setattr(importer.os, "walk", fake_walk)
-    results = import_paths(lib, [""])
-    assert results == []                     # nothing imported
-    assert seen == [Path(".")], seen         # …but the CWD WAS the target
+    results = import_paths(lib, ["", "   ", None])
+    assert results == []                     # nothing imported, nothing walked
+    assert seen == []

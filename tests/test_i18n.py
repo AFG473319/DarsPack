@@ -10,8 +10,6 @@ later dialog test English too.
 import re
 from pathlib import Path
 
-import pytest
-
 from darspack import i18n
 
 
@@ -129,10 +127,11 @@ def test_tr_explicit_lang_parameter():
     assert i18n.tr("app_title", lang="fa") == "درس‌پک"
 
 
-def test_quirk_tr_with_unknown_explicit_lang_crashes():
-    """known quirk (⚖️): tr(key, lang=...) indexes STRINGS directly, so an
-    unknown explicit lang raises KeyError — the guard in set_language does
-    not cover the parameter path. Pinned as-is; the fix (treating an
-    unknown lang like set_language does) must land together with this test."""
-    with pytest.raises(KeyError):
-        i18n.tr("app_title", lang="xx")
+def test_tr_unknown_explicit_lang_falls_back_to_fa():
+    """Regression (2026-11-28): tr(key, lang=...) used to index STRINGS
+    directly, so an unknown explicit lang raised KeyError — the guard in
+    set_language did not cover the parameter path. Unknown langs now fall
+    back to fa, exactly like set_language's invalid-code guard."""
+    assert i18n.tr("app_title", lang="xx") == "درس‌پک"
+    # an unknown KEY on an unknown lang still falls back to the key itself
+    assert i18n.tr("no_such_key", lang="xx") == "no_such_key"

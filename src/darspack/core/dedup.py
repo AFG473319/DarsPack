@@ -75,7 +75,10 @@ def rename_hints(conn) -> list[Group]:
 _NOISE_RE = re.compile(
     r"(\(\d+\))"          # the browser's re-download suffix: «x (1).pdf»
     r"|(نسخه ?\d+)"       # «نسخه ۲»
-    r"|(نهایی|اصلاح ?شده|جدید|کپی|کپی شده)"
+    r"|(نهایی|اصلاح ?شده|جدید|کپی شده|کپی)"
+    #                     ^ longer twin first: regex alternation is
+    #                     left-to-right, so «کپی» before «کپی شده» never
+    #                     let the two-word form match (found 2026-11-28)
     r"|(final|copy|v\d+)"  # Latin twins of the same habits
 )
 

@@ -233,15 +233,18 @@ def test_strip_version_noise_more_tokens(conn):
     assert strip_version_noise("جزوه (1) نهایی.pdf") == "جزوه.pdf"  # stacked
 
 
-def test_quirk_kopi_shode_leaves_a_shode_residue():
-    # known quirk (⚖️): in _NOISE_RE the alternative «کپی» precedes
-    # «کپی شده», so regex alternation always matches the shorter one first
-    # and «کپی شده» is stripped as «کپی», leaving «شده» behind. The name
-    # «جزوه ریاضی کپی شده.pdf» therefore does NOT bucket together with
-    # «جزوه ریاضی.pdf» in likely_versions(). Do NOT change the behavior
-    # silently: swap the alternation order together with this test.
+def test_kopi_shode_strips_cleanly(conn):
+    """Regression (2026-11-28): _NOISE_RE listed «کپی» before «کپی شده»,
+    so alternation always matched the shorter one first and «کپی شده»
+    left a «شده» residue — the name never bucketed with its clean twin
+    in likely_versions(). The longer form now comes first."""
     assert strip_version_noise("جزوه ریاضی کپی شده.pdf") == \
-        "جزوه ریاضی شده.pdf"
+        "جزوه ریاضی.pdf"
+    # the pair buckets together as one likely-version group again
+    _insert_file(conn, "جزوه ریاضی.pdf", "sha-a")
+    _insert_file(conn, "جزوه ریاضی کپی شده.pdf", "sha-b")
+    groups = likely_versions(conn)
+    assert len(groups) == 1
 
 
 def test_likely_versions_groups_are_ordered_by_key(conn):
