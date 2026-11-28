@@ -343,3 +343,61 @@ def test_backup_snapshot_and_manifest_agree_point_in_time(
     assert names == {"جزوه ریاضی.pdf", "کاربرگ علوم.pdf"}
     assert {e["name"] for e in manifest["files"]} == names
     assert "mid-backup.pdf" not in names
+
+
+# --- crash-audit regressions (2026-11-28) -----------------------------------
+
+def test_backup_creates_missing_destination_folder(library_with_files, tmp_path):
+    """The destination folder can vanish between the save-dialog pick and
+    the backup — the backup used to die on mkstemp before export_package
+    (which does create parents) ever ran."""
+    with Library(library_with_files) as lib:
+        out = tmp_path / "made-up-dir" / "backup.zip"
+        info = backup_library(lib, out)
+    assert out.exists()
+    assert info["count"] >= 1
+
+
+def test_backup_locked_catalog_raises_a_readable_error(
+        library_with_files, tmp_path, monkeypatch):
+    """A catalog the backup API cannot read (locked, disk full, read-only
+    volume) made conn.backup() raise a bare OperationalError; the message
+    now says what happened. sqlite3.Connection is immutable, so the
+    second sqlite3.connect() call (the snapshot source) is faked."""
+    import sqlite3 as _sq
+
+    import darspack.core.backup as backup_module
+
+    with Library(library_with_files) as lib:
+        real_connect = backup_module.sqlite3.connect
+        calls = {"n": 0}
+
+        def first_real_then_busy(*args, **kwargs):
+            # connect order in backup_library: (1) snapshot destination,
+            # (2) snapshot SOURCE (the one that "fails"), (3) the
+            # snapshot reader
+            calls["n"] += 1
+            if calls["n"] == 2:
+                class _Busy:
+                    def backup(self, target, **kw):
+                        raise _sq.OperationalError("database is locked")
+
+                    def close(self):
+                        pass
+
+                return _Busy()
+            return real_connect(*args, **kwargs)
+
+        monkeypatch.setattr(backup_module.sqlite3, "connect",
+                            first_real_then_busy)
+        # hold an open transaction on lib.conn so backup_library takes
+        # the fresh-connection snapshot branch (the faked connect #2)
+        lib.conn.execute("BEGIN IMMEDIATE")
+        try:
+            with pytest.raises(RuntimeError, match="catalog busy"):
+                backup_library(lib, tmp_path / "locked-backup.zip")
+        finally:
+            lib.conn.rollback()
+        assert calls["n"] == 2   # snapshot reader never ran
+        # no half-written ZIP with a valid-looking name
+        assert not (tmp_path / "locked-backup.zip").exists()

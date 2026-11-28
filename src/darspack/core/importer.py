@@ -85,6 +85,36 @@ def _duplicate_result(conn, sha, size, shown_name, prefill, src):
         path=src, existing_id=dup["id"], prefill=prefill)
 
 
+def _clean_meta(meta: dict) -> dict:
+    """Validate manifest-supplied metadata before it reaches SQLite.
+
+    A hostile or hand-edited manifest can carry values whose mere binding
+    raises: a dict/list in an INTEGER column → sqlite3.ProgrammingError,
+    an int beyond 64 bits → OverflowError, a non-iterable "tags" →
+    TypeError. Everything suspect becomes None; nothing crashes.
+    """
+    clean: dict = {}
+    for key in ("chapter", "lesson"):
+        value = meta.get(key)
+        if isinstance(value, bool) or value is None:
+            continue          # bools are ints in Python; never a chapter
+        try:
+            number = int(value)
+        except (TypeError, ValueError, OverflowError):
+            # OverflowError: json turns 1e400 into float("inf") and
+            # int(inf) raises it, like the font-size settings bug.
+            continue
+        if 0 <= number <= 40:             # school books have ≤ 40 فصل/درس
+            clean[key] = number
+    year = meta.get("school_year")
+    if isinstance(year, str) and year.strip():
+        clean["school_year"] = year.strip()
+    tags = meta.get("tags")
+    if isinstance(tags, (list, tuple)):
+        clean["tags"] = list(tags)
+    return clean
+
+
 def import_file(lib, src, meta: dict | None = None,
                 keep_duplicate: bool = False, progress=None,
                 display_name: str | None = None) -> ImportResult:
@@ -110,12 +140,21 @@ def import_file(lib, src, meta: dict | None = None,
     if not is_file:
         return ImportResult("error", f"فایل پیدا نشد: {src}")
     conn = lib.conn
-    size = src.stat().st_size          # the ONLY stat: hashing reuses it
-    sha = sha256_file(src, progress, size=size)
+    try:
+        # the ONLY stat: hashing reuses it — but the file can vanish or
+        # be locked in the instant between is_file() and here (USB
+        # pulled, antivirus), and an unhandled OSError would climb into
+        # whichever caller forgot to guard.
+        size = src.stat().st_size
+        sha = sha256_file(src, progress, size=size)
+    except OSError as exc:
+        return ImportResult("error", f"{src.name}: {exc.__class__.__name__}",
+                            path=src)
 
     shown_name = display_name or src.name
     suggestion = suggest(Path(shown_name).stem)
     meta = meta if isinstance(meta, dict) else {}
+    clean = _clean_meta(meta)
     # Resolve any incoming kind through the canonical CHECK list so an
     # external package manifest with an unknown kind cannot trigger
     # sqlite3.IntegrityError.
@@ -127,9 +166,9 @@ def import_file(lib, src, meta: dict | None = None,
     # unclassified («بدون درس») so the app keeps asking.
     subject_id = None
     prefill = None
-    if meta.get("subject") or meta.get("tags"):
+    if meta.get("subject") or clean.get("tags"):
         prefill = {"subject": meta.get("subject"),
-                   "tags": list(meta.get("tags") or [])}
+                   "tags": [str(t) for t in clean.get("tags", [])]}
 
     # H1: the copy used to run INSIDE the write transaction, so a big
     # file held the lock for the whole copy and a concurrent phone
@@ -150,7 +189,15 @@ def import_file(lib, src, meta: dict | None = None,
     # only exists after the INSERT — and a crash leaves a tmp_* file
     # the next library open sweeps, exactly as before.
     tmp = lib.files_dir / f"tmp_{uuid.uuid4().hex}{src.suffix}"
-    shutil.copy2(src, tmp)
+    try:
+        shutil.copy2(src, tmp)
+    except OSError as exc:
+        # Disk filled mid-copy, the source vanished between hashing and
+        # copying, antivirus locked it — a batch caller converts this to
+        # an error row itself, but the direct callers (web upload, MCP)
+        # must not see a raw OSError either.
+        return ImportResult("error", f"{shown_name}: {exc.__class__.__name__}",
+                            path=src)
     try:
         with _write_tx(conn):
             # Authoritative re-check (M2): another importer may have
@@ -168,9 +215,9 @@ def import_file(lib, src, meta: dict | None = None,
                    VALUES ('', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (shown_name, match_key(shown_name), size, sha, _now(),
                  subject_id,
-                 meta.get("chapter", suggestion["chapter"]),
-                 meta.get("lesson", suggestion["lesson"]),
-                 meta.get("school_year", current_school_year()),
+                 clean.get("chapter", suggestion["chapter"]),
+                 clean.get("lesson", suggestion["lesson"]),
+                 clean.get("school_year", current_school_year()),
                  kind))
             file_id = cur.lastrowid
 
@@ -190,7 +237,13 @@ def import_file(lib, src, meta: dict | None = None,
                          (final.name, file_id))
             db.log(conn, "import", f"{shown_name} → {final.name}")
     finally:
-        tmp.unlink(missing_ok=True)
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            # Windows: antivirus/indexer can hold the fresh copy for a
+            # moment. Swallow it — the next open's sweep removes strays —
+            # and never mask the clean result this finally belongs to.
+            pass
     return ImportResult("imported", f"«{shown_name}» وارد شد",
                         path=src, file_id=file_id, prefill=prefill)
 

@@ -361,3 +361,49 @@ def test_safe_name_path_traversal():
     assert safe_name("../../secret/file.pdf") == ".._.._secret_file.pdf"
     assert safe_name("..\\..\\secret\\file.pdf") == ".._.._secret_file.pdf"
     assert safe_name("   //::*   ") == "_"
+
+
+# --- crash-audit regressions (2026-11-28) -----------------------------------
+
+def test_verify_rejects_an_oversized_manifest(tmp_path):
+    """A hostile package whose manifest.json member claims to decompress
+    to gigabytes must be refused before it is read into RAM."""
+    import zipfile as zf
+    bomb = tmp_path / "bomb.darspack"
+    with zf.ZipFile(bomb, "w", zf.ZIP_DEFLATED) as z:
+        z.writestr("manifest.json", "0" * (11 * 1024 * 1024))
+    report = verify_package(bomb)
+    assert not report.ok
+    assert any("غیرعادی بزرگ" in p for p in report.problems)
+
+
+def test_backup_skips_files_that_vanish_mid_backup(tmp_path, monkeypatch):
+    """A file moved to trash (os.replace out of files/) while a large
+    backup is still zipping used to abort the whole backup with
+    FileNotFoundError. With skip_missing=True it is reported like any
+    other missing file and the ZIP still comes out complete."""
+    from darspack.core.manifest import export_package
+
+    with Library(tmp_path / "lib") as lib:
+        for i in range(3):
+            p = tmp_path / f"vanish-{i}.pdf"
+            p.write_bytes(f"content-{i}".encode())
+            import_file(lib, p)
+        ids = [r["id"] for r in lib.conn.execute("SELECT id FROM files")]
+
+        real_write = __import__("zipfile").ZipFile.write
+
+        def write_then_vanish(zf_self, filename, arcname=None, **kw):
+            # the SECOND member vanishes between its is_file() check and
+            # the write, simulating a trash move mid-backup
+            if "000002" in Path(filename).name:
+                Path(filename).unlink()
+            return real_write(zf_self, filename, arcname, **kw)
+
+        monkeypatch.setattr("zipfile.ZipFile.write", write_then_vanish)
+        info = export_package(lib.conn, lib.files_dir, ids,
+                              tmp_path / "out.zip", stored_names=True,
+                              skip_missing=True)
+        assert info["missing_count"] == 1
+        report = verify_package(tmp_path / "out.zip")
+        assert report.ok          # the ZIP is complete against its manifest

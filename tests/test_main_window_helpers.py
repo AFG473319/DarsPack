@@ -9,7 +9,10 @@ and the never-crash fallback. No Qt objects needed — but importing the
 module pulls in PySide6, so conftest's offscreen env applies.
 """
 import os
+import threading
 import time
+
+from PySide6.QtCore import QObject, Signal, Slot
 
 from darspack.ui.main_window import human_size, jalali_date, TableSortItem
 
@@ -1182,3 +1185,95 @@ def test_filter_lists_only_used_subjects_and_hides_empty_unclassified(tmp_path, 
             assert names[1:] == ["math-only"]          # used only; no unclassified
         finally:
             win.lib.close()
+
+
+# --- crash-audit regressions (2026-11-28) -----------------------------------
+
+def test_stop_background_workers_parks_a_timed_out_thread(window, monkeypatch):
+    """A worker that outlives the shutdown wait must be unparented and
+    parked, never destroyed while running (Qt qFatal aborts the process
+    on a destroyed running QThread — the old code ignored wait()'s
+    return and let closeEvent destroy it)."""
+    from PySide6.QtCore import QThread
+
+    from darspack.ui.workers import LINGERING_THREADS
+
+    started = threading.Event()
+    release = threading.Event()
+
+    class SlowWorker(QObject):
+        done = Signal()
+
+        @Slot()
+        def run(self):
+            started.set()
+            release.wait(5)
+            self.done.emit()
+
+    slow = SlowWorker()
+    thread = QThread(window)               # parented, like start_worker does
+    slow.moveToThread(thread)
+    thread.started.connect(slow.run)
+    thread.finished.connect(slow.deleteLater)
+    thread.start()
+    assert started.wait(5)
+
+    # fake the waits so the test stays fast: every wait() reports a
+    # timeout, exactly like a worker stuck inside one big file
+    monkeypatch.setattr(QThread, "wait", lambda self, m=0: False)
+
+    try:
+        window._stop_background_workers()
+        assert thread.parent() is None          # unparented: the closing
+        # window can no longer destroy it
+        assert thread in LINGERING_THREADS      # reference parked
+        assert thread.isRunning()
+    finally:
+        release.set()
+        thread.quit()
+        thread.wait(5000)
+
+
+def test_stop_pkg_thread_parks_instead_of_freezing_forever(qapp, monkeypatch):
+    """dialogs._stop_pkg_thread: a cancel only bites at the next progress
+    callback, so one big file can outlast any wait — the old unbounded
+    thread.wait() froze the GUI for the whole file. Now it parks the
+    thread after a bounded wait instead."""
+    from PySide6.QtCore import QThread
+
+    import darspack.ui.dialogs as dialogs_module
+    from darspack.ui.workers import LINGERING_THREADS
+
+    started = threading.Event()
+    release = threading.Event()
+
+    class SlowWorker(QObject):
+        done = Signal()
+
+        @Slot()
+        def run(self):
+            started.set()
+            release.wait(5)
+            self.done.emit()
+
+    holder = QObject()
+    slow = SlowWorker()
+    thread = QThread(holder)
+    slow.moveToThread(thread)
+    thread.started.connect(slow.run)
+    thread.start()
+    assert started.wait(5)
+
+    class _Dialog:
+        _pkg_worker = None
+        _pkg_thread = thread
+
+    monkeypatch.setattr(QThread, "wait", lambda self, m=0: False)
+    try:
+        dialogs_module._stop_pkg_thread(_Dialog())
+        assert thread.parent() is None
+        assert thread in LINGERING_THREADS
+    finally:
+        release.set()
+        thread.quit()
+        thread.wait(5000)

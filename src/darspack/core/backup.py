@@ -100,6 +100,7 @@ def backup_library(lib, out_path, progress=None) -> dict:
     the returned info) instead of aborting the whole backup.
     """
     out_path = Path(out_path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
     tmp_zip: Path | None = None
     try:
         with tempfile.TemporaryDirectory() as td:
@@ -108,7 +109,9 @@ def backup_library(lib, out_path, progress=None) -> dict:
             # content — never zip catalog.db directly, a live WAL file is
             # not a snapshot. The destination is closed BEFORE the temp dir
             # cleanup: an open handle would make Windows refuse to delete
-            # the folder.
+            # the folder. A locked or unreadable catalog raises from the
+            # backup API; it is re-raised with a self-explanatory message
+            # instead of a bare OperationalError.
             dst = sqlite3.connect(snapshot)
             src_conn = None
             try:
@@ -121,6 +124,9 @@ def backup_library(lib, out_path, progress=None) -> dict:
                     src_conn.backup(dst)
                 else:
                     lib.conn.backup(dst)
+            except sqlite3.Error as exc:
+                raise RuntimeError(
+                    f"backup failed: catalog busy or unreadable ({exc})")
             finally:
                 if src_conn is not None:
                     src_conn.close()

@@ -24,6 +24,7 @@ import tempfile
 import threading
 import time
 import urllib.parse
+from http.client import HTTPException
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -260,8 +261,18 @@ class ShareServer:
             closer = getattr(self, "_close_all_connections", None)
             if closer is not None:
                 closer()
-            self._httpd.server_close()
-            self._httpd = None
+            try:
+                self._httpd.server_close()
+            except OSError:
+                # A wedged descriptor must not fail the stop itself: the
+                # UI calls stop() unguarded, and the socket is being torn
+                # down either way.
+                pass
+            finally:
+                # Mark the share stopped even if server_close() itself
+                # raises on a wedged descriptor — is_running() must never
+                # advertise a socket that no longer exists.
+                self._httpd = None
             closer = getattr(self, "_close_libraries", None)
             if closer is not None:
                 closer()
@@ -271,7 +282,12 @@ class ShareServer:
     def check_pin(self, ip: str, given: str) -> bool:
         if self._locked_out(ip):
             return False
-        ok = hmac.compare_digest(str(given or ""), self.pin)
+        # compare_digest refuses non-ASCII str with a TypeError, so the
+        # PIN is compared as bytes: any percent-decoded oddity (Persian
+        # digits, an RTL mark picked up through a messenger) is simply a
+        # wrong PIN, never an exception.
+        given_b = str(given or "").encode("ascii", "ignore")
+        ok = hmac.compare_digest(given_b, self.pin.encode("ascii"))
         if ok:
             self._clear_fails(ip)
         else:
@@ -400,7 +416,8 @@ def _make_handler(server: ShareServer):
                 live_handlers.add(self)
             try:
                 super().handle_one_request()
-            except (TimeoutError, ConnectionError, OSError, ValueError):
+            except (TimeoutError, ConnectionError, OSError, ValueError,
+                    HTTPException):
                 # ValueError: stop() closed rfile/wfile under us (see
                 # _close_all_conns) — a write/read on the closed stream
                 # raises it instead of OSError. Same "client gone".
@@ -450,6 +467,16 @@ def _make_handler(server: ShareServer):
         # ---- routes ---------------------------------------------------
 
         def do_GET(self) -> None:
+            try:
+                self._get_routes()
+            except sqlite3.Error:
+                # A corrupt or locked catalog must answer JSON, never
+                # kill the request thread: in the windowed exe stderr is
+                # None, so an escaping exception would pop the desktop
+                # crash dialog once per request.
+                self._json({"error": "db"}, 500)
+
+        def _get_routes(self) -> None:
             with registry_lock:
                 idle_conns.discard(self.connection)
             parsed = urllib.parse.urlparse(self.path)
@@ -523,6 +550,12 @@ def _make_handler(server: ShareServer):
                 self._send(404, "not found".encode(), "text/plain")
 
         def do_POST(self) -> None:
+            try:
+                self._post_routes()
+            except sqlite3.Error:
+                self._json({"error": "db"}, 500)
+
+        def _post_routes(self) -> None:
             with registry_lock:
                 idle_conns.discard(self.connection)
             route = urllib.parse.urlparse(self.path).path
@@ -634,16 +667,27 @@ def _make_handler(server: ShareServer):
                     # H1: another writer (a big desktop import, a second
                     # phone) held the lock past the 5 s busy timeout.
                     # Answer JSON so the phone can say "try again in a
-                    # moment" instead of dropping the connection. Only
-                    # lock errors get this treatment — anything else
-                    # re-raises and keeps the old dropped-request
-                    # behaviour (see test_upload_crash_leaves_nothing_…).
+                    # moment" instead of dropping the connection. Any
+                    # other sqlite error is answered 500 by the do_POST
+                    # wrapper — a raw drop is never the right answer.
                     if "locked" not in str(exc) and "busy" not in str(exc):
                         raise
                     self._json({"error": "busy"}, 503)
                     return
+                except OSError:
+                    # The free-space check above raced a concurrent
+                    # upload, or antivirus locked the staged file — the
+                    # body is already here, so answer 507 instead of
+                    # silently dropping the connection.
+                    self._json({"error": "space"}, 507)
+                    return
             finally:
-                tmp.unlink(missing_ok=True)
+                try:
+                    tmp.unlink(missing_ok=True)
+                except OSError:
+                    # Windows: antivirus/indexer can hold the fresh temp
+                    # for a moment. The sweep clears strays at next open.
+                    pass
             reply = {"status": result.status, "message": result.message_fa}
             if result.prefill:
                 reply["prefill"] = result.prefill
@@ -786,6 +830,13 @@ def _make_handler(server: ShareServer):
                 # Wi-Fi range, closed the tab) — that is normal here, not
                 # a crash: swallow it and let the handler close quietly.
                 pass
+            except OSError:
+                # The file was deleted or locked between the stat above
+                # and this open/read. Headers with an exact
+                # Content-Length are already on the wire, so the body
+                # will be short — this connection must not be reused
+                # (keep-alive would misparse the next response).
+                self.close_connection = True
             if server._stopping:
                 self.close_connection = True
 

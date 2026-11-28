@@ -191,3 +191,17 @@ def test_likely_versions_name_made_only_of_noise(conn):
     assert len(groups) == 1
     assert {r["original_name"] for r in groups[0].rows} == {
         "نهایی.pdf", "نهایی (1).pdf"}
+
+
+def test_strip_version_noise_caps_pathological_input():
+    """Noise-word substitution leaves whitespace runs that the extension
+    regex backtracks over quadratically — a hand-edited DB name of tens
+    of KB used to pin a core for minutes. The 1 KB cap keeps real names
+    unaffected and pathological ones fast."""
+    import time
+    huge = "final(1) " * 30000          # ~270 KB of pure noise
+    start = time.perf_counter()
+    out = strip_version_noise(huge)
+    elapsed = time.perf_counter() - start
+    assert len(out) <= 1024
+    assert elapsed < 1.0

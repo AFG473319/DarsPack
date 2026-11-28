@@ -85,3 +85,10 @@ def test_bidi_filename_wraps_mixed_rtl_filenames():
     # Persian name without an ASCII-alnum extension: the whole name is wrapped
     assert i18n.bidi_filename("فارسی بدون پسوند") == "\u200F\u2067فارسی بدون پسوند\u2069"
     assert i18n.bidi_filename("") == ""
+
+
+def test_tr_unknown_language_falls_back_to_fa():
+    # an explicit lang outside the table ("fa-IR", "de") used to raise
+    # KeyError; set_language validates, the tr() parameter does not
+    assert i18n.tr("btn_export", "de") == i18n.tr("btn_export", "fa")
+    assert i18n.tr("btn_export", "fa-IR") == i18n.tr("btn_export", "fa")

@@ -2,8 +2,8 @@
 
 Every colour and size the UI uses lives here. Widgets never hard-code a
 hex value; they use an objectName that the stylesheet paints. That keeps
-the dark theme consistent and makes a future light theme a palette
-swap instead of a hunt through the code.
+the dark theme consistent and makes any future theme a palette dict plus
+one registry entry instead of a hunt through the code.
 
 The palette comes from the brand mark: navy #2d3f6e, cream #f6edda and
 the saffron bookmark #e0a83c. Saffron is an accent only — white text on
@@ -80,6 +80,8 @@ PALETTE = {
     "nav_active_hover_border": "#39455c",
     "nav_section": "#7b8393",
     "nav_badge_text": "#f6c453",
+    "nav_badge_bg": "rgba(230, 179, 77, 0.16)",
+    "nav_badge_border": "rgba(230, 179, 77, 0.30)",
     "nav_divider": "rgba(255, 255, 255, 0.07)",
     "nav_border_line": "rgba(255, 255, 255, 0.05)",
 
@@ -109,9 +111,19 @@ PALETTE = {
     "menu_hover_sc": "#d0d7e3",
     "menu_separator": "#16ffffff",
 
-    # Amber warning tints (text needs a darker partner in light mode)
+    # Amber warning tints (text needs a darker partner in light mode).
+    # The pill/callout tints below are tokens too: they are derived from
+    # the saffron accent, so a theme that swaps the accent (green) tints
+    # them with its own accent, while dark and light keep these literal
+    # values and stay pixel-identical.
     "warn_text": "#f4c96b",
     "warn_text_hover": "#ffe094",
+    "warn_pill_bg": "rgba(230, 179, 77, 0.08)",
+    "warn_pill_bg_hover": "rgba(230, 179, 77, 0.16)",
+    "warn_pill_border": "rgba(230, 179, 77, 0.24)",
+    "warn_pill_border_hover": "rgba(230, 179, 77, 0.45)",
+    "info_callout_bg": "rgba(224, 168, 60, 0.07)",
+    "info_callout_border": "rgba(224, 168, 60, 0.28)",
 
     # Danger states
     "danger_hover_bg": "#482323",
@@ -263,6 +275,105 @@ LIGHT_PALETTE: dict = {
     "keycap_plus": "#6b7078",
 }
 
+# Green theme: the dark theme's structure with green-tinted charcoal
+# surfaces and a green accent in place of the saffron one. Same keys as
+# DARK_PALETTE (parity-tested); semantic colours that already work on
+# any dark surface (danger red, success green, file-icon tints) are
+# inherited unchanged. Contrast pairs are WCAG-tested like light's.
+GREEN_PALETTE: dict = {
+    **PALETTE,
+    "bg": "#121712",
+    "surface": "#171d18",
+    "surface_2": "#1e2620",
+    "surface_3": "#273028",
+    "header": "#1a221c",
+    "alt_row": "#141a15",
+    "border": "#2c3a30",
+    "border_soft": "#232e27",
+    "text": "#e4ebe4",
+    "muted": "#9aa89e",
+    "faint": "#6e7f74",
+    "primary": "#1e5b40",
+    "primary_hover": "#277452",
+    "accent": "#46b366",
+    "accent_hover": "#58c578",
+    "on_accent": "#0e1a11",
+    "accent_soft": "#1d3324",
+    "accent_text": "#9fd8ae",
+    "selection": "#24503c",
+    "selection_text": "#e4ebe4",
+    "text_on_primary": "#e4ebe4",
+    "scroll": "#46604f",
+    "scroll_hover": "#5c7763",
+    "placeholder": "#8e9c92",
+
+    "nav_bg": "#121a14",
+    "nav_text": "#c8d4cb",
+    "nav_hover_text": "#ffffff",
+    "nav_hover_bg": "#1b2620",
+    "nav_hover_border": "#293c31",
+    "nav_pressed_bg": "#16201a",
+    "nav_active_bg": "#1e2c24",
+    "nav_active_text": "#ffffff",
+    "nav_active_border": "#2c4032",
+    "nav_active_hover_bg": "#23352a",
+    "nav_active_hover_border": "#37503e",
+    "nav_section": "#788a7e",
+    "nav_badge_text": "#8fd8a5",
+    "nav_badge_bg": "rgba(143, 216, 165, 0.14)",
+    "nav_badge_border": "rgba(143, 216, 165, 0.32)",
+
+    "hover_bg": "#2f3f35",
+    "hover_text": "#ffffff",
+    "hover_border": "#476154",
+    "hover_border_btn": "#4a6556",
+    "hover_border_alt": "#476050",
+    "hover_border_input": "#425c4e",
+    "segment_hover_bg": "#293a30",
+    "ghost_hover_bg": "#25362b",
+    "icon_hover_bg": "#27372c",
+    "iconghost_pressed_bg": "#1c2a21",
+    "iconghost_pressed_border": "#39513f",
+    "star_hover_bg": "#232f27",
+    "star_hover_border": "#39513f",
+    "check_border": "#4a6052",
+
+    "menu_border": "#39513f",
+    "menu_hover_border": "#476154",
+    "menu_hover_sc": "#ccd8cf",
+
+    "warn_text": "#a8dcb0",
+    "warn_text_hover": "#c6efc0",
+    "warn_pill_bg": "rgba(143, 216, 165, 0.09)",
+    "warn_pill_bg_hover": "rgba(143, 216, 165, 0.18)",
+    "warn_pill_border": "rgba(143, 216, 165, 0.28)",
+    "warn_pill_border_hover": "rgba(143, 216, 165, 0.50)",
+    "info_callout_bg": "rgba(143, 216, 165, 0.08)",
+    "info_callout_border": "rgba(143, 216, 165, 0.30)",
+
+    "primary_hover_border": "#7fe09c",
+
+    "dropzone_active_bg": "#1f3529",
+
+    "code_bg": "#121a15",
+    "code_border": "#37503e",
+
+    "welcome_badge_bg": "#222f27",
+    "welcome_badge_border": "#324a3a",
+    "step_dot": "#39513f",
+
+    "ext_border": "#2a3a30",
+    "ext_border_sel": "#37503e",
+    "ext_bg": "#1c2620",
+    "ext_bg_sel": "#24352b",
+    "ext_text": "#93a79a",
+    "ext_text_sel": "#c3d5c7",
+    "keycap_border": "#3a4f42",
+    "keycap_bg": "#1e2620",
+    "keycap_text": "#9fd8ae",
+    "keycap_plus": "#97a69c",
+}
+
 METRICS = {
     "control_height": 36,
     "row_height": 38,
@@ -328,13 +439,13 @@ QLabel#NavSectionHeader {
     padding: 12px 12px 4px 12px;
 }
 QLabel#NavBadge {
-    background: rgba(230, 179, 77, 0.16);
+    background: $nav_badge_bg;
     color: $nav_badge_text;
     border-radius: 9px;
     padding: 0px 6px;
     font-size: 7.5pt;
     font-weight: 700;
-    border: 1px solid rgba(230, 179, 77, 0.30);
+    border: 1px solid $nav_badge_border;
 }
 QFrame#NavDivider {
     background: $nav_divider;
@@ -527,9 +638,9 @@ QLabel#WarnPill {
     padding: 3px 12px; font-weight: 600;
 }
 QPushButton#WarnPill {
-    background: rgba(230, 179, 77, 0.08);
+    background: $warn_pill_bg;
     color: $warn_text;
-    border: 1px solid rgba(230, 179, 77, 0.24);
+    border: 1px solid $warn_pill_border;
     border-radius: 9px;
     padding: 3px 11px;
     margin: 2px 0px;
@@ -538,8 +649,8 @@ QPushButton#WarnPill {
     min-height: 18px;
 }
 QPushButton#WarnPill:hover {
-    background: rgba(230, 179, 77, 0.16);
-    border-color: rgba(230, 179, 77, 0.45);
+    background: $warn_pill_bg_hover;
+    border-color: $warn_pill_border_hover;
     color: $warn_text_hover;
 }
 
@@ -552,8 +663,8 @@ QFrame#StepCard {
     border-radius: 8px;
 }
 QFrame#InfoCallout {
-    background: rgba(224, 168, 60, 0.07);
-    border: 1px solid rgba(224, 168, 60, 0.28);
+    background: $info_callout_bg;
+    border: 1px solid $info_callout_border;
     border-radius: 8px;
 }
 QFrame#SuccessCard {
@@ -1064,33 +1175,62 @@ def build_qss(palette: dict | None = None, font_size: float | None = None) -> st
     return qss
 
 
+# The theme registry (ثبت پوسته‌ها): theme name → complete palette, in
+# the order the Settings dialog lists them. Adding a theme is one job:
+# define a palette dict with the same keys as DARK_PALETTE, add it here,
+# and add its «settings_theme_<name>» label pair to i18n.py. Nothing
+# else — the settings combo, the QSS and the painters all follow this
+# registry.
+THEMES: dict[str, dict] = {
+    "dark": DARK_PALETTE,
+    "light": LIGHT_PALETTE,
+    "green": GREEN_PALETTE,
+}
+
+# Themes whose surfaces are light enough that the native Windows
+# titlebar must flip to the light look; every other theme keeps
+# Immersive Dark Mode. (A future light-tinted theme adds its name here.)
+LIGHT_TITLEBAR_THEMES = frozenset({"light"})
+
+
 def theme_overrides(name: str) -> dict:
     """The complete palette for a theme name; unknown names fall back to dark."""
-    return LIGHT_PALETTE if name == "light" else DARK_PALETTE
+    return THEMES.get(name, DARK_PALETTE)
+
+
+def theme_is_dark(name: str) -> bool:
+    """Whether a theme's surfaces are dark (native dark titlebar)."""
+    return name not in LIGHT_TITLEBAR_THEMES
 
 
 _active_theme = "dark"
 
 
 def active_theme() -> str:
-    """The theme currently applied ("dark" until a light theme is switched on)."""
+    """The name of the theme currently applied ("dark" until another theme
+    is switched on)."""
     return _active_theme
 
 
 def apply_theme(app, name: str) -> None:
     """Switch the whole app to a named theme, live.
 
-    PALETTE is swapped in place (icon tints, delegates and the menu
-    painter read it at render time), then the QPalette roles and the
-    app-wide stylesheet are re-applied — every widget repolishes.
+    Unknown names fall back to dark. PALETTE is swapped in place (icon
+    tints, delegates and the menu painter read it at render time), then
+    the QPalette roles and the app-wide stylesheet are re-applied —
+    every widget repolishes. The swap builds the QSS BEFORE clearing the
+    live dict: a failure mid-switch (a broken palette/QSS would raise
+    out of the builders) must not leave PALETTE half-emptied — painters
+    would KeyError on every repaint until restart.
     """
     global _active_theme
-    pal = theme_overrides(name)
-    _active_theme = "light" if pal is LIGHT_PALETTE else "dark"
+    _active_theme = name if name in THEMES else "dark"
+    pal = THEMES[_active_theme]
+    qss = build_qss(palette=dict(pal))     # may raise — PALETTE untouched
     PALETTE.clear()
     PALETTE.update(pal)
     apply_palette(app, palette=dict(pal))
-    app.setStyleSheet(build_qss(palette=dict(pal)))
+    app.setStyleSheet(qss)
 
 
 def apply_palette(app, palette: dict | None = None) -> None:

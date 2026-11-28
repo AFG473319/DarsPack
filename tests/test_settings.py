@@ -420,6 +420,28 @@ def test_sanitize_settings_repairs_bad_theme():
         {"theme": "dark", "font_size": 10}, True)
     clean = {"language": "en", "font_size": 12, "theme": "light"}
     assert sanitize_settings(dict(clean)) == (clean, False)
+    green = {"language": "en", "font_size": 12, "theme": "green"}
+    assert sanitize_settings(dict(green)) == (green, False)
+
+
+def test_settings_theme_combo_follows_the_registry(tmp_path, qapp):
+    """The combo is built from theme.THEMES in registry order; a saved
+    green theme is preselected and an unknown value falls back to dark."""
+    from darspack.ui import theme
+    dlg = SettingsDialog(None, {"language": "fa", "font_size": 10,
+                                "theme": "green", "library": ""},
+                         tmp_path / "settings.json")
+    assert dlg.theme_choice.count() == len(theme.THEMES)
+    assert [dlg.theme_choice.itemData(i) for i in range(dlg.theme_choice.count())] \
+        == list(theme.THEMES)
+    assert dlg.theme_choice.currentData() == "green"
+    for i in range(dlg.theme_choice.count()):
+        label = dlg.theme_choice.itemText(i)
+        assert label and not label.startswith("settings_theme_")
+    dlg2 = SettingsDialog(None, {"language": "fa", "font_size": 10,
+                                 "theme": "bogus", "library": ""},
+                          tmp_path / "settings2.json")
+    assert dlg2.theme_choice.currentData() == "dark"
 
 
 def test_settings_dialog_theme_defaults_to_dark(tmp_path, qapp):
@@ -453,3 +475,75 @@ def test_settings_dialog_reset_restores_dark(tmp_path, qapp):
                          tmp_path / "settings.json")
     dlg._reset_defaults()
     assert dlg.theme_choice.currentData() == "dark"
+
+
+# --- crash-audit regressions (2026-11-28) -----------------------------------
+
+def test_sanitize_settings_repairs_infinite_font_size():
+    # json parses 1e400 (and bare Infinity) as float("inf"); int(inf)
+    # raises OverflowError, which the old except tuple never saw.
+    settings, damaged = app_module.sanitize_settings({"font_size": float("inf")})
+    assert settings["font_size"] == 10
+    assert damaged is True
+
+
+def test_load_settings_repairs_infinite_font_size(app_default):
+    path = app_default / "settings.json"
+    _write_settings(path, json.dumps({"font_size": 1e400}))
+    settings, settings_path, damaged = load_settings()
+    assert settings["font_size"] == 10
+    assert damaged is True
+
+
+def test_load_settings_survives_nul_in_library_path(app_default):
+    # A hand-edited "library" with an embedded NUL: Path.exists() returns
+    # False, but mkdir raises ValueError (not OSError) — the old except
+    # tuple let it escape load_settings, before any crash hook existed.
+    path = app_default / "settings.json"
+    _write_settings(path, json.dumps({"library": "C:\bad\x00dir"}))
+    settings, settings_path, damaged = load_settings()
+    assert "\x00" not in settings["library"]
+    assert damaged is True
+    assert settings_path.parent == app_default
+
+
+def test_apply_font_size_survives_infinite_font_size(qapp):
+    app_module.apply_font_size({"font_size": float("inf")}, qapp)
+    assert qapp.font().pointSize() == 10
+
+
+def test_excepthook_is_reentrancy_guarded(qapp, monkeypatch):
+    # The crash dialog runs a modal loop that still dispatches timers and
+    # paints; a faulting timer used to re-enter the hook inside its own
+    # dialog and stack one modal per firing.
+    old_hook = sys.excepthook
+    try:
+        app_module._install_excepthook()
+        dialogs_shown = []
+
+        def fake_critical(*a, **kw):
+            dialogs_shown.append(1)
+            # simulate a repeating exception source firing inside the
+            # modal loop: a second (re-entrant) excepthook call
+            sys.excepthook(ValueError, ValueError("repeat"), None)
+
+        monkeypatch.setattr(app_module.QMessageBox, "critical",
+                            staticmethod(fake_critical))
+        sys.excepthook(RuntimeError, RuntimeError("boom"), None)
+        assert len(dialogs_shown) == 1
+    finally:
+        sys.excepthook = old_hook
+
+
+def test_excepthook_without_app_never_creates_a_widget(qapp, monkeypatch):
+    # A widget without a QApplication aborts the process natively
+    # (qFatal): with no app instance the hook must only chain to the
+    # default excepthook.
+    old_hook = sys.excepthook
+    try:
+        app_module._install_excepthook()
+        monkeypatch.setattr(app_module.QApplication, "instance",
+                            staticmethod(lambda: None))
+        sys.excepthook(RuntimeError, RuntimeError("boom"), None)
+    finally:
+        sys.excepthook = old_hook

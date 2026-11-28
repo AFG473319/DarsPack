@@ -85,6 +85,12 @@ _SPACE_BEFORE_EXT_RE = re.compile(r"\s+(\.\w+)$")  # «x (1) .pdf» → «x.pdf�
 def strip_version_noise(name_norm: str) -> str:
     """Drop re-download/version noise from a match key (key only — the
     stored original_name is never touched). Pure helper, unit-testable."""
+    # Real Windows names are ≤255 chars; the noise-word substitutions
+    # leave whitespace runs that the extension regex backtracks over
+    # quadratically, so a hand-edited DB name of tens of KB could pin a
+    # core for minutes. Real names are unaffected by the cap.
+    if len(name_norm) > 1024:
+        name_norm = name_norm[:1024]
     cleaned = _NOISE_RE.sub(" ", name_norm)
     cleaned = _SPACE_BEFORE_EXT_RE.sub(r"\1", cleaned)
     return " ".join(cleaned.split())       # collapse the leftover spaces

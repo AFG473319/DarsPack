@@ -142,7 +142,19 @@ def export_package(conn, files_dir, file_ids, out_path, progress=None,
                     arc = f"files/{stored}"
                 else:
                     arc = f"files/{kept:03d} - {safe_name(entry['name'])}"
-                zf.write(src, arc)
+                try:
+                    zf.write(src, arc)
+                except OSError:
+                    # The file was deleted (a trash move) or locked
+                    # between the is_file() check and this write — a
+                    # mid-backup abort used to lose the whole ZIP. With
+                    # skip_missing=True (the backup path) it is reported
+                    # like any other missing file; a plain package export
+                    # still fails loudly, as before.
+                    if skip_missing:
+                        missing.append(entry["name"])
+                        continue
+                    raise
                 entry["path"] = arc
                 manifest["files"].append(entry)
                 if progress is not None:
@@ -224,8 +236,19 @@ def verify_package(zip_path, progress=None) -> VerifyReport:
     except (zipfile.BadZipFile, OSError):
         return VerifyReport(False, ["فایل بسته معتبر نیست یا باز نشد"])
     with zf_cm as zf:
-        names = set(zf.namelist())
         try:
+            names = set(zf.namelist())
+        except (zipfile.BadZipFile, OSError):
+            # a truncated central directory can surface here instead of
+            # at construction time
+            return VerifyReport(False, ["فایل بسته معتبر نیست یا باز نشد"])
+        try:
+            info = zf.getinfo("manifest.json")
+            if info.file_size > 10 * 1024 * 1024:
+                # a hostile package whose manifest member claims to be
+                # huge would otherwise be decompressed into RAM whole
+                return VerifyReport(
+                    False, ["manifest.json غیرعادی بزرگ است — بسته معتبر نیست"])
             manifest = json.loads(zf.read("manifest.json").decode("utf-8"))
         except KeyError:
             return VerifyReport(False, ["manifest.json در بسته نیست — بسته معتبر نیست"])

@@ -219,8 +219,15 @@ class Library:
             return
         known = {r["stored_name"] for r in self.conn.execute(
             "SELECT stored_name FROM files")}
+        try:
+            entries = list(self.files_dir.iterdir())
+        except OSError:
+            # An unreadable files/ folder (ACL, pulled drive) must not
+            # abort Library.open() — skip the sweep, the next open tries
+            # again.
+            return
         unknown = []
-        for p in self.files_dir.iterdir():
+        for p in entries:
             try:
                 is_f = p.is_file()
             except OSError:
@@ -314,10 +321,12 @@ class Library:
             except OSError:
                 continue
             meta_path = self.trash_meta_dir / f"{p.name}.json"
-            meta = {}
+            meta: dict = {}
             if meta_path.exists():
                 try:
-                    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+                    loaded = json.loads(meta_path.read_text(encoding="utf-8"))
+                    if isinstance(loaded, dict):
+                        meta = loaded
                 except Exception:
                     pass
             # Antivirus scans / concurrent moves on Windows can make stat()
@@ -327,8 +336,15 @@ class Library:
                 size, mtime = stat.st_size, stat.st_mtime
             except OSError:
                 size, mtime = 0, None
-            deleted_at = meta.get("deleted_at") or (
-                datetime.fromtimestamp(mtime).isoformat() if mtime is not None else "")
+            deleted_at = str(meta.get("deleted_at") or "") if meta.get(
+                "deleted_at") is not None else ""
+            if not deleted_at and mtime is not None:
+                try:
+                    deleted_at = datetime.fromtimestamp(mtime).isoformat()
+                except (OSError, ValueError, OverflowError):
+                    # a negative / extreme mtime (clock corruption) must
+                    # not stop the trash from being listed
+                    deleted_at = ""
             items.append({
                 "trash_name": p.name,
                 "original_name": meta.get("original_name") or p.name,
@@ -369,8 +385,12 @@ class Library:
                 dest = self.trash_dir / f"{stored_p.stem}~{n}{stored_p.suffix}"
 
             src_file = self.stored_path(row)
+            meta_dest = self.trash_meta_dir / f"{dest.name}.json"
             try:
-                os.replace(src_file, dest)
+                # The sidecar is written BEFORE the move: if the disk
+                # fills (or the meta write fails) the file has not moved
+                # yet, so the catalog row and files/ stay consistent and
+                # no orphan sidecar is left behind.
                 tag_rows = self.conn.execute(
                     "SELECT t.name FROM tags t JOIN file_tags ft ON ft.tag_id=t.id WHERE ft.file_id=?",
                     (file_id,)
@@ -392,11 +412,18 @@ class Library:
                     "note": row["note"] if "note" in row.keys() else "",
                     "tags": file_tags,
                 }
-                meta_dest = self.trash_meta_dir / f"{dest.name}.json"
                 meta_dest.write_text(
                     json.dumps(meta, ensure_ascii=False), encoding="utf-8")
+                os.replace(src_file, dest)
             except FileNotFoundError:
-                pass
+                # the file was already gone — the catalog row still goes
+                meta_dest.unlink(missing_ok=True)
+            except OSError:
+                # Locked by another program / disk full: leave the file
+                # and the catalog untouched, drop the sidecar we already
+                # wrote, and let the caller count this file as failed.
+                meta_dest.unlink(missing_ok=True)
+                raise
             trash_name = dest.name
         else:
             trash_name = ""
@@ -449,6 +476,33 @@ class Library:
         tags = raw_tags if isinstance(raw_tags, list) else []
         kind = db.resolve_kind(meta.get("kind"))
 
+        # A hand-edited or truncated sidecar can hold values whose mere
+        # binding raises (a dict into an INTEGER column →
+        # sqlite3.ProgrammingError, an int beyond 64 bits →
+        # OverflowError, a non-str subject name → TypeError in
+        # match_key). Everything suspect falls back to its blank default.
+        def _int_or_none(value):
+            if isinstance(value, bool) or value is None:
+                return None
+            try:
+                number = int(value)
+            except (TypeError, ValueError, OverflowError):
+                # OverflowError: json turns 1e400 into float("inf") and
+                # int(inf) raises it, like the font-size settings bug.
+                return None
+            return number if 0 <= number <= 40 else None
+
+        chapter = _int_or_none(meta.get("chapter"))
+        lesson = _int_or_none(meta.get("lesson"))
+        school_year = meta.get("school_year")
+        school_year = (school_year.strip()
+                       if isinstance(school_year, str) and school_year.strip()
+                       else None)
+        note = meta.get("note", "")
+        note = note if isinstance(note, str) else ""
+        subject_name = meta.get("subject_name")
+        subject_name = subject_name if isinstance(subject_name, str) else None
+
         # Atomic restore: file move is performed inside the DB transaction.
         # If filesystem move fails, SQLite transaction rolls back.
         # If DB insert fails, the file has not been moved from .trash/ yet.
@@ -475,7 +529,6 @@ class Library:
                     (subject_id,)).fetchone()
                 if row is None:
                     subject_id = None
-            subject_name = meta.get("subject_name")
             if subject_id is None and subject_name:
                 subject_id = db.get_or_create(
                     self.conn, "subjects", subject_name)
@@ -497,9 +550,8 @@ class Library:
                     school_year, available, note)
                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)""",
                 (dest.name, original_name, normalize(original_name), sha, size,
-                 imported_at, subject_id, meta.get("chapter"),
-                 meta.get("lesson"), kind, meta.get("school_year"),
-                 meta.get("note", "") or ""))
+                 imported_at, subject_id, chapter, lesson, kind,
+                 school_year, note))
             new_id = cur.lastrowid
 
             for t in tags:
@@ -536,7 +588,11 @@ class Library:
         deleted = 0
         failed_names: list[str] = []
         if self.trash_dir.exists():
-            for p in list(self.trash_dir.iterdir()):
+            try:
+                trash_entries = list(self.trash_dir.iterdir())
+            except OSError:
+                trash_entries = []      # unreadable folder: nothing to clear
+            for p in trash_entries:
                 try:
                     if not p.is_file():
                         continue
@@ -546,7 +602,11 @@ class Library:
                     continue
                 deleted += 1
         if self.trash_meta_dir.exists():
-            for m in list(self.trash_meta_dir.iterdir()):
+            try:
+                meta_entries = list(self.trash_meta_dir.iterdir())
+            except OSError:
+                meta_entries = []
+            for m in meta_entries:
                 try:
                     if not m.is_file():
                         continue

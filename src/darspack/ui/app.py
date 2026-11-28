@@ -75,7 +75,7 @@ def sanitize_settings(settings: dict) -> tuple[dict, bool]:
     if language not in ("fa", "en"):
         settings["language"] = "fa"
         damaged = True
-    if settings.get("theme", "dark") not in ("dark", "light"):
+    if settings.get("theme", "dark") not in theme.THEMES:
         settings["theme"] = "dark"
         damaged = True
     raw_size = settings.get("font_size", 10)
@@ -85,7 +85,10 @@ def sanitize_settings(settings: dict) -> tuple[dict, bool]:
     else:
         try:
             size = int(raw_size)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
+            # OverflowError: json parses 1e400 (and bare Infinity) as
+            # float("inf"), and int(inf) raises it — a value TypeError
+            # and ValueError never see.
             settings["font_size"] = 10
             damaged = True
         else:
@@ -192,13 +195,15 @@ def load_settings() -> tuple[dict, Path, bool]:
             library = candidate
     try:
         library.mkdir(parents=True, exist_ok=True)
-    except OSError:
+    except (OSError, ValueError):
+        # ValueError: a hand-edited path with an embedded NUL character —
+        # not an OSError, and it runs before any dialog could catch it.
         library = DEFAULT_LIBRARY
         settings["library"] = str(library)
         damaged = True
         try:
             library.mkdir(parents=True, exist_ok=True)
-        except OSError:
+        except (OSError, ValueError):
             pass
     settings.setdefault("library", str(library))
     settings.setdefault("language", "fa")
@@ -226,7 +231,7 @@ def apply_font_size(settings: dict, app: QApplication | None = None) -> None:
         font = QFont(theme.load_fonts())
         try:
             size = int(settings.get("font_size", theme.BASE_FONT_SIZE))
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             size = theme.BASE_FONT_SIZE
         size = max(FONT_SIZE_MIN, min(FONT_SIZE_MAX, size))
         font.setPointSize(size)
@@ -262,17 +267,36 @@ def _install_excepthook() -> None:
     bridge.report.connect(bridge.show)
     _install_excepthook._bridge = bridge      # keep it alive
 
+    showing = False               # re-entrancy guard (see hook below)
+
     def hook(etype, value, tb):
-        text = "".join(traceback.format_exception(etype, value, tb))[-1500:]
+        # The QMessageBox runs an application-modal event loop that still
+        # dispatches timers and paints. A faulting periodic timer or a
+        # paint callback that raises on every repaint would otherwise
+        # re-enter this hook inside its own dialog, stacking one modal
+        # per firing until the stack runs out. One dialog per exception
+        # burst is enough; the rest just chain to the default hook.
+        nonlocal showing
+        if showing:
+            return
+        showing = True
         try:
+            text = "".join(
+                traceback.format_exception(etype, value, tb))[-1500:]
             app = QApplication.instance()
             if app is not None and QThread.currentThread() != app.thread():
                 bridge.report.emit(text)
-            else:
+            elif app is not None:
                 QMessageBox.critical(None, APP_NAME, text)
+            else:
+                # No QApplication (startup/teardown window): a QWidget
+                # here would abort the process natively (qFatal), so
+                # only the default hook runs.
+                sys.__excepthook__(etype, value, tb)
         except Exception:
             pass
-        sys.__excepthook__(etype, value, tb)
+        finally:
+            showing = False
 
     sys.excepthook = hook
 
@@ -322,11 +346,15 @@ def acquire_instance_lock(library: Path) -> QLockFile | None:
 
 
 def run() -> None:
-    settings, settings_path, damaged = load_settings()
-    i18n.set_language(settings.get("language", "fa"))
-
+    # The QApplication and the crash hook exist BEFORE settings are read:
+    # load_settings touches the filesystem (settings.json, mkdir), and an
+    # exception there used to run before any hook — a silent death in the
+    # windowed exe, which has no console to print a traceback to.
     app = QApplication(sys.argv)
     _install_excepthook()
+
+    settings, settings_path, damaged = load_settings()
+    i18n.set_language(settings.get("language", "fa"))
     # A second copy shows a message and exits instead of opening
     # a second window on the same library; permission/path errors report cleanly.
     lock, lock_err = _try_acquire_instance_lock(Path(settings["library"]))
@@ -360,6 +388,17 @@ def run() -> None:
     apply_font_size(settings, app)
 
     from .main_window import MainWindow
-    window = MainWindow(Path(settings["library"]), settings, settings_path)
+    try:
+        window = MainWindow(Path(settings["library"]), settings, settings_path)
+    except Exception as exc:
+        # A corrupt or unopenable catalog (power loss, a pulled USB
+        # drive, a locked db) used to die with the raw Python traceback.
+        # The library files are untouched — say so in Persian and exit
+        # cleanly; the backup/restore guide is the recovery path.
+        QMessageBox.critical(
+            None, APP_NAME,
+            i18n.tr("library_open_failed_msg").format(
+                path=settings["library"], err=exc.__class__.__name__))
+        return
     window.show()
     sys.exit(app.exec())

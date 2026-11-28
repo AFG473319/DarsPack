@@ -106,6 +106,7 @@ STRINGS = {
         "settings_theme": "پوسته",
         "settings_theme_dark": "تیره",
         "settings_theme_light": "روشن",
+        "settings_theme_green": "سبز",
         "settings_lib": "پوشه‌ی کتابخانه",
         "settings_lib_placeholder": "مسیر پوشه‌ی کتابخانه را انتخاب کنید…",
         "settings_reset": "بازنشانی پیش‌فرض",
@@ -231,6 +232,7 @@ STRINGS = {
         "trash_empty_confirm": "آیا مطمئن هستید که می‌خواهید تمام فایل‌های سطل زباله را برای همیشه پاک کنید؟ این عملیات غیرقابل بازگشت است.",
         "trash_empty_done": "سطل زباله پاک‌سازی شد ({0} فایل حذف شد).",
         "trash_empty_partial": "سطل زباله پاک‌سازی شد ({0} فایل حذف شد، {1} فایل حذف نشد — شاید در برنامه‌ی دیگری باز است).",
+        "trash_empty_failed": "پاک‌سازی ممکن نشد — پایگاه داده مشغول است. چند لحظه بعد دوباره امتحان کنید.",
         "trash_restore_done": "{0} فایل با موفقیت به کتابخانه بازگردانده شد.",
         "trash_no_selection": "هیچ فایلی برای بازیابی انتخاب نشده است.",
         "trash_empty_state": "سطل زباله خالی است.",
@@ -356,6 +358,7 @@ STRINGS = {
         "pkg_cancelled": "عملیات لغو شد.",
         "pkg_empty": "این بسته فایلی برای وارد کردن ندارد.",
         "lock_open_failed": "باز کردن پوشه‌ی کتابخانه ممکن نشد: {path}",
+        "library_open_failed_msg": "کتابخانه در «{path}» باز نشد ({err}). پایگاه داده ممکن است خراب یا قفل شده باشد؛ فایل‌هایت دست‌نخورده مانده‌اند و برنامه بسته می‌شود. با راهنمای بازگردانی پشتیبان می‌توانی داده‌ها را برگردانی.",
     },
     "en": {
         "app_title": "DarsPack",
@@ -451,6 +454,7 @@ STRINGS = {
         "settings_theme": "Theme",
         "settings_theme_dark": "Dark",
         "settings_theme_light": "Light",
+        "settings_theme_green": "Green",
         "settings_lib": "Library folder",
         "settings_lib_placeholder": "Choose library folder path…",
         "settings_reset": "Reset defaults",
@@ -576,6 +580,7 @@ STRINGS = {
         "trash_empty_confirm": "Are you sure you want to permanently delete all files in the trash? This cannot be undone.",
         "trash_empty_done": "Trash bin emptied ({0} files deleted).",
         "trash_empty_partial": "Trash emptied ({0} files deleted, {1} could not be deleted — maybe open in another program).",
+        "trash_empty_failed": "Could not empty the trash — the database is busy. Try again in a moment.",
         "trash_restore_done": "{0} file(s) restored to library.",
         "trash_no_selection": "No files selected to restore.",
         "trash_empty_state": "Trash bin is empty.",
@@ -701,6 +706,7 @@ STRINGS = {
         "pkg_cancelled": "Operation cancelled.",
         "pkg_empty": "This package contains no files to import.",
         "lock_open_failed": "Could not open the library folder: {path}",
+        "library_open_failed_msg": "The library at \"{path}\" could not be opened ({err}). The database may be corrupt or locked; your files are untouched and the app now closes. Use the backup restore guide to recover your data.",
     },
 }
 
@@ -716,7 +722,10 @@ def language() -> str:
 
 def tr(key: str, lang: str | None = None) -> str:
     active = lang or _current
-    return STRINGS[active].get(key, STRINGS["fa"].get(key, key))
+    # an explicit lang outside the table ("fa-IR", "de") must fall back
+    # to fa, not raise KeyError — set_language validates, this does not
+    table = STRINGS.get(active, STRINGS["fa"])
+    return table.get(key, STRINGS["fa"].get(key, key))
 
 
 def num(value, lang: str | None = None) -> str:

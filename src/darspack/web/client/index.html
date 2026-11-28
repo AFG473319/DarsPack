@@ -303,7 +303,20 @@ const MAX_UPLOAD_BYTES = 200 * 1024 * 1024;  // L1: same limit as the
 let subjectFilter = null;      // null = همه; 'u' = بدون درس; else subject id
 let subjects = [];             // from /api/subjects: {id, name, count}
 let unclassified = 0;
-const currentPin = () => localStorage.getItem('darspack-pin') || '';
+// Some hardened school browsers block site data entirely: touching
+// localStorage throws SecurityError, which used to leave the page blank
+// (top-level throw in currentPin) or stuck on «در حال بررسی…». Treat
+// storage failures as "no stored pin" everywhere.
+function storageGet(key) {
+  try { return localStorage.getItem(key); } catch (e) { return null; }
+}
+function storageSet(key, value) {
+  try { localStorage.setItem(key, value); } catch (e) {}
+}
+function storageDel(key) {
+  try { localStorage.removeItem(key); } catch (e) {}
+}
+const currentPin = () => storageGet('darspack-pin') || '';
 
 function latinDigits(s) {
   return String(s)
@@ -328,7 +341,7 @@ async function api(path, options) {
   if (res.status === 403) {
     let data = {};
     try { if (res.json) data = await res.json(); } catch (_) {}
-    localStorage.removeItem('darspack-pin');
+    storageDel('darspack-pin');
     showPin();
     const err = new Error(data.error === 'lockout' ? 'lockout' : 'bad pin');
     err.code = data.error || 'pin';
@@ -358,7 +371,7 @@ function showFiles() {
 }
 
 function logoutPin() {
-  localStorage.removeItem('darspack-pin');
+  storageDel('darspack-pin');
   $('pin').value = '';
   $('pinerr').textContent = '';
   showPin();
@@ -391,13 +404,13 @@ async function savePin() {
   const btn = $('pinbtn');
   btn.disabled = true;
   btn.textContent = 'در حال بررسی…';
-  localStorage.setItem('darspack-pin', cleanPin);
+  storageSet('darspack-pin', cleanPin);
   try {
     await search();                       // rejects on a wrong PIN
     showFiles();
     loadSubjects().catch(() => {});
   } catch (e) {
-    localStorage.removeItem('darspack-pin');
+    storageDel('darspack-pin');
     if (e && e.code === 'lockout') {
       $('pinerr').textContent = 'به دلیل اشتباه پیاپی، ۳۰ ثانیه قفل شد؛ کمی صبر کنید.';
     } else if (e && e.code === 'pin') {
@@ -633,7 +646,7 @@ async function upload() {
               `در حال ارسال ${faNum(i + 1)} از ${faNum(files.length)} (${faNum(pct)}٪): ${file.name}`;
           });
         if (res.status === 403) {
-          localStorage.removeItem('darspack-pin');
+          storageDel('darspack-pin');
           showPin();
           $('pinerr').textContent = (res.data && res.data.error === 'lockout')
             ? 'به دلیل اشتباه پیاپی، ۳۰ ثانیه قفل شد؛ کمی صبر کنید.'

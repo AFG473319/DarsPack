@@ -29,7 +29,7 @@ src/darspack/
 │   └── schoolyear.py     # Jalali school-year helpers (Mehr→Shahrivar span)          
 ├── ui/                   # PySide6 desktop client
 │   ├── app.py            # QApplication wiring, language toggle, theme, fonts
-│   ├── theme.py          # brand palette + QSS tokens, bundled Vazirmatn loader
+│   ├── theme.py          # theme registry (dark/light/green) + QSS tokens, bundled Vazirmatn
 │   ├── icons.py          # tinted Lucide SVGs (cached pixmaps)
 │   ├── delegates.py      # table painters (kind badges, BiDi filename + extension pills)
 │   ├── main_window.py    # app bar + toolbar, library table, filters, empty states,

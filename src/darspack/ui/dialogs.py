@@ -35,7 +35,7 @@ from ..core.normalize import latin_digits, match_key, persian_digits
 from ..core.stats import library_stats as library_stats   # re-exported for callers
 from ..core.suggest import learn_hint, load_hints, suggest
 from ..i18n import STRINGS, num, tr
-from .workers import FeedbackPoster, PackageWorker, start_worker
+from .workers import LINGERING_THREADS, FeedbackPoster, PackageWorker, start_worker
 from .smooth_scroll import enable_smooth_scroll
 from .delegates import FileNameDelegate, FileNameLabel, KeycapDelegate, KindBadgeDelegate
 from . import icons, theme
@@ -306,7 +306,13 @@ def load_pending(parent) -> list:
     if root is None:
         return []
     data = _json_read(root / "feedback_pending.json")
-    return data if isinstance(data, list) else []
+    if not isinstance(data, list):
+        return []
+    # A partially-written or hand-edited queue can hold non-dict
+    # elements; callers index ["payload"] on them and would crash on
+    # dialog open. Keep only well-shaped entries.
+    return [e for e in data
+            if isinstance(e, dict) and isinstance(e.get("payload"), dict)]
 
 
 def save_pending(parent, entries: list) -> bool:
@@ -504,7 +510,11 @@ class FeedbackDialog(QDialog):
 
         draft = load_draft(parent)
         if draft:
-            self._set_stars(int(draft.get("rating") or 0))
+            try:
+                rating = int(draft.get("rating") or 0)
+            except (TypeError, ValueError):
+                rating = 0   # a corrupt draft must not crash the dialog
+            self._set_stars(rating)
             key = draft.get("category")
             if key:
                 idx = self.category.findData(key)
@@ -1050,7 +1060,15 @@ def _stop_pkg_thread(dialog) -> None:
         try:
             if thread.isRunning():
                 thread.quit()
-                thread.wait()
+                if not thread.wait(5000) and thread.isRunning():
+                    # Cancel only bites at the next progress callback, so
+                    # one large file can outlast any wait — and an
+                    # unbounded wait() froze the GUI for that whole file.
+                    # Destroying a running QThread aborts the process
+                    # (qFatal): unparent and park it instead (see
+                    # LINGERING_THREADS in workers.py).
+                    thread.setParent(None)
+                    LINGERING_THREADS.append(thread)
         except RuntimeError:
             pass
 
@@ -1842,15 +1860,21 @@ class SettingsDialog(QDialog):
         self.font_size.setSuffix(" pt")
         try:
             _font_size = int(settings.get("font_size", 10))
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
+            # OverflowError: json turns 1e400 into float("inf") and
+            # int(inf) raises it (same gap as sanitize_settings in app.py)
             _font_size = 10  # damaged value (H5): fall back, don't crash
         self.font_size.setValue(max(8, min(18, _font_size)))
 
+        # One item per registered theme (theme.THEMES order); each name
+        # needs an i18n label pair «settings_theme_<name>» — a parity
+        # test in tests/test_theme.py enforces that.
         self.theme_choice = QComboBox()
-        self.theme_choice.addItem(tr("settings_theme_dark"), "dark")
-        self.theme_choice.addItem(tr("settings_theme_light"), "light")
-        self.theme_choice.setCurrentIndex(
-            0 if settings.get("theme", "dark") != "light" else 1)
+        for theme_name in theme.THEMES:
+            self.theme_choice.addItem(tr(f"settings_theme_{theme_name}"),
+                                      theme_name)
+        index = self.theme_choice.findData(settings.get("theme", "dark"))
+        self.theme_choice.setCurrentIndex(index if index >= 0 else 0)
 
         self.library = QLineEdit(str(settings.get("library", "")))
         self.library.setPlaceholderText(tr("settings_lib_placeholder"))
@@ -2162,22 +2186,30 @@ class ShareDialog(QDialog):
         # weakest link. The dependency-free URL list above stays. The QR
         # sits on a padded white card instead of a bare white block.
         if lan is not None:
-            from PySide6.QtSvgWidgets import QSvgWidget
-            qr = QSvgWidget()
-            qr.load(qr_svg_bytes(lan))
-            qr.setFixedSize(180, 180)
-            card = QFrame()
-            card.setObjectName("QrCard")
-            card.setStyleSheet(
-                "QFrame#QrCard { background: #ffffff; border: 1px solid #d7deea; border-radius: 12px; }")
-            card_layout = QVBoxLayout(card)
-            card_layout.setContentsMargins(10, 10, 10, 10)
-            card_layout.addWidget(qr, 0, Qt.AlignCenter)
-            qr_cap = QLabel(tr("qr_caption"))
-            qr_cap.setObjectName("DialogHint")
-            qr_cap.setAlignment(Qt.AlignCenter)
-            layout.addWidget(qr_cap)
-            layout.addWidget(card, 0, Qt.AlignCenter)
+            try:
+                from PySide6.QtSvgWidgets import QSvgWidget
+                qr = QSvgWidget()
+                qr.load(qr_svg_bytes(lan))
+                qr.setFixedSize(180, 180)
+                card = QFrame()
+                card.setObjectName("QrCard")
+                card.setStyleSheet(
+                    "QFrame#QrCard { background: #ffffff; border: 1px solid #d7deea; border-radius: 12px; }")
+                card_layout = QVBoxLayout(card)
+                card_layout.setContentsMargins(10, 10, 10, 10)
+                card_layout.addWidget(qr, 0, Qt.AlignCenter)
+                qr_cap = QLabel(tr("qr_caption"))
+                qr_cap.setObjectName("DialogHint")
+                qr_cap.setAlignment(Qt.AlignCenter)
+                layout.addWidget(qr_cap)
+                layout.addWidget(card, 0, Qt.AlignCenter)
+            except Exception:
+                # A build without the qrcode dependency (it is bundled by
+                # static analysis of this lazy import, so a stripped venv
+                # can ship without it) or a QR that cannot encode the URL
+                # must not crash the share dialog — the plain-URL list
+                # above already covers the flow.
+                pass
         hint_lbl = QLabel(tr("share_hint"))
         hint_lbl.setObjectName("DialogHint")
         hint_lbl.setAlignment(Qt.AlignCenter)
@@ -2833,7 +2865,15 @@ class TrashDialog(QDialog):
             QMessageBox.Yes | QMessageBox.No,
             QMessageBox.No,
         ) == QMessageBox.Yes:
-            result = self.lib.empty_trash()
+            try:
+                result = self.lib.empty_trash()
+            except sqlite3.OperationalError:
+                # the last UI-triggered DB write without a lock guard:
+                # a phone upload's transaction can outlast the 5 s busy
+                # timeout — same treatment as the other save paths
+                QMessageBox.warning(self, tr("trash_empty_btn"),
+                                    tr("trash_empty_failed"))
+                return
             deleted, failed = result["deleted"], result["failed"]
             if failed:
                 QMessageBox.information(

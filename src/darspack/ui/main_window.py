@@ -34,7 +34,7 @@ from . import dialogs, icons, theme
 from .delegates import FileNameDelegate, FileNameLabel, KindBadgeDelegate
 from .flow_layout import FlowLayout
 from .smooth_scroll import enable_smooth_scroll
-from .workers import ImportWorker, start_worker
+from .workers import LINGERING_THREADS, ImportWorker, start_worker
 
 if TYPE_CHECKING:      # F4 (perf audit): ShareServer pulls http/ssl/email —
     from ..web.server import ShareServer   # only needed when sharing starts
@@ -1285,7 +1285,9 @@ class MainWindow(QMainWindow):
 
     def showEvent(self, event) -> None:
         super().showEvent(event)
-        self._apply_dark_titlebar()
+        # The native titlebar follows the saved theme at startup too,
+        # not just after a Settings change.
+        self._apply_dark_titlebar(theme.theme_is_dark(theme.active_theme()))
         if not getattr(self, "_welcome_checked", False):
             self._welcome_checked = True
             if (self.settings.get("show_welcome", True) and
@@ -1850,7 +1852,17 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage(tr("err_file_gone"), 3000)
             self.refresh()
             return
-        if dialogs.MetadataDialog(self, self.lib, file_id).exec():
+        try:
+            dialog = dialogs.MetadataDialog(self, self.lib, file_id)
+        except ValueError:
+            # The row vanished between the check above and the dialog's
+            # own re-query (a phone delete while sharing, a second app
+            # instance): degrade to the same «فایل دیگر نیست» nudge the
+            # pre-check shows, instead of a crash dialog.
+            self.statusBar().showMessage(tr("err_file_gone"), 3000)
+            self.refresh()
+            return
+        if dialog.exec():
             self.reload_filters()
             self.refresh()
 
@@ -1876,7 +1888,7 @@ class MainWindow(QMainWindow):
             return
         theme.apply_theme(app, self.settings.get("theme", "dark"))
         self._refresh_theme_icons()
-        self._apply_dark_titlebar(theme.active_theme() != "light")
+        self._apply_dark_titlebar(theme.theme_is_dark(theme.active_theme()))
 
     def _refresh_theme_icons(self) -> None:
         """Re-tint the pixmaps that were baked at construction time.
@@ -2100,5 +2112,15 @@ class MainWindow(QMainWindow):
             # start_worker only fires once run() returns, and a worker
             # still mid-file has not emitted done yet.
             thread.quit()
-            thread.wait(5000 if worker is not None
-                        and hasattr(worker, "cancel") else 10000)
+            waited = thread.wait(5000 if worker is not None
+                                 and hasattr(worker, "cancel") else 10000)
+            if not waited and thread.isRunning():
+                # The import's cancel flag only takes effect between
+                # files: one big file (a 1 GB video over USB-2) or a
+                # feedback POST can outlast any reasonable wait, and
+                # destroying a running QThread aborts the process
+                # (qFatal). Unparent it — the closing window can no
+                # longer destroy it — and park a reference until it
+                # finishes on its own (see LINGERING_THREADS).
+                thread.setParent(None)
+                LINGERING_THREADS.append(thread)

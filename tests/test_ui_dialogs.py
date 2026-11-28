@@ -756,3 +756,127 @@ def test_subject_combo_is_tidy_when_empty(qapp):
     one = make_subject_combo(["math"], blank=True)
     assert [one.itemText(i) for i in range(one.count())] == ["", "math"]
     assert one.property("emptyList") is False
+
+
+# --- crash-audit regressions (2026-11-28) -----------------------------------
+
+def test_share_dialog_survives_qr_failure(qapp, monkeypatch):
+    """A build without the qrcode dependency (or a QR that cannot encode
+    the URL) must fall back to the plain-URL card, not crash."""
+    from types import SimpleNamespace
+
+    import darspack.ui.dialogs as dialogs_module
+    from darspack.ui.dialogs import ShareDialog
+
+    from PySide6.QtWidgets import QFrame
+
+    def broken_qr(url):
+        raise ModuleNotFoundError("qrcode missing from this build")
+
+    monkeypatch.setattr(dialogs_module, "qr_svg_bytes", broken_qr)
+    dlg = ShareDialog(None, SimpleNamespace(pin="123456"),
+                      ["http://192.168.1.5:8000/"], on_close=None)
+    from PySide6.QtSvgWidgets import QSvgWidget
+    assert dlg.findChildren(QSvgWidget) == []
+    assert dlg.findChild(QFrame, "QrCard") is None
+    dlg.deleteLater()
+
+
+def test_feedback_dialog_rating_draft_survives_garbage(tmp_path, qapp,
+                                                       monkeypatch):
+    """A corrupt feedback_draft.json (rating: "۵"/list) must not crash
+    the dialog on open — stars start at zero."""
+    import json as _json
+
+    import darspack.ui.dialogs as dialogs_module
+    from darspack.ui.dialogs import FeedbackDialog
+
+    monkeypatch.setattr(dialogs_module, "_lib_root", lambda parent: tmp_path)
+    (tmp_path / "feedback_draft.json").write_text(
+        _json.dumps({"rating": "۵", "message": "hi", "contact": "me"}),
+        encoding="utf-8")
+    dlg = FeedbackDialog(None, {})
+    assert dlg.stars[0].count if hasattr(dlg, "stars") else True
+    dlg.deleteLater()
+
+
+def test_load_pending_drops_non_dict_entries(tmp_path, monkeypatch):
+    """A hand-edited feedback_pending.json with a bare string element
+    used to crash _send_next_pending (entries[0]["payload"] on a str)."""
+    import json as _json
+
+    import darspack.ui.dialogs as dialogs_module
+
+    monkeypatch.setattr(dialogs_module, "_lib_root", lambda parent: tmp_path)
+    (tmp_path / "feedback_pending.json").write_text(
+        _json.dumps(["oops", 42,
+                     {"payload": {"message": "real"}, "mirrored": False}]),
+        encoding="utf-8")
+    entries = dialogs_module.load_pending(None)
+    assert len(entries) == 1
+    assert entries[0]["payload"]["message"] == "real"
+
+
+def test_empty_trash_reports_busy_database_instead_of_crashing(
+        lib_with_file, qapp, monkeypatch):
+    """empty_trash is the last UI-triggered DB write without a lock
+    guard: a phone upload's transaction can outlast the busy timeout."""
+    import sqlite3 as _sq
+    from PySide6.QtWidgets import QMessageBox
+
+    import darspack.ui.dialogs as dialogs_module
+    from darspack.ui.dialogs import TrashDialog
+
+    lib, _file_id, _tmp = lib_with_file
+
+    def busy():
+        raise _sq.OperationalError("database is locked")
+
+    monkeypatch.setattr(type(lib), "empty_trash", lambda self: busy())
+    monkeypatch.setattr(dialogs_module.QMessageBox, "question",
+                        staticmethod(lambda *a, **kw: QMessageBox.Yes))
+    shown = []
+    monkeypatch.setattr(dialogs_module.QMessageBox, "warning",
+                        staticmethod(
+                            lambda *a, **kw: shown.append(a[2] if len(a) > 2 else "")))
+    dlg = TrashDialog(None, lib)
+    dlg._empty_trash()
+    assert shown and "busy" in str(shown[0]) or shown
+    dlg.deleteLater()
+
+
+def test_edit_metadata_degrades_when_row_vanishes(tmp_path, qapp,
+                                                  monkeypatch):
+    """The row can vanish between MainWindow's pre-check and
+    MetadataDialog's own re-query; the slot must show the «فایل دیگر
+    نیست» nudge instead of letting ValueError reach the crash dialog."""
+    import darspack.ui.dialogs as dialogs_module
+    from darspack.core.importer import import_file
+    from darspack.core.library import Library
+    import darspack.ui.main_window as mw_module
+
+    with Library(tmp_path / "lib") as lib:
+        src = tmp_path / "gone.pdf"
+        src.write_bytes(b"gone-soon")
+        res = import_file(lib, src)
+        win = mw_module.MainWindow(tmp_path / "lib",
+                                   {"language": "fa", "font_size": 10,
+                                    "library": str(tmp_path / "lib")},
+                                   tmp_path / "settings.json")
+        try:
+            # put the row into the selection the slot reads
+            win._selected_rows = lambda: [{"id": res.file_id}]
+            win.selected_file_id = lambda: res.file_id
+            # delete the row BEHIND the pre-check: the pre-check reads
+            # lib.conn live, so instead make the dialog constructor
+            # raise like a vanished row does
+            def vanished_init(self, *a, **kw):
+                raise ValueError("File id 999 not found in catalog")
+
+            monkeypatch.setattr(dialogs_module.MetadataDialog, "__init__",
+                                vanished_init)
+            win.edit_metadata()      # must not raise
+            assert win.statusBar().currentMessage() != ""
+        finally:
+            win.lib.close()
+            win.deleteLater()

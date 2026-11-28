@@ -919,3 +919,67 @@ def test_extractor_handles_utf8_bom_and_large_text_boundary(tmp_path):
     out_big = extractor.extract_preview(big_txt, max_chars=200)
     assert out_big.startswith("aس")
     assert "[truncated]" in out_big
+
+
+# --- crash-audit regressions (2026-11-28) -----------------------------------
+
+def test_tools_call_with_non_string_name_is_an_error_not_a_crash(mcp_server):
+    # {"name": ["x"]} used to raise TypeError on the dict membership test
+    # OUTSIDE the per-tool guard, killing the whole server process — i.e.
+    # the agent connection — on one malformed message.
+    req = {"jsonrpc": "2.0", "id": 9, "method": "tools/call",
+           "params": {"name": ["x"], "arguments": {}}}
+    resp = mcp_server.handle_request(req)
+    assert resp["id"] == 9
+    assert resp["error"]["code"] == -32601
+
+    req_obj = {"jsonrpc": "2.0", "id": 10, "method": "tools/call",
+               "params": {"name": {"a": 1}}}
+    resp = mcp_server.handle_request(req_obj)
+    assert resp["error"]["code"] == -32601
+
+
+def test_run_stdio_server_answers_parse_errors_and_bom(tmp_path, monkeypatch):
+    import io
+    from darspack.mcp.server import run_stdio_server
+
+    # A corrupted line used to be silently skipped: the client hangs
+    # forever waiting for a reply it thinks it already got. And an
+    # utf-8-sig first line (BOM) failed json.loads the same way.
+    stdin_buf = io.BytesIO(
+        b"{this is not json\n"
+        b"\xef\xbb\xbf{\"jsonrpc\": \"2.0\", \"id\": 1, \"method\": \"ping\"}\n")
+    stdout_buf = io.BytesIO()
+
+    class _FakeIn:
+        buffer = stdin_buf
+
+    class _FakeOut:
+        buffer = stdout_buf
+
+    monkeypatch.setattr(sys, "stdin", _FakeIn())
+    monkeypatch.setattr(sys, "stdout", _FakeOut())
+    run_stdio_server(str(tmp_path / "lib"))
+    stdout_buf.seek(0)
+    responses = [json.loads(line)
+                 for line in stdout_buf.read().splitlines() if line.strip()]
+    assert len(responses) == 2
+    assert responses[0]["id"] is None
+    assert responses[0]["error"]["code"] == -32700
+    assert responses[1]["id"] == 1          # the BOM-prefixed ping answered
+    assert responses[1]["result"] == {}
+
+
+def test_run_stdio_server_bails_out_without_pipes(tmp_path, monkeypatch):
+    # Launched under pythonw (or with closed pipes), sys.stdin/stdout are
+    # None: the old code died with AttributeError before producing any
+    # diagnostic. Now it explains itself on stderr and exits.
+    import io
+    from darspack.mcp.server import run_stdio_server
+
+    monkeypatch.setattr(sys, "stdin", None)
+    monkeypatch.setattr(sys, "stdout", io.StringIO())
+    stderr_buf = io.StringIO()
+    monkeypatch.setattr(sys, "stderr", stderr_buf)
+    assert run_stdio_server(str(tmp_path / "lib")) == 2
+    assert "stdin" in stderr_buf.getvalue()

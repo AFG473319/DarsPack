@@ -1,6 +1,8 @@
 """Tests for the LAN share server (PIN gate, search, download, upload)."""
 import http.client
 import json
+import socket
+import sqlite3
 import tempfile
 import threading
 import time
@@ -976,3 +978,88 @@ def test_empty_trash_before_upload_does_not_busy_lock_server(server):
     )
     assert status == 200
     assert reply["status"] == "imported"
+
+
+# --- crash-audit regressions (2026-11-28) ----------------------------------
+
+def test_check_pin_non_ascii_is_just_a_failure(tmp_path):
+    # hmac.compare_digest raises TypeError on non-ASCII str — a classmate
+    # retyping the URL with Persian digits (?pin=۱۲۳۴۵۶) used to kill the
+    # request thread. It must be an ordinary wrong-PIN attempt.
+    share = ShareServer(str(tmp_path / "lib"))
+    assert share.check_pin("10.0.1.7", "۱۲۳۴۵۶") is False
+    assert share.check_pin("10.0.1.7", "pin\u200f") is False
+    assert share._fails["10.0.1.7"]            # counted like any wrong pin
+    assert share.check_pin("10.0.1.7", share.pin)   # correct pin still works
+
+
+def test_api_db_error_returns_500_json(server, monkeypatch):
+    # A corrupt/locked catalog must answer JSON 500, never kill the
+    # request thread (in the windowed exe stderr is None, so an escaping
+    # exception popped the desktop crash dialog once per request).
+    share, _ = server
+
+    def boom(conn):
+        raise sqlite3.DatabaseError("file is not a database")
+
+    monkeypatch.setattr("darspack.web.sync.catalog_manifest", boom)
+    status, body = _get(
+        f"http://127.0.0.1:{share.port}/api/manifest?pin={share.pin}")
+    assert status == 500
+    assert json.loads(body) == {"error": "db"}
+    # the server itself survives
+    status, _ = _get(f"http://127.0.0.1:{share.port}/")
+    assert status == 200
+
+
+def test_upload_disk_full_returns_507_json(server, monkeypatch):
+    # Disk filled between the free-space check and the copy (raced by a
+    # concurrent upload, or antivirus holding the staged file): the phone
+    # already uploaded the whole body, so it must get 507 JSON instead of
+    # a silently dropped connection.
+    share, _ = server
+
+    def no_space(*a, **kw):
+        raise OSError("No space left on device")
+
+    monkeypatch.setattr("darspack.core.importer.import_file", no_space)
+    status, reply = _post(
+        f"http://127.0.0.1:{share.port}/api/upload?pin={share.pin}&name=x.pdf",
+        b"phone-bytes",
+    )
+    assert status == 507
+    assert reply == {"error": "space"}
+
+
+def test_oversized_request_line_does_not_kill_server(ro_server):
+    # A header line >64 KiB raises http.client.LineTooLong, which is NOT
+    # a ValueError: it used to escape the request-level catch, kill the
+    # handler thread and (in the windowed exe) pop a crash dialog.
+    share, _ = ro_server
+    sock = socket.create_connection(("127.0.0.1", share.port), timeout=5)
+    try:
+        sock.sendall(
+            b"GET / HTTP/1.1\r\nHost: x\r\njunk: "
+            + b"a" * 70000 + b"\r\n\r\n")
+        sock.settimeout(5)
+        try:
+            sock.recv(4096)               # best effort; may simply close
+        except OSError:
+            pass
+    finally:
+        sock.close()
+    # the server itself still serves
+    status, _ = _get(f"http://127.0.0.1:{share.port}/")
+    assert status == 200
+
+
+def test_stop_marks_share_stopped_even_if_server_close_raises(tmp_path):
+    # server_close() on a wedged descriptor must not leave a share that
+    # claims to be running with a dead socket.
+    with Library(tmp_path / "lib"):
+        share = ShareServer(str(tmp_path / "lib"))
+        share.start()
+        httpd = share._httpd
+        httpd.server_close = lambda: (_ for _ in ()).throw(OSError("wedged"))
+        share.stop()
+        assert share.is_running() is False
