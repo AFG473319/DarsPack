@@ -1056,7 +1056,7 @@ def test_oversized_request_line_does_not_kill_server(ro_server):
 def test_stop_marks_share_stopped_even_if_server_close_raises(tmp_path):
     # server_close() on a wedged descriptor must not leave a share that
     # claims to be running with a dead socket.
-    with Library(tmp_path / "lib") as lib:
+    with Library(tmp_path / "lib"):
         share = ShareServer(str(tmp_path / "lib"))
         share.start()
         httpd = share._httpd
