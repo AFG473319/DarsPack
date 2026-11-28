@@ -88,15 +88,23 @@ def test_split_filename_ext_non_ascii_extension_gets_no_badge():
     assert split_filename_ext("name.فارسی") == ("name.فارسی", "")
 
 
-def test_kind_badge_delegate_unknown_kind_falls_back_to_sayer(qapp):
-    # a kind the badge table does not know (a future kind, a corrupted row)
-    # renders with the «سایر» fallback colors instead of crashing
-    named = _table_render(KindBadgeDelegate(), "نوع ناشناخته")
-    sayer = _table_render(KindBadgeDelegate(), "سایر")
-    assert _alpha_pixels(named) > 0
-    # same ink budget as the سایر badge: it literally painted that style
-    assert abs(_alpha_pixels(named) - _alpha_pixels(sayer)) <= \
-        0.05 * _alpha_pixels(sayer)
+def test_kind_badge_delegate_unknown_kind_falls_back_to_sayer(
+        qapp, monkeypatch):
+    """A kind the badge table does not know (a future kind, a corrupted
+    row) renders with the «سایر» fallback pair instead of crashing. The
+    sentinel background makes the fallback visible deterministically —
+    ink-COUNT comparisons are font-dependent and failed on Linux."""
+    import darspack.ui.delegates as delegates_mod
+    sentinel = "#ff0000"
+    monkeypatch.setattr(delegates_mod, "kind_badges",
+                        lambda: {"سایر": (sentinel, "#ffffff")})
+    image = _table_render(KindBadgeDelegate(), "نوع ناشناخته")
+    assert _alpha_pixels(image) > 0
+    # the pill FILL is the سایر background — solid color, antialiasing
+    # only touches the edges, so exact pixel equality is stable everywhere
+    reds = sum(1 for x in range(image.width()) for y in range(image.height())
+               if image.pixelColor(x, y) == QColor(sentinel))
+    assert reds > 0
 
 
 def test_paint_filename_badge_rtl_variants_render(qapp):
