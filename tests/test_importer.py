@@ -1,6 +1,7 @@
 """Tests for the import pipeline (وارد کردن): dedup-at-import and crash safety."""
 import os
 import time
+from pathlib import Path
 
 import pytest
 
@@ -413,3 +414,97 @@ def test_import_paths_skips_unreadable_subdirs(lib, tmp_path, monkeypatch):
     monkeypatch.setattr(importer.os, "walk", flaky_walk)
     results = import_paths(lib, [folder, None])
     assert len(results) == 1 and results[0].status == "imported"
+
+
+# --- error-surface edges -------------------------------------------------------
+
+def test_import_file_rejects_blank_string_source(lib):
+    # the web/API layer can hand over "" or "   " — same treatment as None
+    for bad in ("", "   "):
+        r = import_file(lib, bad)
+        assert r.status == "error" and r.file_id is None
+    assert lib.conn.execute(
+        "SELECT COUNT(*) c FROM files").fetchone()["c"] == 0
+
+
+def test_import_paths_survives_a_raising_import(lib, tmp_path, monkeypatch):
+    """The `except Exception` arm of import_paths: a locked source (another
+    program holds it open) makes shutil.copy2 raise — one bad file must
+    become an error RESULT, not abort the batch."""
+    import shutil as _shutil
+
+    from darspack.core import importer
+
+    ok = tmp_path / "ok.pdf"
+    ok.write_bytes(b"fine")
+    locked = tmp_path / "locked.pdf"
+    locked.write_bytes(b"locked")
+    after = tmp_path / "after.pdf"
+    after.write_bytes(b"after")
+
+    real_copy2 = _shutil.copy2
+
+    def flaky_copy2(src, dst, **kw):
+        if Path(src).name == "locked.pdf":
+            raise PermissionError("open in another program")
+        return real_copy2(src, dst, **kw)
+
+    monkeypatch.setattr(importer.shutil, "copy2", flaky_copy2)
+    results = import_paths(lib, [ok, locked, after])
+    assert [r.status for r in results] == ["imported", "error", "imported"]
+    assert results[1].message_fa.endswith("PermissionError")
+    assert results[1].path == locked
+    assert lib.conn.execute(
+        "SELECT COUNT(*) c FROM files").fetchone()["c"] == 2
+
+
+def test_import_file_progress_reaches_hashing(lib, sample):
+    # the import dialog bar is driven by the hashing progress pass-through
+    seen = []
+    r = import_file(lib, sample("progress.pdf", data=b"z" * 500),
+                    progress=lambda done, total: seen.append((done, total)))
+    assert r.status == "imported"
+    assert seen and seen[-1] == (500, 500)
+    assert seen == sorted(seen)
+
+
+def test_import_file_display_name_with_path_separator(lib, sample):
+    """A display_name containing «/» (a bad manifest name) is stored as the
+    user gave it — the catalog keeps original text verbatim; the stored
+    disk name is always the internal numbered name, so nothing escapes."""
+    src = sample("tmp_src.pdf")
+    r = import_file(lib, src, display_name="a/b.pdf")
+    assert r.status == "imported"
+    row = lib.conn.execute(
+        "SELECT original_name, stored_name FROM files WHERE id=?",
+        (r.file_id,)).fetchone()
+    assert row["original_name"] == "a/b.pdf"
+    assert row["stored_name"].startswith("0000")   # internal, no slash
+
+
+def test_import_paths_blank_string_becomes_error(lib):
+    # a whitespace-only path in the batch (drag-and-drop quirk) reports
+    # as an error instead of crashing
+    results = import_paths(lib, ["   "])
+    assert len(results) == 1
+    assert results[0].status == "error"
+
+
+def test_quirk_blank_string_in_batch_means_current_directory(lib, monkeypatch):
+    """known quirk (⚖️): Path("") normalizes to Path('.'), so a blank
+    string in an import batch silently expands to the WHOLE current
+    working directory — import_paths([""]) once vacuumed the repo tree
+    into the test library. Pinned as-is; the safe fix is skipping
+    blank strings in iter_files, together with this test."""
+    from darspack.core import importer
+
+    seen = []
+
+    def fake_walk(root, onerror=None, **kwargs):
+        seen.append(Path(root))
+        return iter(())                      # walk nothing, really
+
+    monkeypatch.setattr(importer.os, "walk", fake_walk)
+    results = import_paths(lib, [""])
+    assert results == []                     # nothing imported
+    assert seen == [Path(".")], seen         # …but the CWD WAS the target

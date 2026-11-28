@@ -94,8 +94,8 @@ def _post(url, data):
     return status, json.loads(body)
 
 
-def _post_raw(url, data):
-    return _exchange(url, data)[:2]
+def _post_raw(url, data, headers=None):
+    return _exchange(url, data, headers=headers)[:2]
 
 
 def _headers_for(share, file_id):
@@ -150,10 +150,8 @@ def test_api_requires_pin(ro_server):
 
 # --- F1: keep-alive + no per-request maintenance --------------------------
 
-def test_protocol_is_http11(ro_server):
-    share, _ = ro_server
-    from darspack.web.server import _make_handler
-    assert _make_handler(share).protocol_version == "HTTP/1.1"
+# (test_protocol_is_http11 was removed: it asserted a class constant;
+# test_keepalive_reuses_one_connection pins the HTTP/1.1 behavior itself)
 
 
 def test_keepalive_reuses_one_connection(ro_server):
@@ -353,7 +351,10 @@ def test_busy_upload_returns_503_busy_json(server, monkeypatch):
 
 def test_local_ips_are_valid():
     import ipaddress
-    for ip in local_ips():
+    ips = local_ips()
+    assert ips                              # never empty — loopback at least
+    assert ips == sorted(ips)
+    for ip in ips:
         ipaddress.ip_address(ip)     # raises if malformed
 
 
@@ -592,11 +593,13 @@ def test_check_pin_lockout_expires(tmp_path):
     assert share.check_pin("10.0.0.1", share.pin)
 
 
-def test_check_pin_with_none_is_just_a_failure(tmp_path):
-    # a client that sends no pin at all must not crash the server
+def test_check_pin_junk_inputs_are_just_failures(tmp_path):
+    # no pin, blank, whitespace, or garbage: none crash the server and all
+    # count as failed attempts like any wrong pin
     share = ShareServer(str(tmp_path / "lib"))
-    assert share.check_pin("10.0.0.9", None) is False
-    assert share._fails["10.0.0.9"]            # counted like any wrong pin
+    for i, junk in enumerate((None, "", " ", "abcdef")):
+        assert share.check_pin(f"10.0.0.{i}", junk) is False
+    assert set(share._fails) == {"10.0.0.0", "10.0.0.1", "10.0.0.2", "10.0.0.3"}
 
 
 # --- lifecycle: sharing can be turned off and back on --------------------
@@ -643,14 +646,6 @@ def test_search_empty_query_lists_all(ro_server):
     assert status == 200
     files = json.loads(body)["files"]
     assert len(files) == 2
-
-
-def test_check_pin_whitespace_and_invalid(tmp_path):
-    share = ShareServer(str(tmp_path / "lib"))
-    # Pin with spaces should be stripped or fail cleanly
-    assert not share.check_pin("10.0.0.3", " ")
-    assert not share.check_pin("10.0.0.3", "")
-    assert not share.check_pin("10.0.0.3", "abcdef")
 
 
 # ---------------------------------------------------------------------------
@@ -976,3 +971,240 @@ def test_empty_trash_before_upload_does_not_busy_lock_server(server):
     )
     assert status == 200
     assert reply["status"] == "imported"
+
+
+# --- POST-side guard rails (the phone-upload auth and error paths) -----------
+
+def test_upload_requires_pin_and_names_the_error(server):
+    """The upload route is the one WRITE door into the library: without a
+    PIN it must answer 403 with a JSON body the phone can show — and the
+    body must distinguish a typo («pin») from a lockout («lockout»)."""
+    share, _ = server
+    base = f"http://127.0.0.1:{share.port}/api/upload?name=x.pdf"
+    status, reply = _post(f"{base}&pin=000000", b"data")
+    assert status == 403 and reply == {"error": "pin"}
+    status, reply = _post(base, b"data")              # no pin at all
+    assert status == 403 and reply == {"error": "pin"}
+
+
+def test_upload_pin_lockout_body_and_close(server):
+    # four wrong pins answer «pin»; the fifth fail trips the lockout and the
+    # reply flips to «lockout» (the record lands before the error is chosen)
+    share, _ = server
+    url = f"http://127.0.0.1:{share.port}/api/upload?pin=wrong&name=x.pdf"
+    for _ in range(4):
+        status, reply = _post(url, b"data")
+        assert status == 403 and reply == {"error": "pin"}
+    status, reply = _post(url, b"data")
+    assert status == 403 and reply == {"error": "lockout"}
+
+
+def test_post_to_a_non_upload_route_is_404(server):
+    # POST /api/search etc. is never a thing; the body is left unread and
+    # the connection closed rather than misparsed as a next request
+    share, _ = server
+    status, body, res = _exchange(
+        f"http://127.0.0.1:{share.port}/api/search?pin={share.pin}", b"x")
+    assert status == 404
+    assert res.getheader("Content-Type", "").startswith("text/plain")
+
+
+def test_head_method_is_not_supported(ro_server):
+    # no do_HEAD is defined: BaseHTTPRequestHandler's 501 is the contract
+    share, _ = ro_server
+    parts = urllib.parse.urlsplit(f"http://127.0.0.1:{share.port}/")
+    conn = http.client.HTTPConnection(parts.hostname, parts.port, timeout=5)
+    try:
+        conn.request("HEAD", "/")
+        res = conn.getresponse()
+        status = res.status
+        res.read()
+    finally:
+        conn.close()
+    assert status == 501
+
+
+def test_upload_non_numeric_content_length_is_413(server):
+    # a broken client sends «Content-Length: abc» → the parse must fail
+    # into the size guard, not crash the handler thread
+    share, _ = server
+    status, body = _post_raw(
+        f"http://127.0.0.1:{share.port}/api/upload?pin={share.pin}&name=x.pdf",
+        b"some bytes",
+        headers={"Content-Length": "abc"})
+    assert status == 413
+    assert json.loads(body) == {"error": "size"}
+
+
+def test_upload_with_short_body_is_400_incomplete(server):
+    """The client declares 50 bytes but sends 10 and half-closes: the read
+    loop ends at EOF with remaining > 0 → «incomplete», nothing imported.
+    (A client that stalls WITHOUT the half-close burns the 5 s handler
+    timeout instead — that TimeoutError is an OSError, so the current code
+    answers 507 «space»; the fast EOF path is the one pinned here.)"""
+    share, lib = server
+    parts = urllib.parse.urlsplit(
+        f"http://127.0.0.1:{share.port}/api/upload?pin={share.pin}&name=x.pdf")
+    import socket as _socket
+    conn = http.client.HTTPConnection(parts.hostname, parts.port, timeout=10)
+    try:
+        conn.request("POST", parts.path + "?" + parts.query,
+                     body=b"0123456789",
+                     headers={"Content-Length": "50"})
+        conn.sock.shutdown(_socket.SHUT_WR)          # EOF after the 10 bytes
+        res = conn.getresponse()
+        status, body = res.status, res.read()
+    finally:
+        conn.close()
+    assert status == 400
+    assert json.loads(body) == {"error": "incomplete"}
+    assert lib.conn.execute(
+        "SELECT COUNT(*) c FROM files").fetchone()["c"] == 2
+
+
+def test_upload_mkstemp_failure_is_507(server, monkeypatch):
+    # no writable temp dir: the upload fails fast with the space error
+    import darspack.web.server as server_mod
+    share, lib = server
+
+    def boom(*a, **kw):
+        raise OSError("no temp dir")
+
+    monkeypatch.setattr(server_mod.tempfile, "mkstemp", boom)
+    status, reply = _post(
+        f"http://127.0.0.1:{share.port}/api/upload?pin={share.pin}&name=x.pdf",
+        b"data")
+    assert status == 507 and reply == {"error": "space"}
+
+
+def test_upload_write_failure_is_507(server, monkeypatch):
+    # the disk dies mid-write (OSError inside the staging write): JSON 507,
+    # the temp file is cleaned, the library untouched. The fake file object
+    # must still close the mkstemp fd, exactly as the real `with os.fdopen`
+    # does — otherwise Windows cannot unlink the staged file.
+    import darspack.web.server as server_mod
+    share, lib = server
+
+    class FailingFile:
+        def __init__(self, fd, mode):
+            self._fd = fd
+
+        def write(self, data):
+            raise OSError("disk error")
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            server_mod.os.close(self._fd)    # what the real with-block does
+            return False
+
+    monkeypatch.setattr(server_mod.os, "fdopen",
+                        lambda fd, mode: FailingFile(fd, mode))
+    status, reply = _post(
+        f"http://127.0.0.1:{share.port}/api/upload?pin={share.pin}&name=x.pdf",
+        b"data")
+    assert status == 507 and reply == {"error": "space"}
+    assert lib.conn.execute(
+        "SELECT COUNT(*) c FROM files").fetchone()["c"] == 2
+    import tempfile as _tempfile
+    assert not list(Path(_tempfile.gettempdir()).glob("darspack-upload-*"))
+
+
+def test_stop_during_upload_imports_nothing_and_returns_quickly(server):
+    """M12, upload direction: stop() while a body is in flight must not
+    wait out the transfer (it shuts the socket down) and must never import
+    the partial body. The client declares far more bytes than it sends, so
+    the handler is provably still inside its read loop when stop fires."""
+    share, lib = server
+    started = threading.Event()
+
+    def uploader():
+        try:
+            parts = urllib.parse.urlsplit(
+                f"http://127.0.0.1:{share.port}/api/upload"
+                f"?pin={share.pin}&name=slow.pdf")
+            conn = http.client.HTTPConnection(parts.hostname, parts.port,
+                                              timeout=15)
+            conn.putrequest("POST", parts.path + "?" + parts.query)
+            conn.putheader("Content-Length", str(50 * 1024 * 1024))
+            conn.endheaders()
+            conn.send(b"x" * (1024 * 1024))       # partial body, then stall
+            started.set()
+            try:
+                res = conn.getresponse()
+                res.read()
+            except Exception:                     # noqa: BLE001 — the socket
+                pass                              # dies with the stop; fine
+            conn.close()
+        except Exception:                         # noqa: BLE001
+            pass
+
+    t = threading.Thread(target=uploader, daemon=True)
+    t.start()
+    assert started.wait(timeout=5)
+    time.sleep(0.2)                    # the handler is inside its read loop
+    began = time.perf_counter()
+    share.stop()
+    elapsed = time.perf_counter() - began
+    t.join(timeout=10)
+    assert elapsed < 5.0               # the whole 50 MB is NOT waited out
+    assert lib.conn.execute(
+        "SELECT COUNT(*) c FROM files").fetchone()["c"] == 2
+
+
+def test_static_assets_carry_their_cache_policy(ro_server):
+    # the PWA assets are cacheable (manifest one hour, icons/fonts a day)
+    # while API answers are no-store (already pinned) — pin the other side
+    share, _ = ro_server
+    base = f"http://127.0.0.1:{share.port}"
+    _, _, res = _exchange(f"{base}/manifest.webmanifest")
+    assert res.headers["Cache-Control"] == "public, max-age=3600"
+    _, _, res = _exchange(f"{base}/icons/icon-192.png")
+    assert res.headers["Cache-Control"] == "public, max-age=86400"
+    _, _, res = _exchange(f"{base}/fonts/Vazirmatn-Regular.ttf")
+    assert res.headers["Cache-Control"] == "public, max-age=86400"
+
+
+def test_icon_and_font_routes_reject_traversal(ro_server):
+    # the static routes are dict-whitelisted, so traversal attempts are
+    # just unknown names — 404, never a file read
+    share, _ = ro_server
+    for evil in ("/icons/../core/db.py", "/fonts/..%2F..%2Fserver.py",
+                 "/icons/..\server.py"):
+        status, _ = _get_error(f"http://127.0.0.1:{share.port}{evil}")
+        assert status == 404, evil
+
+
+def test_start_on_a_busy_port_raises(tmp_path, monkeypatch):
+    """A bind failure must reach the caller as an OSError (the share
+    dialog shows it) — with no half-started server left behind. Windows'
+    SO_REUSEADDR semantics make an honest double-bind succeed silently,
+    so the conflict itself is simulated at the socketserver constructor,
+    exactly where the real WSAEADDRINUSE would surface."""
+    import darspack.web.server as server_mod
+
+    class Busy(http.server.ThreadingHTTPServer):
+        def __init__(self, *a, **kw):
+            raise OSError("Only one usage of each socket address is permitted")
+
+    monkeypatch.setattr(server_mod, "ThreadingHTTPServer", Busy)
+    with Library(tmp_path / "lib") as lib:
+        share = ShareServer(str(lib.root))
+        with pytest.raises(OSError):
+            share.start()
+        assert share._httpd is None
+        assert share._thread is None
+        assert share._ttl_timer is None       # the TTL never armed either
+        share.stop()                          # must be a no-op, not a crash
+
+
+def test_local_ips_survives_an_interface_error(monkeypatch):
+    # a machine where the hostname lookup fails (the `except OSError` arm)
+    # still returns a list — at worst the loopback entry alone
+    import darspack.web.server as server_mod
+    monkeypatch.setattr(server_mod.socket, "getaddrinfo",
+                        lambda *a, **kw: (_ for _ in ()).throw(OSError("no net")))
+    monkeypatch.setattr(server_mod.socket, "gethostname", lambda: "broken-host")
+    ips = local_ips()
+    assert isinstance(ips, list) and ips == ["127.0.0.1"]

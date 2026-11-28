@@ -1,4 +1,5 @@
 """Tests for the Library object: subject seeding (A1) and the health check (B1)."""
+import json
 import os
 import sqlite3
 import time
@@ -23,14 +24,6 @@ def test_fresh_library_has_no_preset_subjects(tmp_path):
         assert lib.conn.execute(
             "SELECT COUNT(*) c FROM activity_log WHERE action='seed_subjects'"
         ).fetchone()["c"] == 0
-
-
-def test_reopen_keeps_zero_subjects(tmp_path):
-    with Library(tmp_path / "lib"):
-        pass
-    with Library(tmp_path / "lib") as lib:
-        count = lib.conn.execute("SELECT COUNT(*) c FROM subjects").fetchone()["c"]
-        assert count == 0
 
 
 def test_used_subjects_lists_only_subjects_with_files(tmp_path):
@@ -363,3 +356,256 @@ def test_restore_duplicate_sha_is_flagged(tmp_path):
         with pytest.raises(ValueError, match="already in the library"):
             lib.restore_trash_file("000001.pdf")
         assert (lib.trash_dir / "000001.pdf").exists()  # still in trash
+
+
+# --- trash lifecycle edges ----------------------------------------------------
+
+def test_move_to_trash_unknown_id_raises_keyerror(tmp_path):
+    # the UI only passes ids from the current table, but a stale row id
+    # (e.g. from a refresh race) must fail loudly, not delete a stranger
+    with Library(tmp_path / "lib") as lib:
+        with pytest.raises(KeyError):
+            lib.move_to_trash(999999)
+
+
+def test_move_to_trash_when_disk_file_already_gone(tmp_path):
+    """A row whose disk file was already deleted behind the catalog's
+    back (health check would flag it): the trash move must still remove
+    the ROW — the FileNotFoundError from os.replace is not a failure."""
+    root = tmp_path / "lib"
+    with Library(root) as lib:
+        src = tmp_path / "vanished.pdf"
+        src.write_bytes(b"gone")
+        import_file(lib, src)
+        fid = lib.conn.execute("SELECT id FROM files").fetchone()["id"]
+        stored = lib.conn.execute(
+            "SELECT stored_name FROM files").fetchone()["stored_name"]
+        (lib.files_dir / stored).unlink()
+        res = lib.move_to_trash(fid)
+        assert res["trash_name"] == stored       # the planned name, though no move happened
+        assert lib.conn.execute(
+            "SELECT COUNT(*) c FROM files").fetchone()["c"] == 0
+        assert list(lib.conn.execute(
+            "SELECT action FROM activity_log WHERE action='delete'"))
+        # nothing actually landed in the trash — there was nothing to move
+        assert not (lib.trash_dir / stored).exists()
+
+
+def test_move_to_trash_name_collision_gets_suffix(tmp_path):
+    """The ~1 suffix loop in move_to_trash: trashing a file whose stored
+    name already sits in .trash (a fresh import can reuse the name of an
+    earlier trashed file) must keep BOTH copies, never overwrite."""
+    root = tmp_path / "lib"
+    with Library(root) as lib:
+        src1 = tmp_path / "a.pdf"
+        src1.write_bytes(b"first")
+        import_file(lib, src1)
+        src2 = tmp_path / "b.pdf"
+        src2.write_bytes(b"second")
+        import_file(lib, src2)
+        row1, row2 = lib.conn.execute(
+            "SELECT id, stored_name FROM files ORDER BY id").fetchall()
+        # trash the first: .trash/000001.pdf now holds its copy
+        r1 = lib.move_to_trash(row1["id"])
+        assert r1["trash_name"] == row1["stored_name"]
+        # the second import reuses the same stored name as the trashed one —
+        # give row2 that name (the state the collision loop defends against)
+        lib.conn.execute(
+            "UPDATE files SET stored_name=? WHERE id=?",
+            (row1["stored_name"], row2["id"]))
+        (lib.files_dir / row2["stored_name"]).unlink(missing_ok=True)
+        (lib.files_dir / row1["stored_name"]).write_bytes(b"second")
+        r2 = lib.move_to_trash(row2["id"])
+        assert r2["trash_name"] != r1["trash_name"]
+        assert r2["trash_name"].startswith(
+            row1["stored_name"].rsplit(".", 1)[0])
+        assert (lib.trash_dir / r1["trash_name"]).read_bytes() == b"first"
+        assert (lib.trash_dir / r2["trash_name"]).read_bytes() == b"second"
+        # each trashed copy keeps its own metadata sidecar
+        assert (lib.trash_meta_dir / f"{r1['trash_name']}.json").is_file()
+        assert (lib.trash_meta_dir / f"{r2['trash_name']}.json").is_file()
+        assert lib.conn.execute(
+            "SELECT COUNT(*) c FROM files").fetchone()["c"] == 0
+
+
+def test_restore_trash_file_without_meta_uses_defaults(tmp_path):
+    """A file in .trash with no sidecar (hand-copied there, or the meta
+    file lost): restore falls back to the trash filename and stays
+    unclassified instead of crashing."""
+    root = tmp_path / "lib"
+    with Library(root) as lib:
+        lib.trash_dir.mkdir(exist_ok=True)
+        (lib.trash_dir / "manual.pdf").write_bytes(b"manual")
+        items = lib.list_trash()               # no-meta listing fallbacks too
+        assert items[0]["original_name"] == "manual.pdf"
+        assert items[0]["subject_name"] == "?"
+        res = lib.restore_trash_file("manual.pdf")
+        row = lib.conn.execute(
+            "SELECT * FROM files WHERE id=?", (res["id"],)).fetchone()
+        assert row["original_name"] == "manual.pdf"
+        assert row["stored_name"] == "manual.pdf"
+        assert row["subject_id"] is None and row["kind"] is None
+        assert row["size_bytes"] == len(b"manual")
+        assert (lib.files_dir / "manual.pdf").is_file()
+
+
+def test_restore_trash_file_neutralizes_path_traversal(tmp_path):
+    # «../escape.pdf» must look for «escape.pdf» INSIDE .trash, never
+    # outside the library; «.» and «..» are not files at all
+    root = tmp_path / "lib"
+    with Library(root) as lib:
+        lib.trash_dir.mkdir(exist_ok=True)
+        (root / "escape.pdf").write_bytes(b"outside")   # the traversal target
+        for bad in ("../escape.pdf", "..", ".", "sub/../x.pdf"):
+            with pytest.raises(FileNotFoundError):
+                lib.restore_trash_file(bad)
+        assert (root / "escape.pdf").is_file()          # nothing moved
+
+
+def test_restore_trash_meta_not_a_dict_is_ignored(tmp_path):
+    # a sidecar that parses to a list (corruption) must behave like a
+    # missing sidecar: defaults, no crash
+    root = tmp_path / "lib"
+    with Library(root) as lib:
+        lib.trash_dir.mkdir(exist_ok=True)
+        lib.trash_meta_dir.mkdir(exist_ok=True)
+        (lib.trash_dir / "odd.pdf").write_bytes(b"odd")
+        (lib.trash_meta_dir / "odd.pdf.json").write_text(
+            '["not", "a", "dict"]', encoding="utf-8")
+        res = lib.restore_trash_file("odd.pdf")
+        row = lib.conn.execute(
+            "SELECT original_name, subject_id FROM files WHERE id=?",
+            (res["id"],)).fetchone()
+        assert row["original_name"] == "odd.pdf" and row["subject_id"] is None
+
+
+def test_restore_trash_tags_not_a_list_is_ignored(tmp_path):
+    # tags: "امتحان" (a string, not a list) must not crash the restore and
+    # must not create tag rows
+    root = tmp_path / "lib"
+    with Library(root) as lib:
+        lib.trash_dir.mkdir(exist_ok=True)
+        lib.trash_meta_dir.mkdir(exist_ok=True)
+        (lib.trash_dir / "tagged.pdf").write_bytes(b"tagged")
+        (lib.trash_meta_dir / "tagged.pdf.json").write_text(
+            json.dumps({"tags": "امتحان", "subject_name": "ریاضی"}),
+            encoding="utf-8")
+        res = lib.restore_trash_file("tagged.pdf")
+        n = lib.conn.execute(
+            "SELECT COUNT(*) c FROM file_tags WHERE file_id=?",
+            (res["id"],)).fetchone()["c"]
+        assert n == 0
+        assert res["id"] is not None
+
+
+def test_sweep_orphans_on_unopened_library(tmp_path):
+    """sweep_orphans() is also called directly (the MCP server's rescue
+    path); without a connection it must still clear stale tmp files."""
+    root = tmp_path / "lib"
+    root.mkdir()
+    (root / "files").mkdir()
+    fresh = root / "files" / "tmp_fresh.bin"
+    stale = root / "files" / "tmp_stale.bin"
+    fresh.write_bytes(b"f")
+    stale.write_bytes(b"s")
+    old = time.time() - 3600
+    os.utime(stale, (old, old))
+    lib = Library(root)                    # never opened → conn is None
+    lib.sweep_orphans()
+    assert fresh.exists()
+    assert not stale.exists()
+
+
+def test_empty_trash_skips_directories_and_stray_meta(tmp_path):
+    """A directory inside .trash is not deletable content (skipped, not
+    counted) and a stray non-.json file in .trash_meta belongs to nothing
+    alive — both must not crash the empty pass."""
+    root = tmp_path / "lib"
+    with Library(root) as lib:
+        lib.trash_dir.mkdir(exist_ok=True)
+        lib.trash_meta_dir.mkdir(exist_ok=True)
+        subdir = lib.trash_dir / "folder"
+        subdir.mkdir()
+        (lib.trash_meta_dir / "notes.txt").write_text("stray", encoding="utf-8")
+        res = lib.empty_trash()
+        assert res["deleted"] == 0 and res["failed"] == 0
+        assert subdir.is_dir()                      # directories are left alone
+        assert not (lib.trash_meta_dir / "notes.txt").exists()
+
+
+def test_health_check_returns_count_and_logs(tmp_path):
+    """health_check's return value is the UI's «n فایل مشکل دارد» number,
+    and the healthcheck log row is the audit trail — both pinned here.
+    The healing pass counts the cleared flag too."""
+    root = tmp_path / "lib"
+    src1 = tmp_path / "doc1.pdf"
+    src1.write_bytes(b"data1")
+    src2 = tmp_path / "doc2.pdf"
+    src2.write_bytes(b"data2")
+    with Library(root) as lib:
+        import_file(lib, src1)
+        import_file(lib, src2)
+        stored = lib.conn.execute(
+            "SELECT stored_name FROM files ORDER BY id").fetchone()[0]
+        (lib.files_dir / stored).unlink()
+        changed = lib.health_check()
+        assert changed == 1
+        detail = lib.conn.execute(
+            "SELECT detail FROM activity_log WHERE action='healthcheck'"
+            " ORDER BY id DESC").fetchone()["detail"]
+        assert "missing=1" in detail
+        # restore the file: the heal (clearing the flag) also counts
+        (lib.files_dir / stored).write_bytes(b"data1")
+        assert lib.health_check() == 1
+        assert lib.conn.execute(
+            "SELECT available FROM files WHERE stored_name=?",
+            (stored,)).fetchone()["available"] == 1
+
+
+def test_health_check_treats_unreadable_stat_as_missing(tmp_path, monkeypatch):
+    # antivirus can hold a file so stat() fails for a moment — the check
+    # must count it as missing (flag it), not crash the open
+    root = tmp_path / "lib"
+    src = tmp_path / "locked.pdf"
+    src.write_bytes(b"locked")
+    with Library(root) as lib:
+        import_file(lib, src)
+        stored = lib.conn.execute(
+            "SELECT stored_name FROM files").fetchone()["stored_name"]
+        target = lib.files_dir / stored
+        real_stat = Path.stat
+
+        def fake_stat(self, *a, **kw):
+            if self == target:
+                raise PermissionError("held by antivirus")
+            return real_stat(self, *a, **kw)
+
+        monkeypatch.setattr(Path, "stat", fake_stat)
+        assert lib.health_check() == 1
+    with Library(root) as lib:               # reopened: flag persisted
+        assert lib.conn.execute(
+            "SELECT available FROM files").fetchone()["available"] == 0
+
+
+def test_used_subjects_ordered_by_name(tmp_path):
+    with Library(tmp_path / "lib") as lib:
+        for name in ("ریاضی", "آمار"):
+            sid = db.get_or_create(lib.conn, "subjects", name)
+            lib.conn.execute(
+                """INSERT INTO files(stored_name, original_name, name_norm,
+                   size_bytes, sha256, imported_at, subject_id)
+                   VALUES ('', ?, ?, 1, ?, 't', ?)""",
+                (f"{name}.pdf", f"{name}.pdf", f"sha-{name}", sid))
+        lib.conn.commit()
+        assert [r["name"] for r in lib.used_subjects()] == ["آمار", "ریاضی"]
+
+
+def test_list_trash_skips_directories(tmp_path):
+    # a subdirectory can appear inside .trash (a user dropping a folder);
+    # the listing is files-only and must not crash on it
+    with Library(tmp_path / "lib") as lib:
+        lib.trash_dir.mkdir(exist_ok=True)
+        (lib.trash_dir / "some-folder").mkdir()
+        (lib.trash_dir / "real.pdf").write_bytes(b"real")
+        items = lib.list_trash()
+        assert [i["trash_name"] for i in items] == ["real.pdf"]

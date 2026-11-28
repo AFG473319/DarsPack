@@ -50,7 +50,7 @@ def test_qss_covers_the_shared_widgets():
         assert selector in qss, f"missing style for {selector}"
 
 
-def test_metrics_stay_on_the_4px_grid():
+def test_metrics_stay_on_the_even_pixel_grid():
     metrics = theme.METRICS
     assert metrics["control_height"] % 2 == 0
     assert metrics["row_height"] >= metrics["control_height"]
@@ -285,3 +285,56 @@ def test_menu_painter_uses_the_live_palette(qapp):
         theme._MenuStyler._paint_menu(menu)   # must not raise on light colours
     theme._MenuStyler._paint_menu(menu)
 
+
+
+# --- theme edges: language branch, out-of-range fonts, scaled_px, disabled ---
+
+def test_build_qss_english_branch():
+    """build_qss() has a whole LTR branch (en paddings, header radius);
+    building it under English must work and stay deterministic — the
+    language is restored afterwards so later tests stay Persian."""
+    from darspack import i18n
+    i18n.set_language("en")
+    try:
+        qss = theme.build_qss()
+        assert qss                          # non-empty, no crash
+        assert theme.build_qss() == qss     # deterministic per language
+    finally:
+        i18n.set_language("fa")
+
+
+def test_current_font_size_out_of_range_falls_back_to_base(qapp):
+    """An app font outside 8-18 pt (a stray OS-level font override) must
+    fall back to the 10 pt base, not scale the whole UI by nonsense."""
+    old = qapp.font()
+    try:
+        f = qapp.font()
+        f.setPointSize(20)
+        qapp.setFont(f)
+        assert theme.current_font_size() == 10.0
+        f.setPointSize(3)
+        qapp.setFont(f)
+        assert theme.current_font_size() == 10.0
+    finally:
+        qapp.setFont(old)
+
+
+def test_scaled_px_direct(qapp):
+    # scaled_px returns a ready-to-embed QSS fragment, not a number, and
+    # (unlike font_scale()) follows the LIVE app font when no size is given
+    assert theme.scaled_px(0) == "0px"
+    live = theme.current_font_size()
+    assert theme.scaled_px(12) == f"{12 * theme.font_scale(live):g}px"
+    assert theme.scaled_px(12, font_size=10.0) == "12px"
+    assert theme.scaled_px(12, font_size=18.0) == "21.6px"
+
+
+def test_icon_disabled_mode_returns_a_dimmed_pixmap(qapp):
+    from PySide6.QtGui import QIcon
+    from darspack.ui import icons
+    icon = icons.icon("plus", "#e0a83c", 24)
+    assert not icon.isNull()
+    normal = icon.pixmap(24, 24, QIcon.Mode.Normal)
+    disabled = icon.pixmap(24, 24, QIcon.Mode.Disabled)
+    assert not disabled.isNull()
+    assert disabled.toImage() != normal.toImage()

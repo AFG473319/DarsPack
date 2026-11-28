@@ -9,6 +9,9 @@ later dialog test English too.
 """
 import re
 from pathlib import Path
+
+import pytest
+
 from darspack import i18n
 
 
@@ -85,3 +88,51 @@ def test_bidi_filename_wraps_mixed_rtl_filenames():
     # Persian name without an ASCII-alnum extension: the whole name is wrapped
     assert i18n.bidi_filename("فارسی بدون پسوند") == "\u200F\u2067فارسی بدون پسوند\u2069"
     assert i18n.bidi_filename("") == ""
+
+
+# --- direct unit tests for the bidi helpers (were only indirect) ---------------
+
+def test_has_rtl_covers_all_four_rtl_blocks():
+    assert i18n.has_rtl("ریاضی")                       # Arabic block (0600-06FF)
+    assert not i18n.has_rtl("plain latin")
+    assert not i18n.has_rtl("")
+    assert i18n.has_rtl("\u0750")                      # Arabic Supplement
+    assert i18n.has_rtl("\uFB50")                      # Arabic Presentation Forms-A
+    assert i18n.has_rtl("\uFE70")                      # Arabic Presentation Forms-B
+
+
+def test_isolate_rtl_wraps_rtl_only_and_passes_latin():
+    wrapped = i18n.isolate_rtl("فارسی ۱۲۳")
+    assert wrapped.startswith("\u200F\u2067") and wrapped.endswith("\u2069")
+    assert i18n.isolate_rtl("latin 123") == "latin 123"
+    assert i18n.isolate_rtl("") == ""
+
+
+def test_bidi_filename_edge_dot_cases():
+    # with RTL content, a leading dot («.فارسی»), a trailing dot («نام.»)
+    # and a non-alphanumeric suffix («نام.pdf!») are not name+extension
+    # shapes — the WHOLE name is wrapped so the extension cannot float to
+    # the wrong side of the stem
+    for name in (".فارسی", "نام.", "نام.pdf!", "نام.فارسی"):
+        wrapped = i18n.bidi_filename(name)
+        assert wrapped.startswith("\u200F\u2067"), name
+        assert wrapped.endswith("\u2069"), name
+        assert "(" not in wrapped, name                # no separate ext group
+    # no RTL content at all → untouched, whatever the dots
+    assert i18n.bidi_filename(".pdf") == ".pdf"
+
+
+def test_tr_explicit_lang_parameter():
+    # the explicit lang arg (used by bidi_filename) follows the same
+    # lookup as the active language
+    assert i18n.tr("app_title", lang="en") == "DarsPack"
+    assert i18n.tr("app_title", lang="fa") == "درس‌پک"
+
+
+def test_quirk_tr_with_unknown_explicit_lang_crashes():
+    """known quirk (⚖️): tr(key, lang=...) indexes STRINGS directly, so an
+    unknown explicit lang raises KeyError — the guard in set_language does
+    not cover the parameter path. Pinned as-is; the fix (treating an
+    unknown lang like set_language does) must land together with this test."""
+    with pytest.raises(KeyError):
+        i18n.tr("app_title", lang="xx")

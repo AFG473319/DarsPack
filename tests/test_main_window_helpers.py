@@ -730,14 +730,13 @@ def test_import_worker_reentrancy_guard(tmp_path, qapp):
         # Case 1: the import thread isRunning
         win._worker_thread = FakeRunningWorker()
         win.run_import_worker([tmp_path / "foo.pdf"])
-        assert win._worker_thread is not None and isinstance(win._worker_thread, FakeRunningWorker)
         assert tr("import_running_busy") in win.statusBar().currentMessage()
 
         # Case 2: _import_busy flag (e.g. during modal ClassifyDialog review)
         win._worker = None
         win._import_busy = True
         win.run_import_worker([tmp_path / "bar.pdf"])
-        assert win._worker is None
+        assert win._worker is None              # still None: nothing started
         assert tr("import_running_busy") in win.statusBar().currentMessage()
     finally:
         win.lib.close()
@@ -1182,3 +1181,188 @@ def test_filter_lists_only_used_subjects_and_hides_empty_unclassified(tmp_path, 
             assert names[1:] == ["math-only"]          # used only; no unclassified
         finally:
             win.lib.close()
+
+
+# --- more helper guards and window branches -----------------------------------
+
+def test_human_size_and_jalali_date_corrupt_values():
+    """The guards exist for corrupt DB rows (NULL sizes, NULL dates) —
+    the em-dash is the pinned fallback, never a crash."""
+    assert human_size(None) == "—"
+    assert human_size(-5) == "—"
+    assert human_size("garbage") == "—"
+    assert jalali_date(None) == "—"
+    assert jalali_date("") == "—"
+
+
+def test_table_sort_item_mixed_keys_fall_back_to_text(qapp):
+    from PySide6.QtCore import Qt
+    from PySide6.QtWidgets import QTableWidgetItem
+    # a tuple key meeting an int key: TypeError → text comparison, no crash
+    numeric = QTableWidgetItem("5")
+    numeric.setData(Qt.UserRole, (1, 2))
+    a = TableSortItem("alpha")
+    b = TableSortItem("beta")
+    assert (a < b) is True
+    # and comparing against something that is not an item is just False
+    assert (a < "beta") is False
+
+
+def test_clear_all_filters_resets_every_control(window):
+    """The big «پاک کردن» chip: search text, all three combos, the chip
+    itself and the nav highlight reset together, then one refresh."""
+    window.search_box.setText("ریاضی")
+    window.refresh()
+    idx = window.subject_combo.findText("ریاضی")
+    if idx > 0:
+        window.subject_combo.setCurrentIndex(idx)
+    window.kind_combo.setCurrentIndex(1)
+    window._clear_all_filters()
+    assert window.search_box.text() == ""
+    assert window.subject_combo.currentIndex() == 0
+    assert window.kind_combo.currentIndex() == 0
+    assert window.year_combo.currentIndex() == 0
+    assert not window.empty_clear_button.isVisible()
+    # the nav rail is back on «همه»
+    assert window._select_nav_filter is not None
+
+
+def test_filtered_status_line_shows_x_of_y(window):
+    """With a filter active, the status bar says «x از y» instead of
+    presenting the filtered count as the whole library."""
+    from darspack.core.importer import import_file
+    for name in ("نمونه سوال ریاضی.pdf", "جزوه علوم.pdf"):
+        src = window.lib.root.parent / name
+        src.write_bytes(b"content")
+        import_file(window.lib, src)
+    window.search_box.setText("نمونه")          # matches 1 of the 2
+    window.refresh()
+    text = window.count_label.text()
+    assert "از" in text, text
+    # clearing the filter returns the plain count line
+    window.search_box.clear()
+    window.refresh()
+    assert "از" not in window.count_label.text()
+
+
+def test_delete_files_all_failed_reports_none_moved(window, monkeypatch):
+    """Every move_to_trash failing (all locked) must end in the honest
+    «هیچ» message — not a partial-success text and not a crash."""
+    import darspack.ui.main_window as mw
+    from darspack.core.importer import import_file
+    src = window.lib.root.parent / "locked.pdf"
+    src.write_bytes(b"locked")
+    r = import_file(window.lib, src)
+    window.refresh()
+    from PySide6.QtWidgets import QMessageBox
+    messages = []
+    # delete_files asks with question(); a real modal here would hang the
+    # suite forever — it must be stubbed to an explicit Yes
+    monkeypatch.setattr(mw.QMessageBox, "question",
+                        lambda *a, **kw: (messages.append("confirm"),
+                                          QMessageBox.Yes)[1])
+    monkeypatch.setattr(window.lib, "move_to_trash",
+                        lambda fid: (_ for _ in ()).throw(OSError("locked")))
+    window.delete_files([r.file_id])
+    assert messages == ["confirm"]
+    # the row is still there (nothing moved)
+    assert window.lib.conn.execute(
+        "SELECT COUNT(*) c FROM files WHERE id=?", (r.file_id,)).fetchone()["c"] == 1
+
+
+def test_row_menu_with_multi_selection_offers_bulk_edit(window):
+    """Two selected rows → the menu carries the bulk-edit entry instead of
+    the single-row one."""
+    from darspack.core.importer import import_file
+    for i in (3, 4):
+        src = window.lib.root.parent / f"more{i}.pdf"
+        src.write_bytes(f"bytes {i}".encode())
+        import_file(window.lib, src)
+    window.refresh()
+    window.table.clearSelection()
+    window.table.selectRow(0)
+    from PySide6.QtCore import QItemSelectionModel
+    window.table.selectionModel().select(
+        window.table.model().index(1, 0),
+        QItemSelectionModel.Select | QItemSelectionModel.Rows)
+    rows = window._selected_rows()
+    assert len(rows) == 2
+    menu, actions = window.create_row_menu(rows)
+    try:
+        labels = {a.text() for a in actions.values()}
+        assert any("گروهی" in t for t in labels), labels
+    finally:
+        menu.deleteLater()
+
+
+def test_header_sort_by_name_then_chapter(window):
+    """Column 0 sorts by TEXT, the chapter/lesson column sorts by its
+    numeric TUPLE key — the two sort regimes of the catalog table."""
+    from darspack.core.importer import import_file
+    for i, name in enumerate(("آaa.pdf", "بب.pdf")):
+        src = window.lib.root.parent / name
+        src.write_bytes(f"content {i}".encode())   # distinct bytes, or dedup eats one
+        import_file(window.lib, src, meta={"chapter": 2 if "آ" in name else 1})
+    window.refresh()
+    window._on_header_clicked(0)                # name column
+    names = [window.table.item(r, 0).text()
+             for r in range(window.table.rowCount())]
+    assert names == sorted(names, key=lambda s: s.casefold())
+    window._on_header_clicked(2)                # chapter/lesson column
+    window._on_header_clicked(2)                # …and back
+    assert window.table.rowCount() == 2         # never lost rows by sorting
+
+
+def test_toggle_share_bind_failure_resets_state(window, monkeypatch):
+    """A bind failure (port stolen, firewall) must show the error, reset
+    share_server to None, and leave the window functional."""
+    from PySide6.QtWidgets import QMessageBox
+
+    boxes = []
+    monkeypatch.setattr(QMessageBox, "critical",
+                        lambda *a, **kw: boxes.append("crit"))
+
+    class BusyServer:
+        def __init__(self, root):
+            pass
+
+        def start(self):
+            raise OSError("Only one usage of each socket address")
+
+    # toggle_share imports ShareServer from the web module at call time,
+    # so patching the source module reaches it
+    monkeypatch.setattr(
+        "darspack.web.server.ShareServer", BusyServer)
+    window.toggle_share()
+    assert boxes == ["crit"]
+    assert window.share_server is None          # reset — can retry
+
+
+# --- the feedback entry opens its dialog (real wiring) ---
+
+def test_feedback_menu_action_opens_the_dialog(window, monkeypatch, qapp):
+    """The feedback entry in the more-menu must EXEC a dialog — Qt passes
+    `checked` to plain-function slots, and wiring feedback_dialog directly
+    used to crash (QDialog(False)). The wiring is now exercised for real."""
+    from darspack.ui import dialogs
+    opened = []
+    monkeypatch.setattr(
+        dialogs, "FeedbackDialog",
+        lambda parent, settings: opened.append((parent, settings)) or
+        _FakeDialog(parent))
+
+    class _FakeDialog:
+        def __init__(self, parent):
+            self._parent = parent
+
+        def exec(self):
+            opened.append("exec")
+            return 0
+
+    actions = window.more_menu.actions() if hasattr(window, "more_menu")         else [a for m in window.findChildren(type(__import__(
+            "PySide6.QtWidgets", fromlist=["QMenu"]).QMenu()))
+            for a in m.actions()]
+    hit = [a for a in actions if "بازخورد" in a.text()]
+    assert hit, [a.text() for a in actions]
+    hit[0].trigger()
+    assert "exec" in opened

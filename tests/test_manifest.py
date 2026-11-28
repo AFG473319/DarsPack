@@ -361,3 +361,112 @@ def test_safe_name_path_traversal():
     assert safe_name("../../secret/file.pdf") == ".._.._secret_file.pdf"
     assert safe_name("..\\..\\secret\\file.pdf") == ".._.._secret_file.pdf"
     assert safe_name("   //::*   ") == "_"
+
+
+# --- edges: chunking, progress, malformed manifests ---------------------------
+
+def test_export_chunking_beyond_500_ids(tmp_path):
+    """_fetch_entries chunks its IN queries at 500 so an export of
+    thousands of files stays under SQLite's variable limit — only real
+    with >500 ids, which no smaller fixture ever reaches. Rows with an
+    empty stored_name (the pre-rename state) are skipped too."""
+    with Library(tmp_path / "lib") as lib:
+        src = tmp_path / "real.pdf"
+        src.write_bytes(b"real")
+        import_file(lib, src)
+        real_id = lib.conn.execute("SELECT id FROM files").fetchone()["id"]
+        phantom_ids = []
+        for i in range(600):                     # forces 2 chunks
+            cur = lib.conn.execute(
+                """INSERT INTO files(stored_name, original_name, name_norm,
+                   size_bytes, sha256, imported_at)
+                   VALUES ('', ?, ?, 1, ?, 't')""",
+                (f"phantom {i}.pdf", f"phantom {i}.pdf", f"sha-{i}"))
+            phantom_ids.append(cur.lastrowid)
+        lib.conn.commit()
+        out = tmp_path / "big.zip"
+        info = export_package(lib.conn, lib.files_dir,
+                              [real_id] + phantom_ids, out, skip_missing=True)
+    assert info["count"] == 1                    # only the real file shipped
+    assert info["missing_count"] == 600          # 600 empty-stored_name rows skipped
+    assert info["missing"][0] == "phantom 0.pdf"
+
+
+def test_export_without_skip_missing_raises_on_empty_stored_name(tmp_path):
+    # the plain-package path still fails loudly on a row it cannot ship
+    with Library(tmp_path / "lib") as lib:
+        lib.conn.execute(
+            """INSERT INTO files(stored_name, original_name, name_norm,
+               size_bytes, sha256, imported_at)
+               VALUES ('', 'ghost.pdf', 'ghost.pdf', 1, 'sha-g', 't')""")
+        lib.conn.commit()
+        fid = lib.conn.execute("SELECT id FROM files").fetchone()["id"]
+        with pytest.raises(FileNotFoundError):
+            export_package(lib.conn, lib.files_dir, [fid],
+                           tmp_path / "x.zip")
+
+
+def test_export_progress_callback(tmp_path):
+    # progress is (kept, total) per written file — the export dialog bar
+    with Library(tmp_path / "lib") as lib:
+        for i in range(2):
+            src = tmp_path / f"p{i}.pdf"
+            src.write_bytes(f"content {i}".encode())
+            import_file(lib, src)
+        ids = [r["id"] for r in lib.conn.execute("SELECT id FROM files")]
+        seen = []
+        export_package(lib.conn, lib.files_dir, ids, tmp_path / "p.zip",
+                       progress=lambda kept, total: seen.append((kept, total)))
+    assert seen == [(1, 2), (2, 2)]
+
+
+def test_verify_progress_callback(tmp_path):
+    # verify reports (name, arc) per manifest entry — the package dialog
+    # shows which file is being checked
+    with Library(tmp_path / "lib") as lib:
+        src = tmp_path / "v.pdf"
+        src.write_bytes(b"verify me")
+        import_file(lib, src)
+        fid = lib.conn.execute("SELECT id FROM files").fetchone()["id"]
+        pkg = tmp_path / "v.zip"
+        export_package(lib.conn, lib.files_dir, [fid], pkg)
+    seen = []
+    report = verify_package(pkg, progress=lambda name, arc: seen.append((name, arc)))
+    assert report.ok
+    assert seen and seen[0][0] == "v.pdf"
+    assert seen[0][1].startswith("files/")
+
+
+def test_verify_non_dict_entry_reported(tmp_path):
+    # a manifest whose files list contains a bare string (corruption) is a
+    # named problem, not a crash
+    z = tmp_path / "badentry.zip"
+    with zipfile.ZipFile(z, "w") as zf:
+        zf.writestr("manifest.json", json.dumps(
+            {"format": "darspack-package", "files": ["junk-not-a-dict"]}))
+    report = verify_package(z)
+    assert not report.ok
+    assert any("رکورد نامعتبر" in p for p in report.problems)
+
+
+def test_read_manifest_rejects_non_dict_and_bad_file_list(tmp_path):
+    # read_manifest's OWN guards (verify_package has parallel checks; these
+    # are the ones the package-import dialog actually hits)
+    for payload in ("[]",
+                    json.dumps({"format": "darspack-package", "files": "oops"})):
+        z = tmp_path / "shape.zip"
+        with zipfile.ZipFile(z, "w") as zf:
+            zf.writestr("manifest.json", payload)
+        with pytest.raises(KeyError):
+            read_manifest(z)
+
+
+def test_index_html_renders_chapter_and_empty_list():
+    # the فصل N branch renders the number; an empty package still renders
+    # a valid «0 فایل» page
+    page = make_index_html({"created": "2026-10-24T10:00:00",
+                            "files": [{"name": "جزوه.pdf", "subject": "ریاضی",
+                                       "chapter": 5, "kind": "جزوه"}]})
+    assert "فصل 5" in page and "ریاضی" in page
+    empty = make_index_html({"created": "2026-10-24T10:00:00", "files": []})
+    assert "0 فایل" in empty
