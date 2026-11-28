@@ -35,7 +35,7 @@ from ..core.normalize import latin_digits, match_key, persian_digits
 from ..core.stats import library_stats as library_stats   # re-exported for callers
 from ..core.suggest import learn_hint, load_hints, suggest
 from ..i18n import STRINGS, num, tr
-from .workers import FeedbackPoster, PackageWorker, start_worker
+from .workers import LINGERING_THREADS, FeedbackPoster, PackageWorker, start_worker
 from .smooth_scroll import enable_smooth_scroll
 from .delegates import FileNameDelegate, FileNameLabel, KeycapDelegate, KindBadgeDelegate
 from . import icons, theme
@@ -1050,7 +1050,15 @@ def _stop_pkg_thread(dialog) -> None:
         try:
             if thread.isRunning():
                 thread.quit()
-                thread.wait()
+                if not thread.wait(5000) and thread.isRunning():
+                    # Cancel only bites at the next progress callback, so
+                    # one large file can outlast any wait — and an
+                    # unbounded wait() froze the GUI for that whole file.
+                    # Destroying a running QThread aborts the process
+                    # (qFatal): unparent and park it instead (see
+                    # LINGERING_THREADS in workers.py).
+                    thread.setParent(None)
+                    LINGERING_THREADS.append(thread)
         except RuntimeError:
             pass
 

@@ -34,7 +34,7 @@ from . import dialogs, icons, theme
 from .delegates import FileNameDelegate, FileNameLabel, KindBadgeDelegate
 from .flow_layout import FlowLayout
 from .smooth_scroll import enable_smooth_scroll
-from .workers import ImportWorker, start_worker
+from .workers import LINGERING_THREADS, ImportWorker, start_worker
 
 if TYPE_CHECKING:      # F4 (perf audit): ShareServer pulls http/ssl/email —
     from ..web.server import ShareServer   # only needed when sharing starts
@@ -2100,5 +2100,15 @@ class MainWindow(QMainWindow):
             # start_worker only fires once run() returns, and a worker
             # still mid-file has not emitted done yet.
             thread.quit()
-            thread.wait(5000 if worker is not None
-                        and hasattr(worker, "cancel") else 10000)
+            waited = thread.wait(5000 if worker is not None
+                                 and hasattr(worker, "cancel") else 10000)
+            if not waited and thread.isRunning():
+                # The import's cancel flag only takes effect between
+                # files: one big file (a 1 GB video over USB-2) or a
+                # feedback POST can outlast any reasonable wait, and
+                # destroying a running QThread aborts the process
+                # (qFatal). Unparent it — the closing window can no
+                # longer destroy it — and park a reference until it
+                # finishes on its own (see LINGERING_THREADS).
+                thread.setParent(None)
+                LINGERING_THREADS.append(thread)

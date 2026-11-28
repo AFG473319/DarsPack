@@ -33,6 +33,16 @@ from ..core.library import Library
 from ..core.stats import library_stats
 
 
+# Threads that outlived their owner's shutdown wait are unparented and
+# parked here. Destroying a running QThread aborts the whole process
+# (Qt qFatal "QThread: Destroyed while thread is still running"), so a
+# closing window must not own one that is still mid-file. The park keeps
+# a Python reference alive until run() returns and the
+# finished→deleteLater wiring in start_worker cleans the object up; if
+# the process exits first, the OS reclaims it.
+LINGERING_THREADS: list[QThread] = []
+
+
 def start_worker(worker, parent=None):
     """Run a worker QObject on a fresh QThread; return the thread.
 
