@@ -4,6 +4,7 @@ import time
 
 import pytest
 
+from darspack.core import importer
 from darspack.core.importer import import_file, import_paths
 from darspack.core.library import Library
 from darspack.core.normalize import match_key
@@ -413,3 +414,71 @@ def test_import_paths_skips_unreadable_subdirs(lib, tmp_path, monkeypatch):
     monkeypatch.setattr(importer.os, "walk", flaky_walk)
     results = import_paths(lib, [folder, None])
     assert len(results) == 1 and results[0].status == "imported"
+
+
+# --- crash-audit regressions (2026-11-28) -----------------------------------
+
+def test_hostile_manifest_meta_cannot_crash_the_import(lib, sample):
+    """A hand-edited or hostile package manifest can carry any JSON
+    value. None of these shapes may raise: non-iterable tags, dict/list
+    chapter values, ints beyond SQLite's 64-bit range."""
+    src = sample("hostile-meta.pdf", b"hostile-meta")
+
+    r = import_file(lib, src, meta={"tags": 5, "subject": "ریاضی"})
+    assert r.status == "imported"
+    assert r.prefill == {"subject": "ریاضی", "tags": []}
+
+    r = import_file(lib, sample("hostile-meta-2.pdf", b"hostile-meta-2"),
+                    meta={"chapter": {"a": 1}, "lesson": [1, 2],
+                          "school_year": 1405})
+    assert r.status == "imported"
+    row = lib.conn.execute(
+        "SELECT chapter, lesson, school_year FROM files WHERE id=?",
+        (r.file_id,)).fetchone()
+    assert row["chapter"] is None and row["lesson"] is None
+    assert row["school_year"] is None or isinstance(row["school_year"], str)
+
+    r = import_file(lib, sample("hostile-meta-3.pdf", b"hostile-meta-3"),
+                    meta={"chapter": 10 ** 30, "lesson": -5})
+    assert r.status == "imported"
+    row = lib.conn.execute(
+        "SELECT chapter, lesson FROM files WHERE id=?",
+        (r.file_id,)).fetchone()
+    assert row["chapter"] is None and row["lesson"] is None
+
+
+def test_copy_failure_is_an_error_result_not_a_raise(lib, sample, monkeypatch):
+    """Disk full / vanished source between hashing and copying must come
+    back as an 'error' ImportResult — the web upload and MCP paths call
+    import_file directly and must not see a raw OSError."""
+    src = sample("copy-fail.pdf", b"copy-fail")
+
+    def no_space(src_path, dst_path):
+        raise OSError("No space left on device")
+
+    monkeypatch.setattr(importer.shutil, "copy2", no_space)
+    r = import_file(lib, src)
+    assert r.status == "error"
+    assert "OSError" in r.message_fa
+    # nothing was left behind: no tmp file, no row
+    assert not list(lib.files_dir.glob("tmp_*"))
+    assert lib.conn.execute("SELECT COUNT(*) c FROM files").fetchone()["c"] == 0
+
+
+def test_vanishing_source_is_an_error_result(lib, sample, monkeypatch):
+    """A source that vanishes (or is locked) between is_file() and the
+    stat/hash used to raise out of import_file."""
+    src = sample("vanish.pdf", b"vanish")
+    real_stat = type(src).stat
+
+    def gone_stat(self, *a, **kw):
+        raise FileNotFoundError("vanished")
+
+    monkeypatched = type(src)
+    import pathlib
+    monkeypatch.setattr(pathlib.Path, "stat", gone_stat)
+    try:
+        r = import_file(lib, src)
+    finally:
+        monkeypatch.setattr(pathlib.Path, "stat", real_stat)
+    assert r.status == "error"

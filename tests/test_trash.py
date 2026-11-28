@@ -196,3 +196,80 @@ def test_empty_trash_commits_log_and_allows_immediate_backup(tmp_path):
         assert row["kind"] is None
         null_tags = lib.conn.execute("SELECT COUNT(*) c FROM file_tags WHERE tag_id IS NULL").fetchone()["c"]
         assert null_tags == 0
+
+
+# --- crash-audit regressions (2026-11-28) -----------------------------------
+
+def test_hostile_trash_sidecar_cannot_crash_restore(tmp_path):
+    """A hand-edited/truncated .trash_meta sidecar can hold values whose
+    mere SQLite binding used to raise (dict into an INTEGER column,
+    int beyond 64 bits, non-str subject name)."""
+    with Library(tmp_path / "lib") as lib:
+        src = tmp_path / "sidecar.pdf"
+        src.write_bytes(b"sidecar-content")
+        r = import_file(lib, src)
+        trash = lib.move_to_trash(r.file_id)["trash_name"]
+        # rewrite the sidecar with hostile values
+        meta_path = lib.trash_meta_dir / f"{trash}.json"
+        meta_path.write_text(
+            '{"original_name": "ok.pdf", "stored_name": "000001.pdf",'
+            ' "subject_name": 5, "chapter": {"a": 1}, "lesson": 1e400,'
+            ' "school_year": 1405, "note": {"x": 1}, "tags": ["تست"]}',
+            encoding="utf-8")
+        out = lib.restore_trash_file(trash)
+        row = lib.conn.execute(
+            "SELECT chapter, lesson, school_year, note, subject_id FROM files"
+            " WHERE id=?", (out["id"],)).fetchone()
+        assert row["chapter"] is None and row["lesson"] is None
+        assert row["school_year"] is None
+        assert row["note"] == ""
+        # subject_name was a non-str → no subject was created from it
+        assert row["subject_id"] is None
+
+
+def test_list_trash_survives_non_dict_and_non_string_meta(tmp_path):
+    """A sidecar holding a JSON array crashed list_trash on .get, and a
+    numeric deleted_at crashed the sort (mixed types)."""
+    with Library(tmp_path / "lib") as lib:
+        lib.trash_dir.mkdir(parents=True)
+        lib.trash_meta_dir.mkdir(parents=True)
+        (lib.trash_dir / "a.pdf").write_bytes(b"a")
+        (lib.trash_meta_dir / "a.pdf.json").write_text("[1, 2, 3]",
+                                                        encoding="utf-8")
+        (lib.trash_dir / "b.pdf").write_bytes(b"b")
+        (lib.trash_meta_dir / "b.pdf.json").write_text(
+            '{"original_name": "b.pdf", "deleted_at": 5}',
+            encoding="utf-8")
+        items = lib.list_trash()
+        assert {i["trash_name"] for i in items} == {"a.pdf", "b.pdf"}
+        assert items[0]["deleted_at"] == "5"
+
+
+def test_move_to_trash_keeps_row_when_move_fails(tmp_path, monkeypatch):
+    """A file locked by another program (open PDF viewer) must fail the
+    delete cleanly: the row stays, no sidecar is left behind."""
+    import os
+    with Library(tmp_path / "lib") as lib:
+        src = tmp_path / "locked.pdf"
+        src.write_bytes(b"locked-content")
+        r = import_file(lib, src)
+        stored = lib.stored_path({"stored_name": None} if False else
+                                 lib.conn.execute(
+            "SELECT * FROM files WHERE id=?", (r.file_id,)).fetchone())
+
+        real_replace = os.replace
+
+        def locked_replace(src_path, dst_path, *a, **kw):
+            if str(src_path) == str(stored):
+                raise PermissionError("open in another program")
+            return real_replace(src_path, dst_path, *a, **kw)
+
+        monkeypatch.setattr("darspack.core.library.os.replace", locked_replace)
+        import pytest as _pytest
+        with _pytest.raises(PermissionError):
+            lib.move_to_trash(r.file_id)
+        # catalog row untouched, no stray sidecar in .trash_meta
+        assert lib.conn.execute(
+            "SELECT COUNT(*) c FROM files").fetchone()["c"] == 1
+        assert list(lib.trash_meta_dir.glob("*.json")) == []
+        assert list(lib.trash_dir.iterdir()) == []
