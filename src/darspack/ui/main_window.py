@@ -1852,7 +1852,17 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage(tr("err_file_gone"), 3000)
             self.refresh()
             return
-        if dialogs.MetadataDialog(self, self.lib, file_id).exec():
+        try:
+            dialog = dialogs.MetadataDialog(self, self.lib, file_id)
+        except ValueError:
+            # The row vanished between the check above and the dialog's
+            # own re-query (a phone delete while sharing, a second app
+            # instance): degrade to the same «فایل دیگر نیست» nudge the
+            # pre-check shows, instead of a crash dialog.
+            self.statusBar().showMessage(tr("err_file_gone"), 3000)
+            self.refresh()
+            return
+        if dialog.exec():
             self.reload_filters()
             self.refresh()
 

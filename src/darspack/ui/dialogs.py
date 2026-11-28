@@ -306,7 +306,13 @@ def load_pending(parent) -> list:
     if root is None:
         return []
     data = _json_read(root / "feedback_pending.json")
-    return data if isinstance(data, list) else []
+    if not isinstance(data, list):
+        return []
+    # A partially-written or hand-edited queue can hold non-dict
+    # elements; callers index ["payload"] on them and would crash on
+    # dialog open. Keep only well-shaped entries.
+    return [e for e in data
+            if isinstance(e, dict) and isinstance(e.get("payload"), dict)]
 
 
 def save_pending(parent, entries: list) -> bool:
@@ -504,7 +510,11 @@ class FeedbackDialog(QDialog):
 
         draft = load_draft(parent)
         if draft:
-            self._set_stars(int(draft.get("rating") or 0))
+            try:
+                rating = int(draft.get("rating") or 0)
+            except (TypeError, ValueError):
+                rating = 0   # a corrupt draft must not crash the dialog
+            self._set_stars(rating)
             key = draft.get("category")
             if key:
                 idx = self.category.findData(key)
@@ -2176,22 +2186,30 @@ class ShareDialog(QDialog):
         # weakest link. The dependency-free URL list above stays. The QR
         # sits on a padded white card instead of a bare white block.
         if lan is not None:
-            from PySide6.QtSvgWidgets import QSvgWidget
-            qr = QSvgWidget()
-            qr.load(qr_svg_bytes(lan))
-            qr.setFixedSize(180, 180)
-            card = QFrame()
-            card.setObjectName("QrCard")
-            card.setStyleSheet(
-                "QFrame#QrCard { background: #ffffff; border: 1px solid #d7deea; border-radius: 12px; }")
-            card_layout = QVBoxLayout(card)
-            card_layout.setContentsMargins(10, 10, 10, 10)
-            card_layout.addWidget(qr, 0, Qt.AlignCenter)
-            qr_cap = QLabel(tr("qr_caption"))
-            qr_cap.setObjectName("DialogHint")
-            qr_cap.setAlignment(Qt.AlignCenter)
-            layout.addWidget(qr_cap)
-            layout.addWidget(card, 0, Qt.AlignCenter)
+            try:
+                from PySide6.QtSvgWidgets import QSvgWidget
+                qr = QSvgWidget()
+                qr.load(qr_svg_bytes(lan))
+                qr.setFixedSize(180, 180)
+                card = QFrame()
+                card.setObjectName("QrCard")
+                card.setStyleSheet(
+                    "QFrame#QrCard { background: #ffffff; border: 1px solid #d7deea; border-radius: 12px; }")
+                card_layout = QVBoxLayout(card)
+                card_layout.setContentsMargins(10, 10, 10, 10)
+                card_layout.addWidget(qr, 0, Qt.AlignCenter)
+                qr_cap = QLabel(tr("qr_caption"))
+                qr_cap.setObjectName("DialogHint")
+                qr_cap.setAlignment(Qt.AlignCenter)
+                layout.addWidget(qr_cap)
+                layout.addWidget(card, 0, Qt.AlignCenter)
+            except Exception:
+                # A build without the qrcode dependency (it is bundled by
+                # static analysis of this lazy import, so a stripped venv
+                # can ship without it) or a QR that cannot encode the URL
+                # must not crash the share dialog — the plain-URL list
+                # above already covers the flow.
+                pass
         hint_lbl = QLabel(tr("share_hint"))
         hint_lbl.setObjectName("DialogHint")
         hint_lbl.setAlignment(Qt.AlignCenter)
@@ -2847,7 +2865,15 @@ class TrashDialog(QDialog):
             QMessageBox.Yes | QMessageBox.No,
             QMessageBox.No,
         ) == QMessageBox.Yes:
-            result = self.lib.empty_trash()
+            try:
+                result = self.lib.empty_trash()
+            except sqlite3.OperationalError:
+                # the last UI-triggered DB write without a lock guard:
+                # a phone upload's transaction can outlast the 5 s busy
+                # timeout — same treatment as the other save paths
+                QMessageBox.warning(self, tr("trash_empty_btn"),
+                                    tr("trash_empty_failed"))
+                return
             deleted, failed = result["deleted"], result["failed"]
             if failed:
                 QMessageBox.information(
