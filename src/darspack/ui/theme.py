@@ -1218,15 +1218,19 @@ def apply_theme(app, name: str) -> None:
     Unknown names fall back to dark. PALETTE is swapped in place (icon
     tints, delegates and the menu painter read it at render time), then
     the QPalette roles and the app-wide stylesheet are re-applied —
-    every widget repolishes.
+    every widget repolishes. The swap builds the QSS BEFORE clearing the
+    live dict: a failure mid-switch (a broken palette/QSS would raise
+    out of the builders) must not leave PALETTE half-emptied — painters
+    would KeyError on every repaint until restart.
     """
     global _active_theme
     _active_theme = name if name in THEMES else "dark"
     pal = THEMES[_active_theme]
+    qss = build_qss(palette=dict(pal))     # may raise — PALETTE untouched
     PALETTE.clear()
     PALETTE.update(pal)
     apply_palette(app, palette=dict(pal))
-    app.setStyleSheet(build_qss(palette=dict(pal)))
+    app.setStyleSheet(qss)
 
 
 def apply_palette(app, palette: dict | None = None) -> None:

@@ -29,11 +29,17 @@ def catalog_manifest(conn: sqlite3.Connection) -> dict:
 
 def diff(ours: dict, theirs: dict) -> dict:
     """Compare two {sha256: {...}} manifests. Pure function, no I/O."""
+    def name_of(mapping: dict, sha: str) -> str:
+        value = mapping[sha]
+        # the docstring's own vocabulary also allows the simpler
+        # {sha256: name} shape — don't crash on it, just compare it
+        return value.get("name", "") if isinstance(value, dict) else str(value)
+
     our_shas, their_shas = set(ours), set(theirs)
     return {
         "missing_on_theirs": sorted(our_shas - their_shas),
         "missing_on_ours": sorted(their_shas - our_shas),
         "same_content_different_name": sorted(
             sha for sha in our_shas & their_shas
-            if ours[sha].get("name") != theirs[sha].get("name")),
+            if name_of(ours, sha) != name_of(theirs, sha)),
     }

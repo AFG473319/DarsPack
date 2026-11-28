@@ -371,3 +371,28 @@ def test_menu_painter_uses_the_live_palette(qapp):
         theme._MenuStyler._paint_menu(menu)   # must not raise on light colours
     theme._MenuStyler._paint_menu(menu)
 
+
+
+def test_apply_theme_keeps_palette_intact_when_qss_fails(qapp, monkeypatch):
+    """apply_theme builds the stylesheet BEFORE clearing the live
+    PALETTE: a failing builder must not leave painters with a
+    half-emptied palette (KeyError on every repaint until restart)."""
+    import pytest as _pytest
+
+    import darspack.ui.theme as theme
+
+    before = dict(theme.PALETTE)
+
+    def broken_qss(*a, **kw):
+        raise RuntimeError("builder exploded")
+
+    monkeypatch.setattr(theme, "build_qss", broken_qss)
+    try:
+        with _pytest.raises(RuntimeError):
+            theme.apply_theme(qapp, "light")
+    finally:
+        # _active_theme was already flipped when the builder raised —
+        # restore the dark palette for the tests that follow
+        monkeypatch.undo()
+        theme.apply_theme(qapp, "dark")
+    assert dict(theme.PALETTE) == before

@@ -92,3 +92,14 @@ def test_diff_between_two_real_libraries(tmp_path):
         assert len(d["missing_on_theirs"]) == 1      # a.pdf
         assert len(d["missing_on_ours"]) == 1        # c.pdf
         assert len(d["same_content_different_name"]) == 1   # b.pdf = b-renamed.pdf
+
+
+def test_diff_accepts_the_simple_sha_to_name_shape(tmp_path):
+    """The docstring's own vocabulary allows {sha256: name} maps; the old
+    .get() call crashed with AttributeError on them."""
+    ours = {"a" * 64: "a.pdf"}
+    theirs = {"a" * 64: "a-renamed.pdf", "b" * 64: "b.pdf"}
+    d = diff(ours, theirs)
+    assert d["missing_on_theirs"] == []
+    assert d["missing_on_ours"] == ["b" * 64]
+    assert d["same_content_different_name"] == ["a" * 64]
