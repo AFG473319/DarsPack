@@ -787,7 +787,6 @@ def test_feedback_dialog_rating_draft_survives_garbage(tmp_path, qapp,
     """A corrupt feedback_draft.json (rating: "۵"/list) must not crash
     the dialog on open — stars start at zero."""
     import json as _json
-    from PySide6.QtWidgets import QLabel
 
     import darspack.ui.dialogs as dialogs_module
     from darspack.ui.dialogs import FeedbackDialog
@@ -871,8 +870,6 @@ def test_edit_metadata_degrades_when_row_vanishes(tmp_path, qapp,
             # delete the row BEHIND the pre-check: the pre-check reads
             # lib.conn live, so instead make the dialog constructor
             # raise like a vanished row does
-            real_init = dialogs_module.MetadataDialog.__init__
-
             def vanished_init(self, *a, **kw):
                 raise ValueError("File id 999 not found in catalog")
 

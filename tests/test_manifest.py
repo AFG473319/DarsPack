@@ -382,7 +382,6 @@ def test_backup_skips_files_that_vanish_mid_backup(tmp_path, monkeypatch):
     backup is still zipping used to abort the whole backup with
     FileNotFoundError. With skip_missing=True it is reported like any
     other missing file and the ZIP still comes out complete."""
-    from darspack.core.backup import backup_library
     from darspack.core.manifest import export_package
 
     with Library(tmp_path / "lib") as lib:

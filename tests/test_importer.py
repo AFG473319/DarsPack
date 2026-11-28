@@ -474,7 +474,6 @@ def test_vanishing_source_is_an_error_result(lib, sample, monkeypatch):
     def gone_stat(self, *a, **kw):
         raise FileNotFoundError("vanished")
 
-    monkeypatched = type(src)
     import pathlib
     monkeypatch.setattr(pathlib.Path, "stat", gone_stat)
     try:
