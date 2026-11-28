@@ -1285,7 +1285,9 @@ class MainWindow(QMainWindow):
 
     def showEvent(self, event) -> None:
         super().showEvent(event)
-        self._apply_dark_titlebar()
+        # The native titlebar follows the saved theme at startup too,
+        # not just after a Settings change.
+        self._apply_dark_titlebar(theme.theme_is_dark(theme.active_theme()))
         if not getattr(self, "_welcome_checked", False):
             self._welcome_checked = True
             if (self.settings.get("show_welcome", True) and
@@ -1876,7 +1878,7 @@ class MainWindow(QMainWindow):
             return
         theme.apply_theme(app, self.settings.get("theme", "dark"))
         self._refresh_theme_icons()
-        self._apply_dark_titlebar(theme.active_theme() != "light")
+        self._apply_dark_titlebar(theme.theme_is_dark(theme.active_theme()))
 
     def _refresh_theme_icons(self) -> None:
         """Re-tint the pixmaps that were baked at construction time.

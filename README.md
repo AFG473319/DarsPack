@@ -57,7 +57,7 @@ Versions marked **Latest** are stable. Versions marked **Pre-release** (`vX.Y.Z-
 - **AI integration:** a built-in [MCP](docs/mcp.md) server (`DarsPackMcp.exe`) lets AI agents such as Claude Code, Cursor and OpenCode work with your library. It runs as a separate process with no window and no network. The in-app Help Center (F1) shows a ready-made setup prompt for each agent.
 
 **Interface**
-- Persian right-to-left dark theme with the Vazirmatn font, plus an English language option.
+- Persian right-to-left themes (dark, light, green) with the Vazirmatn font, plus an English language option.
 - Statistics, an activity history and an in-app feedback form ([online submission is optional](docs/feedback-setup.md)).
 
 ## Build from source

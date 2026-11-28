@@ -1856,11 +1856,15 @@ class SettingsDialog(QDialog):
             _font_size = 10  # damaged value (H5): fall back, don't crash
         self.font_size.setValue(max(8, min(18, _font_size)))
 
+        # One item per registered theme (theme.THEMES order); each name
+        # needs an i18n label pair «settings_theme_<name>» — a parity
+        # test in tests/test_theme.py enforces that.
         self.theme_choice = QComboBox()
-        self.theme_choice.addItem(tr("settings_theme_dark"), "dark")
-        self.theme_choice.addItem(tr("settings_theme_light"), "light")
-        self.theme_choice.setCurrentIndex(
-            0 if settings.get("theme", "dark") != "light" else 1)
+        for theme_name in theme.THEMES:
+            self.theme_choice.addItem(tr(f"settings_theme_{theme_name}"),
+                                      theme_name)
+        index = self.theme_choice.findData(settings.get("theme", "dark"))
+        self.theme_choice.setCurrentIndex(index if index >= 0 else 0)
 
         self.library = QLineEdit(str(settings.get("library", "")))
         self.library.setPlaceholderText(tr("settings_lib_placeholder"))

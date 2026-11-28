@@ -420,6 +420,28 @@ def test_sanitize_settings_repairs_bad_theme():
         {"theme": "dark", "font_size": 10}, True)
     clean = {"language": "en", "font_size": 12, "theme": "light"}
     assert sanitize_settings(dict(clean)) == (clean, False)
+    green = {"language": "en", "font_size": 12, "theme": "green"}
+    assert sanitize_settings(dict(green)) == (green, False)
+
+
+def test_settings_theme_combo_follows_the_registry(tmp_path, qapp):
+    """The combo is built from theme.THEMES in registry order; a saved
+    green theme is preselected and an unknown value falls back to dark."""
+    from darspack.ui import theme
+    dlg = SettingsDialog(None, {"language": "fa", "font_size": 10,
+                                "theme": "green", "library": ""},
+                         tmp_path / "settings.json")
+    assert dlg.theme_choice.count() == len(theme.THEMES)
+    assert [dlg.theme_choice.itemData(i) for i in range(dlg.theme_choice.count())] \
+        == list(theme.THEMES)
+    assert dlg.theme_choice.currentData() == "green"
+    for i in range(dlg.theme_choice.count()):
+        label = dlg.theme_choice.itemText(i)
+        assert label and not label.startswith("settings_theme_")
+    dlg2 = SettingsDialog(None, {"language": "fa", "font_size": 10,
+                                 "theme": "bogus", "library": ""},
+                          tmp_path / "settings2.json")
+    assert dlg2.theme_choice.currentData() == "dark"
 
 
 def test_settings_dialog_theme_defaults_to_dark(tmp_path, qapp):

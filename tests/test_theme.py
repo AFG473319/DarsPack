@@ -179,10 +179,10 @@ def test_apply_palette_sets_placeholder_highlight_roles(qapp):
 
 
 @contextlib.contextmanager
-def _with_light_theme(qapp):
-    """Context: switch to light, yield, restore dark (the default look)."""
+def _with_theme(qapp, name):
+    """Context: switch to a named theme, yield, restore dark (the default)."""
     from darspack.ui import theme
-    theme.apply_theme(qapp, "light")
+    theme.apply_theme(qapp, name)
     try:
         yield
     finally:
@@ -198,6 +198,34 @@ def test_light_palette_covers_every_dark_key():
     assert theme.theme_overrides("nonsense") is theme.DARK_PALETTE
 
 
+def test_theme_registry_is_the_single_source_of_truth():
+    """Every theme lives in THEMES with a full palette; unknown names fall
+    back to dark. The Settings combo and the QSS follow this registry, so
+    a new theme needs only a palette dict + one entry here + tests."""
+    assert list(theme.THEMES) == ["dark", "light", "green"]
+    for name, palette in theme.THEMES.items():
+        assert palette.keys() == theme.DARK_PALETTE.keys(), name
+        assert theme.theme_overrides(name) is palette
+    assert theme.theme_overrides("nonsense") is theme.DARK_PALETTE
+
+
+def test_every_theme_has_settings_labels():
+    """The Settings combo builds its items from the registry, so each theme
+    name needs a translated «settings_theme_<name>» pair in i18n."""
+    from darspack import i18n
+    for name in theme.THEMES:
+        key = f"settings_theme_{name}"
+        for lang in ("fa", "en"):
+            assert i18n.tr(key, lang) != key, (name, lang)
+
+
+def test_theme_is_dark_decides_the_native_titlebar():
+    assert not theme.theme_is_dark("light")
+    assert theme.theme_is_dark("dark")
+    assert theme.theme_is_dark("green")
+    assert theme.theme_is_dark("nonsense")   # unknown → dark surfaces
+
+
 def test_light_palette_contrast_passes_wcag():
     pairs = [
         ("text", "bg", 7.0),
@@ -210,6 +238,23 @@ def test_light_palette_contrast_passes_wcag():
         ("nav_active_text", "nav_active_bg", 4.5),
     ]
     palette = theme.LIGHT_PALETTE
+    for foreground, background, minimum in pairs:
+        ratio = _contrast(palette[foreground], palette[background])
+        assert ratio >= minimum, f"{foreground}/{background}: {ratio:.2f}"
+
+
+def test_green_palette_contrast_passes_wcag():
+    pairs = [
+        ("text", "bg", 7.0),
+        ("text", "surface", 7.0),
+        ("muted", "bg", 4.5),
+        ("text_on_primary", "primary", 4.5),
+        ("on_accent", "accent", 4.5),
+        ("accent_text", "accent_soft", 4.5),
+        ("selection_text", "selection", 4.5),
+        ("nav_active_text", "nav_active_bg", 4.5),
+    ]
+    palette = theme.GREEN_PALETTE
     for foreground, background, minimum in pairs:
         ratio = _contrast(palette[foreground], palette[background])
         assert ratio >= minimum, f"{foreground}/{background}: {ratio:.2f}"
@@ -254,8 +299,22 @@ def test_apply_theme_switches_palette_qss_and_back(qapp):
     assert theme.DARK_PALETTE["nav_bg"] in qapp.styleSheet()
 
 
+def test_apply_theme_switches_to_green_and_back(qapp):
+    with _with_theme(qapp, "green"):
+        assert theme.active_theme() == "green"
+        assert theme.PALETTE == theme.GREEN_PALETTE
+        qss = qapp.styleSheet()
+        assert theme.GREEN_PALETTE["bg"] in qss
+        assert theme.GREEN_PALETTE["accent"] in qss
+        assert theme.DARK_PALETTE["bg"] not in qss
+        assert theme.LIGHT_PALETTE["bg"] not in qss
+    assert theme.active_theme() == "dark"
+    assert theme.PALETTE == theme.DARK_PALETTE
+    assert theme.DARK_PALETTE["bg"] in qapp.styleSheet()
+
+
 def test_light_qss_has_no_dark_surfaces_left(qapp):
-    with _with_light_theme(qapp):
+    with _with_theme(qapp, "light"):
         qss = theme.build_qss()
         # every dark-only surface/border/hover value must be gone
         for leftover in ("#141720", "#202634", "#323b4c", "#482323",
@@ -267,12 +326,39 @@ def test_light_qss_has_no_dark_surfaces_left(qapp):
         assert theme.LIGHT_PALETTE["selection_text"] in qss
 
 
+def test_green_qss_has_no_dark_light_or_saffron_leftovers(qapp):
+    with _with_theme(qapp, "green"):
+        qss = theme.build_qss()
+        # every dark-only surface/border/hover value must be gone
+        # (danger/success/error tints are shared on purpose — they are
+        # semantic colours that work on any dark surface)
+        for leftover in ("#141720", "#202634", "#323b4c", "#242a38",
+                         "#3a4457", "#7b8393", "#cfd4dc", "#f6c453",
+                         "#3c495e"):
+            assert leftover not in qss, leftover
+        # every light-only surface must be gone
+        for leftover in ("#f3f1ea", "#fbfaf5", "#edece4", "#e4e2d8",
+                         "#ccd8f0", "#8a6410"):
+            assert leftover not in qss, leftover
+        # the saffron accent tints are tokens now: green tints them green
+        for leftover in ("rgba(230, 179, 77", "rgba(224, 168, 60"):
+            assert leftover not in qss, leftover
+        assert theme.GREEN_PALETTE["nav_badge_bg"] in qss
+        assert theme.GREEN_PALETTE["warn_pill_bg"] in qss
+        assert theme.GREEN_PALETTE["info_callout_bg"] in qss
+
+
 def test_kind_badges_follow_the_active_theme(qapp):
     from darspack.ui.delegates import (
         KIND_BADGES, KIND_BADGES_LIGHT, kind_badges)
     assert kind_badges() is KIND_BADGES
-    with _with_light_theme(qapp):
+    with _with_theme(qapp, "light"):
         assert kind_badges() is KIND_BADGES_LIGHT
+    assert kind_badges() is KIND_BADGES
+    with _with_theme(qapp, "green"):
+        # green is dark-surfaced: the dark badge set stays legible on it
+        # (badge text contrast and pill-vs-row separation match dark)
+        assert kind_badges() is KIND_BADGES
     assert kind_badges() is KIND_BADGES
 
 
@@ -281,7 +367,7 @@ def test_menu_painter_uses_the_live_palette(qapp):
     from PySide6.QtWidgets import QMenu
     menu = QMenu()
     menu.addAction("حذف")
-    with _with_light_theme(qapp):
+    with _with_theme(qapp, "light"):
         theme._MenuStyler._paint_menu(menu)   # must not raise on light colours
     theme._MenuStyler._paint_menu(menu)
 

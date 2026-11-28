@@ -75,7 +75,7 @@ def sanitize_settings(settings: dict) -> tuple[dict, bool]:
     if language not in ("fa", "en"):
         settings["language"] = "fa"
         damaged = True
-    if settings.get("theme", "dark") not in ("dark", "light"):
+    if settings.get("theme", "dark") not in theme.THEMES:
         settings["theme"] = "dark"
         damaged = True
     raw_size = settings.get("font_size", 10)
