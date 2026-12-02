@@ -374,6 +374,490 @@ GREEN_PALETTE: dict = {
     "keycap_plus": "#97a69c",
 }
 
+# Green light: the light theme's structure with green-tinted cream
+# surfaces and the green family's accent. Same keys as DARK_PALETTE
+# (parity-tested); contrast pairs are WCAG-tested.
+GREEN_LIGHT_PALETTE: dict = {
+    **LIGHT_PALETTE,
+    "bg": "#eef2ec",
+    "surface": "#f7faf6",
+    "surface_2": "#eaf0e9",
+    "surface_3": "#dfe7dd",
+    "header": "#e6ece4",
+    "alt_row": "#f2f6f1",
+    "border": "#cfd9cd",
+    "border_soft": "#dde6da",
+    "text": "#1f2a21",
+    "muted": "#5a6a5e",
+    "faint": "#96a19a",
+    "primary": "#1f5f43",
+    "primary_hover": "#2f7d55",
+    "accent": "#4fae6f",
+    "accent_hover": "#63c083",
+    "on_accent": "#0e1a11",
+    "accent_soft": "#dff0e5",
+    "accent_text": "#1f6b45",
+    "selection": "#cfe8d8",
+    "selection_text": "#16351f",
+    "text_on_primary": "#ffffff",
+    "scroll": "#bfc9bd",
+    "scroll_hover": "#a4b1a4",
+    "placeholder": "#8e9c92",
+
+    "nav_bg": "#e9efe9",
+    "nav_text": "#414d44",
+    "nav_hover_text": "#1b2620",
+    "nav_hover_bg": "#dde8da",
+    "nav_hover_border": "#c0cfbd",
+    "nav_pressed_bg": "#e2ece0",
+    "nav_active_bg": "#dcebe1",
+    "nav_active_text": "#17452e",
+    "nav_active_border": "#bcd7c6",
+    "nav_active_hover_bg": "#cfe3d7",
+    "nav_active_hover_border": "#a3c6b1",
+    "nav_section": "#858f88",
+    "nav_badge_text": "#1f6b45",
+    "nav_badge_bg": "rgba(46, 125, 84, 0.12)",
+    "nav_badge_border": "rgba(46, 125, 84, 0.28)",
+
+    "hover_bg": "#dee8dc",
+    "hover_text": "#16241c",
+    "hover_border": "#c0cfbe",
+    "hover_border_btn": "#b4c4b1",
+    "hover_border_alt": "#afc0ad",
+    "hover_border_input": "#b1c2af",
+    "segment_hover_bg": "#d8e3d5",
+    "ghost_hover_bg": "#dae5d7",
+    "icon_hover_bg": "#dee8dc",
+    "iconghost_pressed_bg": "#d2ded0",
+    "iconghost_pressed_border": "#b3c4b0",
+    "star_hover_bg": "#e2ebe0",
+    "star_hover_border": "#c6d2c4",
+    "check_border": "#a3b5a1",
+
+    "menu_border": "#c6d2c4",
+    "menu_hover_border": "#afc0ad",
+    "menu_hover_sc": "#4d5b50",
+
+    "warn_text": "#2a6b45",
+    "warn_text_hover": "#1d5236",
+    "warn_pill_bg": "rgba(79, 174, 111, 0.10)",
+    "warn_pill_bg_hover": "rgba(79, 174, 111, 0.20)",
+    "warn_pill_border": "rgba(79, 174, 111, 0.30)",
+    "warn_pill_border_hover": "rgba(79, 174, 111, 0.50)",
+    "info_callout_bg": "rgba(79, 174, 111, 0.10)",
+    "info_callout_border": "rgba(79, 174, 111, 0.32)",
+
+    "primary_hover_border": "#2f7d55",
+    "primary_focus_border": "#1f5f43",
+
+    "dropzone_active_bg": "#e3f1e8",
+
+    "code_bg": "#f4f8f2",
+    "code_border": "#cfd9cc",
+
+    "welcome_badge_bg": "#e6eee4",
+    "welcome_badge_border": "#c9d6c6",
+    "step_dot": "#c2cec0",
+
+    "ext_border": "#c2d1c4",
+    "ext_border_sel": "#a8bca9",
+    "ext_bg": "#e7f0e8",
+    "ext_bg_sel": "#dbe9dd",
+    "ext_text": "#5a6f5e",
+    "ext_text_sel": "#3a4f3e",
+    "keycap_border": "#c3d0c2",
+    "keycap_bg": "#eaefe8",
+    "keycap_text": "#1f6b45",
+    "keycap_plus": "#6a726b",
+}
+
+# Pink dark: rose-accented charcoal. Same keys as DARK_PALETTE.
+PINK_PALETTE: dict = {
+    **PALETTE,
+    "bg": "#1a1216",
+    "surface": "#211820",
+    "surface_2": "#2a1e27",
+    "surface_3": "#34242f",
+    "header": "#251a22",
+    "alt_row": "#1c1318",
+    "border": "#3d2b36",
+    "border_soft": "#31222b",
+    "text": "#f0e6ea",
+    "muted": "#b39aa6",
+    "faint": "#806b77",
+    "primary": "#6e2d4a",
+    "primary_hover": "#8a3b5c",
+    "accent": "#e88aa8",
+    "accent_hover": "#f29dba",
+    "on_accent": "#1c0d13",
+    "accent_soft": "#3a2130",
+    "accent_text": "#f4b8cb",
+    "selection": "#4a2a3c",
+    "selection_text": "#f0e6ea",
+    "text_on_primary": "#f0e6ea",
+    "scroll": "#5e4252",
+    "scroll_hover": "#7a5669",
+    "placeholder": "#a08d97",
+
+    "nav_bg": "#1a1117",
+    "nav_text": "#d8c6ce",
+    "nav_hover_text": "#ffffff",
+    "nav_hover_bg": "#291c24",
+    "nav_hover_border": "#3d2b36",
+    "nav_pressed_bg": "#221820",
+    "nav_active_bg": "#2e1f2a",
+    "nav_active_text": "#ffffff",
+    "nav_active_border": "#452e3e",
+    "nav_active_hover_bg": "#3a2735",
+    "nav_active_hover_border": "#523849",
+    "nav_section": "#8f7a85",
+    "nav_badge_text": "#f4b8cb",
+    "nav_badge_bg": "rgba(232, 138, 168, 0.14)",
+    "nav_badge_border": "rgba(232, 138, 168, 0.32)",
+
+    "hover_bg": "#3a2733",
+    "hover_text": "#ffffff",
+    "hover_border": "#5a3c4d",
+    "hover_border_btn": "#5c3e4f",
+    "hover_border_alt": "#583b4b",
+    "hover_border_input": "#55394a",
+    "segment_hover_bg": "#33222c",
+    "ghost_hover_bg": "#2f1f29",
+    "icon_hover_bg": "#31212b",
+    "iconghost_pressed_bg": "#241a21",
+    "iconghost_pressed_border": "#4a3142",
+    "star_hover_bg": "#2c1e26",
+    "star_hover_border": "#4a3142",
+    "check_border": "#5c4552",
+
+    "menu_border": "#4a3142",
+    "menu_hover_border": "#5a3c4d",
+    "menu_hover_sc": "#e2d3d9",
+
+    "warn_text": "#f4b8cb",
+    "warn_text_hover": "#ffd3e1",
+    "warn_pill_bg": "rgba(232, 138, 168, 0.09)",
+    "warn_pill_bg_hover": "rgba(232, 138, 168, 0.18)",
+    "warn_pill_border": "rgba(232, 138, 168, 0.28)",
+    "warn_pill_border_hover": "rgba(232, 138, 168, 0.50)",
+    "info_callout_bg": "rgba(232, 138, 168, 0.08)",
+    "info_callout_border": "rgba(232, 138, 168, 0.30)",
+
+    "primary_hover_border": "#ffb3cc",
+
+    "dropzone_active_bg": "#33202b",
+
+    "code_bg": "#1a1418",
+    "code_border": "#4a3543",
+
+    "welcome_badge_bg": "#2c2029",
+    "welcome_badge_border": "#45303d",
+    "step_dot": "#4a3543",
+
+    "file_pdf_tint": "#b7a3e8",
+
+    "ext_border": "#3a2a34",
+    "ext_border_sel": "#4f3747",
+    "ext_bg": "#251b22",
+    "ext_bg_sel": "#33242d",
+    "ext_text": "#a892a0",
+    "ext_text_sel": "#ddc9d5",
+    "keycap_border": "#4a3543",
+    "keycap_bg": "#2a1e27",
+    "keycap_text": "#f4b8cb",
+    "keycap_plus": "#b39aa6",
+}
+
+# Pink light: a rose-tinted cream with the pink family's accent.
+PINK_LIGHT_PALETTE: dict = {
+    **LIGHT_PALETTE,
+    "bg": "#f7eef1",
+    "surface": "#fdf8fa",
+    "surface_2": "#f7ecef",
+    "surface_3": "#efdfe5",
+    "header": "#f4e6eb",
+    "alt_row": "#faf2f5",
+    "border": "#e0ccd4",
+    "border_soft": "#eedde3",
+    "text": "#2e2229",
+    "muted": "#6d5a64",
+    "faint": "#a4939b",
+    "primary": "#8a3b5c",
+    "primary_hover": "#a34a6e",
+    "accent": "#cf5f82",
+    "accent_hover": "#db7292",
+    "on_accent": "#1c0d13",
+    "accent_soft": "#f7dfe7",
+    "accent_text": "#8f2d4e",
+    "selection": "#f0cfdb",
+    "selection_text": "#4a1f31",
+    "text_on_primary": "#ffffff",
+    "scroll": "#d6c2ca",
+    "scroll_hover": "#bfa9b2",
+    "placeholder": "#a08d97",
+
+    "nav_bg": "#f5e9ee",
+    "nav_text": "#5a4651",
+    "nav_hover_text": "#2b1f26",
+    "nav_hover_bg": "#efdfe5",
+    "nav_hover_border": "#dcc7d0",
+    "nav_pressed_bg": "#f2e3e9",
+    "nav_active_bg": "#f2d9e3",
+    "nav_active_text": "#6b2340",
+    "nav_active_border": "#e0bfcd",
+    "nav_active_hover_bg": "#eed0dd",
+    "nav_active_hover_border": "#d6acc0",
+    "nav_section": "#98848e",
+    "nav_badge_text": "#9c3256",
+    "nav_badge_bg": "rgba(207, 95, 130, 0.12)",
+    "nav_badge_border": "rgba(207, 95, 130, 0.28)",
+
+    "hover_bg": "#ecdbe2",
+    "hover_text": "#221820",
+    "hover_border": "#d3bcc6",
+    "hover_border_btn": "#c9b0bb",
+    "hover_border_alt": "#c4abb6",
+    "hover_border_input": "#c6adb8",
+    "segment_hover_bg": "#e8d5dc",
+    "ghost_hover_bg": "#ead8df",
+    "icon_hover_bg": "#ecdbe2",
+    "iconghost_pressed_bg": "#e2cfd7",
+    "iconghost_pressed_border": "#c5aab5",
+    "star_hover_bg": "#efe0e6",
+    "star_hover_border": "#d7c1ca",
+    "check_border": "#b6a0aa",
+
+    "menu_border": "#d7c1ca",
+    "menu_hover_border": "#c4abb6",
+    "menu_hover_sc": "#5d4b54",
+
+    "warn_text": "#9c3256",
+    "warn_text_hover": "#7d2444",
+    "warn_pill_bg": "rgba(207, 95, 130, 0.09)",
+    "warn_pill_bg_hover": "rgba(207, 95, 130, 0.18)",
+    "warn_pill_border": "rgba(207, 95, 130, 0.26)",
+    "warn_pill_border_hover": "rgba(207, 95, 130, 0.46)",
+    "info_callout_bg": "rgba(207, 95, 130, 0.09)",
+    "info_callout_border": "rgba(207, 95, 130, 0.30)",
+
+    "primary_hover_border": "#b8446a",
+    "primary_focus_border": "#8a3b5c",
+
+    "dropzone_active_bg": "#f8e3ea",
+
+    "code_bg": "#fbf4f7",
+    "code_border": "#e2ced6",
+
+    "welcome_badge_bg": "#f6e8ee",
+    "welcome_badge_border": "#dec8d2",
+    "step_dot": "#d7c3cb",
+
+    "file_pdf_tint": "#7a5bc4",
+
+    "ext_border": "#d8c3cd",
+    "ext_border_sel": "#c5aab7",
+    "ext_bg": "#f5e7ed",
+    "ext_bg_sel": "#eedae3",
+    "ext_text": "#7d6672",
+    "ext_text_sel": "#5c4550",
+    "keycap_border": "#d6c1cb",
+    "keycap_bg": "#f7eaf0",
+    "keycap_text": "#9c3256",
+    "keycap_plus": "#7d6a73",
+}
+
+# Yellow dark: warm amber-accented charcoal. Same keys as DARK_PALETTE.
+YELLOW_PALETTE: dict = {
+    **PALETTE,
+    "bg": "#191510",
+    "surface": "#201b14",
+    "surface_2": "#292219",
+    "surface_3": "#332b1f",
+    "header": "#241e16",
+    "alt_row": "#1b1712",
+    "border": "#3d3323",
+    "border_soft": "#30281c",
+    "text": "#efe9dc",
+    "muted": "#b3a68f",
+    "faint": "#827869",
+    "primary": "#6b4c1e",
+    "primary_hover": "#8a6329",
+    "accent": "#e8b93c",
+    "accent_hover": "#f2c957",
+    "on_accent": "#1c1508",
+    "accent_soft": "#3a2f18",
+    "accent_text": "#f0c56a",
+    "selection": "#4a3a1e",
+    "selection_text": "#efe9dc",
+    "text_on_primary": "#efe9dc",
+    "scroll": "#5e5137",
+    "scroll_hover": "#7a6a4a",
+    "placeholder": "#a3967f",
+
+    "nav_bg": "#191410",
+    "nav_text": "#d6cebe",
+    "nav_hover_text": "#ffffff",
+    "nav_hover_bg": "#292118",
+    "nav_hover_border": "#3d3323",
+    "nav_pressed_bg": "#221c14",
+    "nav_active_bg": "#2f261a",
+    "nav_active_text": "#ffffff",
+    "nav_active_border": "#45381f",
+    "nav_active_hover_bg": "#3a2f20",
+    "nav_active_hover_border": "#52432a",
+    "nav_section": "#8f8370",
+    "nav_badge_text": "#f0c56a",
+    "nav_badge_bg": "rgba(232, 185, 60, 0.14)",
+    "nav_badge_border": "rgba(232, 185, 60, 0.32)",
+
+    "hover_bg": "#3a3122",
+    "hover_text": "#ffffff",
+    "hover_border": "#5a4a2e",
+    "hover_border_btn": "#5c4c30",
+    "hover_border_alt": "#58492d",
+    "hover_border_input": "#55462b",
+    "segment_hover_bg": "#332b1e",
+    "ghost_hover_bg": "#2f271b",
+    "icon_hover_bg": "#31291d",
+    "iconghost_pressed_bg": "#241e15",
+    "iconghost_pressed_border": "#4a3d26",
+    "star_hover_bg": "#2c2418",
+    "star_hover_border": "#4a3d26",
+    "check_border": "#5c4d33",
+
+    "menu_border": "#4a3d26",
+    "menu_hover_border": "#5a4a2e",
+    "menu_hover_sc": "#e2dacb",
+
+    "warn_text": "#f0c56a",
+    "warn_text_hover": "#ffe094",
+    "warn_pill_bg": "rgba(232, 185, 60, 0.09)",
+    "warn_pill_bg_hover": "rgba(232, 185, 60, 0.18)",
+    "warn_pill_border": "rgba(232, 185, 60, 0.28)",
+    "warn_pill_border_hover": "rgba(232, 185, 60, 0.50)",
+    "info_callout_bg": "rgba(232, 185, 60, 0.08)",
+    "info_callout_border": "rgba(232, 185, 60, 0.30)",
+
+    "primary_hover_border": "#ffd875",
+
+    "dropzone_active_bg": "#332812",
+
+    "code_bg": "#1a1510",
+    "code_border": "#4a3d26",
+
+    "welcome_badge_bg": "#2c2418",
+    "welcome_badge_border": "#45371f",
+    "step_dot": "#4a3d26",
+
+    "ext_border": "#3a3022",
+    "ext_border_sel": "#4f412a",
+    "ext_bg": "#251f16",
+    "ext_bg_sel": "#332b1e",
+    "ext_text": "#a89a82",
+    "ext_text_sel": "#ddd0bb",
+    "keycap_border": "#4a3d26",
+    "keycap_bg": "#291f16",
+    "keycap_text": "#f0c56a",
+    "keycap_plus": "#b3a68f",
+}
+
+# Yellow light: warm parchment with the yellow family's amber accent.
+YELLOW_LIGHT_PALETTE: dict = {
+    **LIGHT_PALETTE,
+    "bg": "#f5f0e2",
+    "surface": "#fcfaf3",
+    "surface_2": "#f5f0e2",
+    "surface_3": "#ece4d0",
+    "header": "#f1ebdb",
+    "alt_row": "#f8f4ea",
+    "border": "#ded3bb",
+    "border_soft": "#ebe3d2",
+    "text": "#2b261c",
+    "muted": "#6c6450",
+    "faint": "#9c937e",
+    "primary": "#6b4c1e",
+    "primary_hover": "#8a6329",
+    "accent": "#d9a52c",
+    "accent_hover": "#e6b642",
+    "on_accent": "#1c1508",
+    "accent_soft": "#f7eccf",
+    "accent_text": "#7d5a0e",
+    "selection": "#f1e3bd",
+    "selection_text": "#4a3a0e",
+    "text_on_primary": "#ffffff",
+    "scroll": "#cfc4ab",
+    "scroll_hover": "#b8ac92",
+    "placeholder": "#9c937e",
+
+    "nav_bg": "#f3eddd",
+    "nav_text": "#59503c",
+    "nav_hover_text": "#2b261c",
+    "nav_hover_bg": "#ece3cf",
+    "nav_hover_border": "#d8cbb0",
+    "nav_pressed_bg": "#efe7d5",
+    "nav_active_bg": "#f4e8c6",
+    "nav_active_text": "#5a4108",
+    "nav_active_border": "#e0cd9f",
+    "nav_active_hover_bg": "#efdfb4",
+    "nav_active_hover_border": "#d4bd88",
+    "nav_section": "#938a72",
+    "nav_badge_text": "#8a6410",
+    "nav_badge_bg": "rgba(217, 165, 44, 0.14)",
+    "nav_badge_border": "rgba(217, 165, 44, 0.30)",
+
+    "hover_bg": "#eae0c9",
+    "hover_text": "#221d13",
+    "hover_border": "#d0c3a5",
+    "hover_border_btn": "#c6b797",
+    "hover_border_alt": "#c1b291",
+    "hover_border_input": "#c3b493",
+    "segment_hover_bg": "#e6dbc2",
+    "ghost_hover_bg": "#e8deca",
+    "icon_hover_bg": "#eae0c9",
+    "iconghost_pressed_bg": "#e0d5bc",
+    "iconghost_pressed_border": "#c3b28f",
+    "star_hover_bg": "#ede5d2",
+    "star_hover_border": "#d5c8a9",
+    "check_border": "#b8ab8b",
+
+    "menu_border": "#d5c8a9",
+    "menu_hover_border": "#c1b291",
+    "menu_hover_sc": "#5c5442",
+
+    "warn_text": "#8a6410",
+    "warn_text_hover": "#6e4e0a",
+    "warn_pill_bg": "rgba(217, 165, 44, 0.09)",
+    "warn_pill_bg_hover": "rgba(217, 165, 44, 0.18)",
+    "warn_pill_border": "rgba(217, 165, 44, 0.26)",
+    "warn_pill_border_hover": "rgba(217, 165, 44, 0.46)",
+    "info_callout_bg": "rgba(217, 165, 44, 0.10)",
+    "info_callout_border": "rgba(217, 165, 44, 0.32)",
+
+    "primary_hover_border": "#c9992f",
+    "primary_focus_border": "#6b4c1e",
+
+    "dropzone_active_bg": "#f8efd5",
+
+    "code_bg": "#fbf7ee",
+    "code_border": "#e2d6bd",
+
+    "welcome_badge_bg": "#f4ecd8",
+    "welcome_badge_border": "#ddcfae",
+    "step_dot": "#d6c8a7",
+
+    "ext_border": "#d8c9a8",
+    "ext_border_sel": "#c5b48e",
+    "ext_bg": "#f4ecd8",
+    "ext_bg_sel": "#ece0c1",
+    "ext_text": "#7f7358",
+    "ext_text_sel": "#5c523c",
+    "keycap_border": "#d6c7a5",
+    "keycap_bg": "#f6efda",
+    "keycap_text": "#8a6410",
+    "keycap_plus": "#7d735c",
+}
+
 METRICS = {
     "control_height": 36,
     "row_height": 38,
@@ -1185,12 +1669,31 @@ THEMES: dict[str, dict] = {
     "dark": DARK_PALETTE,
     "light": LIGHT_PALETTE,
     "green": GREEN_PALETTE,
+    "green_light": GREEN_LIGHT_PALETTE,
+    "pink": PINK_PALETTE,
+    "pink_light": PINK_LIGHT_PALETTE,
+    "yellow": YELLOW_PALETTE,
+    "yellow_light": YELLOW_LIGHT_PALETTE,
 }
+
+# The colour families the Settings dialog offers (تم), in display order:
+# family → (dark registry name, light registry name). The saved settings
+# hold a family + a mode; the effective registry name is derived from
+# those two in exactly one place (theme_name / settings_theme_name), so
+# the toggle and the palette can never disagree.
+THEME_FAMILIES: dict[str, tuple[str, str]] = {
+    "classic": ("dark", "light"),
+    "green": ("green", "green_light"),
+    "pink": ("pink", "pink_light"),
+    "yellow": ("yellow", "yellow_light"),
+}
+THEME_MODES = ("dark", "light")
 
 # Themes whose surfaces are light enough that the native Windows
 # titlebar must flip to the light look; every other theme keeps
-# Immersive Dark Mode. (A future light-tinted theme adds its name here.)
-LIGHT_TITLEBAR_THEMES = frozenset({"light"})
+# Immersive Dark Mode.
+LIGHT_TITLEBAR_THEMES = frozenset(
+    light_name for _dark_name, light_name in THEME_FAMILIES.values())
 
 
 def theme_overrides(name: str) -> dict:
@@ -1201,6 +1704,73 @@ def theme_overrides(name: str) -> dict:
 def theme_is_dark(name: str) -> bool:
     """Whether a theme's surfaces are dark (native dark titlebar)."""
     return name not in LIGHT_TITLEBAR_THEMES
+
+
+def theme_name(family: str, dark: bool) -> str:
+    """The registry name for one family + mode; unknown families → Classic."""
+    dark_name, light_name = THEME_FAMILIES.get(
+        family, THEME_FAMILIES["classic"])
+    return dark_name if dark else light_name
+
+
+def family_and_mode(name: str) -> tuple[str, str]:
+    """Split a registry name into (family, mode); unknown → Classic dark."""
+    for family, (dark_name, light_name) in THEME_FAMILIES.items():
+        if name == dark_name:
+            return family, "dark"
+        if name == light_name:
+            return family, "light"
+    return "classic", "dark"
+
+
+def system_is_dark(app=None) -> bool:
+    """The OS colour scheme, via Qt's platform style hints.
+
+    Qt 6.5+ exposes QStyleHints.colorScheme(); Unknown (no platform
+    hint, headless tests) reads as dark, matching the app's default.
+    """
+    app = app or QApplication.instance()
+    if app is None:
+        return True
+    try:
+        scheme = app.styleHints().colorScheme()
+    except (AttributeError, RuntimeError):
+        return True
+    scheme_type = getattr(Qt, "ColorScheme", None)
+    if scheme_type is not None:
+        if scheme == scheme_type.Dark:
+            return True
+        if scheme == scheme_type.Light:
+            return False
+    return True
+
+
+def theme_settings(settings: dict) -> tuple[str, str, bool]:
+    """(family, mode, follow_system) from a settings dict.
+
+    Tolerates the legacy single `theme` key ("dark"/"light"/"green")
+    so a settings file written by an older version still opens with the
+    same look.
+    """
+    family = settings.get("theme_family")
+    mode = settings.get("theme_mode")
+    if family not in THEME_FAMILIES or mode not in THEME_MODES:
+        family, mode = family_and_mode(settings.get("theme", "dark"))
+    return family, mode, bool(settings.get("follow_system", False))
+
+
+def settings_theme_name(settings: dict, app=None,
+                        system_dark: bool | None = None) -> str:
+    """The registry theme a settings dict resolves to, right now.
+
+    One derivation point for the whole app: follow-system reads the OS
+    scheme, otherwise the saved mode decides. Nothing stores the
+    effective name, so the toggle and the applied palette agree.
+    """
+    family, mode, follow = theme_settings(settings)
+    dark = (system_is_dark(app) if system_dark is None
+            else system_dark) if follow else mode == "dark"
+    return theme_name(family, dark)
 
 
 _active_theme = "dark"
