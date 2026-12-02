@@ -1,6 +1,8 @@
 """Tests for streaming SHA-256 and filename suggestions."""
 import hashlib
 
+import pytest
+
 from darspack.core.hashing import sha256_file
 from darspack.core.suggest import suggest
 
@@ -178,6 +180,70 @@ def test_sha256_progress_never_goes_backwards(tmp_path):
     assert seen == sorted(seen)
 
 
+def test_sha256_explicit_size_matches_implicit(tmp_path):
+    # the importer passes the size it already stat()ed; the digest must be
+    # identical to the implicit path and the progress total must be that size
+    data = b"explicit size" * 1000
+    p = tmp_path / "sized.bin"
+    p.write_bytes(data)
+    seen = []
+    digest = sha256_file(p, progress=lambda d, t: seen.append((d, t)),
+                         size=len(data))
+    assert digest == hashlib.sha256(data).hexdigest()
+    assert seen[-1] == (len(data), len(data))
+
+
+def test_sha256_size_larger_than_file_reports_total_not_reached(tmp_path):
+    # a caller-supplied size bigger than the real file: the loop still ends
+    # at EOF, so the digest is of the REAL content and progress stops short
+    # of total — the digest must never be padded to match the lie
+    data = b"short"
+    p = tmp_path / "short.bin"
+    p.write_bytes(data)
+    seen = []
+    digest = sha256_file(p, progress=lambda d, t: seen.append((d, t)),
+                         size=10_000)
+    assert digest == hashlib.sha256(data).hexdigest()
+    assert seen[-1] == (len(data), 10_000)
+
+
+def test_sha256_size_smaller_than_file_hashes_everything(tmp_path):
+    # the mirror case: size smaller than the real file — reading continues
+    # to EOF, so the digest is still the full content's and done exceeds total
+    data = b"L" * (1024 * 1024 + 7)
+    p = tmp_path / "longer.bin"
+    p.write_bytes(data)
+    seen = []
+    digest = sha256_file(p, progress=lambda d, t: seen.append((d, t)),
+                         size=1)
+    assert digest == hashlib.sha256(data).hexdigest()
+    assert seen[-1] == (len(data), 1)
+
+
+def test_sha256_missing_file_raises(tmp_path):
+    # hashing is called with a live path everywhere, but a file that
+    # vanishes between stat and hash must fail loudly, not hash b""
+    ghost = tmp_path / "ghost.bin"
+    with pytest.raises(OSError):
+        sha256_file(ghost)
+
+
+# --- suggest edges -----------------------------------------------------------
+
+def test_suggest_empty_subject_list_matches_nothing():
+    # an explicitly empty list is different from "use the defaults":
+    # even a default subject name must NOT match
+    out = suggest("جزوه ریاضی فصل 2", subjects=[])
+    assert out["subject"] is None
+
+
+def test_suggest_short_learned_token_never_fires():
+    # the len(token) >= 3 filter also guards tokens arriving inside a
+    # hand-built learned dict (e.g. from a future bulk importer)
+    learned = {"ab": {"subject": "ریاضی", "hits": 9}}
+    assert suggest("جزوه ab فصل 2", learned=learned)["subject"] is None
+
+
 # --- A4: learned token→subject hints (pre-fill only) ------------------------
 
 def test_learned_hint_fires_only_at_two_hits_and_only_when_list_misses():
@@ -209,5 +275,21 @@ def test_learn_hint_round_trip_through_the_table(tmp_path):
         # tiny tokens (filenames like «آ» …) never become rules
         learn_hint(conn, "ab", "ریاضی")
         assert "ab" not in load_hints(conn)
+    finally:
+        conn.close()
+
+
+def test_learn_hint_with_subject_that_normalizes_to_empty(tmp_path):
+    # a subject name of only diacritics never creates a subject row, so the
+    # hint must be dropped too — not crash on a None subject_id
+    from darspack.core import db
+    from darspack.core.suggest import learn_hint, load_hints
+    conn = db.connect(tmp_path / "h2.db")
+    try:
+        db.init_schema(conn)
+        learn_hint(conn, "رضایی", "َُِ")
+        assert load_hints(conn) == {}
+        assert conn.execute(
+            "SELECT COUNT(*) c FROM subjects").fetchone()["c"] == 0
     finally:
         conn.close()

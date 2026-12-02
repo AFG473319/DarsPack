@@ -401,3 +401,40 @@ def test_backup_locked_catalog_raises_a_readable_error(
         assert calls["n"] == 2   # snapshot reader never ran
         # no half-written ZIP with a valid-looking name
         assert not (tmp_path / "locked-backup.zip").exists()
+
+
+def test_backup_works_while_a_transaction_is_open(tmp_path, library_with_files):
+    """The lib.conn.in_transaction fallback: a caller that left an
+    uncommitted transaction open (dialog saves run inside `with conn:`)
+    must not hang conn.backup() — a fresh connection snapshots the last
+    committed state instead."""
+    out = tmp_path / "in-tx.zip"
+    with Library(library_with_files) as lib:
+        # leave an uncommitted INSERT open on the live connection
+        lib.conn.execute(
+            """INSERT INTO files(stored_name, original_name, name_norm,
+               size_bytes, sha256, imported_at)
+               VALUES ('', 'uncommitted.pdf', 'uncommitted.pdf', 1, 'sha-u', 't')""")
+        assert lib.conn.in_transaction
+        backup_library(lib, out)
+        lib.conn.rollback()
+    with zipfile.ZipFile(out) as zf:
+        inner = tmp_path / "inner-tx.db"
+        inner.write_bytes(zf.read("catalog.db"))
+    check = sqlite3.connect(inner)
+    try:
+        names = {r[0] for r in check.execute("SELECT original_name FROM files")}
+    finally:
+        check.close()
+    assert "uncommitted.pdf" not in names                    # snapshot = commit point
+    assert len(names) == 2
+
+
+def test_backup_reports_progress(tmp_path, library_with_files):
+    # the pass-through to export_package's progress callback must reach the
+    # caller (the settings dialog shows a bar)
+    seen = []
+    with Library(library_with_files) as lib:
+        backup_library(lib, tmp_path / "progress.zip",
+                       progress=lambda kept, total: seen.append((kept, total)))
+    assert seen == [(1, 2), (2, 2)]

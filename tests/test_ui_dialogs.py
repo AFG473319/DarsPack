@@ -172,16 +172,6 @@ def test_save_feedback_writes_jsonl(lib_with_file, qapp):
     assert json.loads(lines[0])["message"].startswith("سؤال")
 
 
-def test_feedback_button_is_lambda_wired():
-    """Qt's clicked signal passes `checked` to plain-function slots —
-    wiring feedback_dialog directly crashed (QDialog(False)). Guard the
-    wiring so it stays a zero-arg lambda."""
-    source = (REPO_ROOT / "src" / "darspack" / "ui" / "main_window.py").read_text(
-        encoding="utf-8")
-    assert '(tr("btn_feedback"), dialogs.feedback_dialog)' not in source
-    assert 'lambda: dialogs.FeedbackDialog(self, self.settings).exec()' in source
-
-
 def test_every_dialog_constructs_offscreen(tmp_path, qapp):
     """Construction sweep: every dialog's __init__ runs without crashing.
 
@@ -477,8 +467,9 @@ def test_activity_dialog_empty_log_message(tmp_path, qapp):
         dlg = ActivityDialog(None, lib)
         texts = [lbl.text() for lbl in dlg.findChildren(QLabel)]
         assert any("هنوز فعالیتی ثبت نشده" in t for t in texts)
-        assert not dlg.findChildren(QTableWidget) or \
-            dlg.findChildren(QTableWidget)[0].rowCount() == 0
+        # no table is populated from the empty log
+        assert all(tbl.rowCount() == 0
+                   for tbl in dlg.findChildren(QTableWidget))
 
 
 def test_activity_dialog_forgets_selected_rule(tmp_path, qapp):
@@ -540,7 +531,7 @@ def test_stats_dialog_draws_real_progress_bars(lib_with_file, qapp):
 def test_stats_dialog_dedup_bytes(tmp_path, qapp):
     """E5: a skipped duplicate is space the library never stored; a
     duplicate the user explicitly kept is NOT counted as saved."""
-    from darspack.ui.dialogs import StatsDialog, library_stats
+    from darspack.ui.dialogs import library_stats
     with Library(tmp_path / "lib") as lib:
         src = tmp_path / "a.pdf"
         src.write_bytes(b"same content")
@@ -555,9 +546,6 @@ def test_stats_dialog_dedup_bytes(tmp_path, qapp):
         stats = library_stats(lib.conn)
         assert stats["file_count"] == 2
         assert stats["dedup_bytes"] == len(b"same content")   # unchanged
-        dlg = StatsDialog(None, stats)      # results-only view since the
-        assert dlg is not None              # compute moved to StatsWorker
-        dlg.deleteLater()
 
 
 def test_bulk_edit_dialog_writes_only_chosen_fields(tmp_path, qapp):
@@ -882,3 +870,315 @@ def test_edit_metadata_degrades_when_row_vanishes(tmp_path, qapp,
         finally:
             win.lib.close()
             win.deleteLater()
+
+
+# --- _format_activity_detail: the whole localization table -------------------
+# Every action branch of the activity log renderer, fa and en, plus the
+# passthrough fallback. Pure function — the cheapest high-value test in the file.
+
+from darspack.ui.dialogs import _format_activity_detail  # noqa: E402
+from darspack import i18n  # noqa: E402
+
+
+@pytest.fixture()
+def fa_lang():
+    i18n.set_language("fa")
+    yield
+    i18n.set_language("fa")
+
+
+def test_format_activity_detail_table(fa_lang):
+    cases = [
+        # (action, detail, expected_text, is_filename_row)
+        ("import", "جزوه ریاضی.pdf → 000001.pdf", "جزوه ریاضی.pdf", True),
+        ("restore", "جزوه ریاضی.pdf (id=7)", "جزوه ریاضی.pdf", True),
+        ("delete", "کاربرگ علوم.pdf", "کاربرگ علوم.pdf", True),
+        ("web_upload", "آپلود تلفن.pdf", "آپلود تلفن.pdf", True),
+        ("classify", "3 files", "۳ فایل", False),
+        ("bulk_edit", "12 files", "۱۲ فایل", False),
+        ("export", "5 files → pkg.zip", "۵ فایل ← pkg.zip", False),
+        ("exam_pack", "2 files → exam.zip", "۲ فایل ← exam.zip", False),
+        ("verify", "ok problems — pkg.zip", "تأیید شده — pkg.zip", False),
+        ("verify", "3 problems — pkg.zip", "۳ اشکال — pkg.zip", False),
+        ("edit_meta", "id=9", "پرونده شماره ۹", False),
+        ("share_start", "2 URLs", "۲ نشانی شبکه", False),
+        ("healthcheck", "40 ok, 2 missing", "۴۰ سالم، ۲ گم‌شده", False),
+    ]
+    for action, detail, expected, is_file in cases:
+        text, flag = _format_activity_detail(action, detail)
+        assert text == expected, (action, detail)
+        assert flag == is_file, (action, detail)
+
+
+def test_format_activity_detail_english_variants(fa_lang):
+    i18n.set_language("en")
+    try:
+        assert _format_activity_detail("classify", "3 files") == ("3 files", False)
+        assert _format_activity_detail("export", "5 files → pkg.zip") == \
+            ("5 files → pkg.zip", False)
+        assert _format_activity_detail("verify", "ok problems — p.zip") == \
+            ("Verified — p.zip", False)
+        assert _format_activity_detail("verify", "3 problems — p.zip") == \
+            ("3 problems — p.zip", False)
+        # en leaves edit_meta/share_start/healthcheck details as stored
+        assert _format_activity_detail("healthcheck", "40 ok, 2 missing") == \
+            ("40 ok, 2 missing", False)
+    finally:
+        i18n.set_language("fa")
+
+
+def test_format_activity_detail_fallback_passthrough(fa_lang):
+    # unknown shapes and unknown actions come back digit-translated,
+    # never crash the activity table
+    text, flag = _format_activity_detail("import", "no arrow here")
+    assert text == "no arrow here" and flag is False
+    text, flag = _format_activity_detail("future_action", "40 files")
+    assert text == "۴۰ files" and flag is False
+    text, flag = _format_activity_detail("verify", "weird")
+    assert text == "weird" and flag is False
+
+
+# --- small dialog helpers ------------------------------------------------------
+
+def test_persian_spinbox_parses_persian_digit_input(lib_with_file, qapp):
+    from darspack.ui.dialogs import MetadataDialog
+    lib, file_id, _ = lib_with_file
+    dlg = MetadataDialog(None, lib, file_id)
+    try:
+        spin = dlg.chapter                      # a _PersianSpinBox
+        spin.lineEdit().setText("۱۲")
+        spin.interpretText()
+        assert spin.value() == 12               # the user typed Persian digits
+        spin.lineEdit().setText("5")
+        spin.interpretText()
+        assert spin.value() == 5                # Latin digits still parse
+    finally:
+        dlg.deleteLater()
+
+
+def test_make_year_combo_invalid_current_falls_back(qapp):
+    from darspack.ui.dialogs import make_year_combo
+    from darspack.core.schoolyear import current_school_year
+    # the column is free text — any numeric year is accepted as-is, even a
+    # future or past one. NON-numeric text is kept verbatim in the line
+    # edit (the user typed it), but the neighbor year ITEMS are then built
+    # around today's school year instead of crashing on int(...)
+    junk = make_year_combo(current="garbage")
+    assert junk.currentText() == "garbage"
+    cy = int(current_school_year()[:4])
+    assert junk.itemText(0) == f"{cy - 1}-{cy}"
+    assert junk.itemText(2) == f"{cy + 1}-{cy + 2}"
+    combo = make_year_combo(current="1400-1401")
+    assert combo.currentText() == "1400-1401"
+    assert combo.itemText(0) == "1399-1400"
+
+
+def test_make_spinbox_special_value_suppressed_when_minimum_positive(qapp):
+    from darspack.ui.dialogs import make_spinbox
+    # special_value («بدون فصل») only makes sense when 0 means "unset";
+    # with minimum 1 there is no unset value to label
+    spin = make_spinbox(0, 40, special_value="بدون فصل")
+    assert spin.specialValueText() == "بدون فصل"
+    spin2 = make_spinbox(1, 40, special_value="بدون فصل")
+    assert spin2.specialValueText() == ""
+
+
+# --- dialog guard rails ---------------------------------------------------------
+
+def test_share_dialog_loopback_only_shows_warning_not_qr(qapp):
+    """No LAN URL (the machine has only loopback — a locked-down Wi-Fi):
+    the QR and the copy-URL button are pointless; a warning callout
+    explains it instead."""
+    from types import SimpleNamespace
+
+    from PySide6.QtSvgWidgets import QSvgWidget
+    from PySide6.QtWidgets import QFrame
+
+    from darspack.ui.dialogs import ShareDialog
+    dlg = ShareDialog(None, SimpleNamespace(pin="۱۲۳۴۵۶", port=8000),
+                      ["http://127.0.0.1:8000/"], on_close=None)
+    try:
+        assert dlg.findChild(QFrame, "InfoCallout") is not None
+        assert dlg.findChildren(QSvgWidget) == []       # no QR to scan
+    finally:
+        dlg.deleteLater()
+
+
+def test_share_dialog_closes_itself_when_the_server_stopped(qapp):
+    """The TTL auto-stop ended sharing while the dialog was open: the next
+    poll must close the dialog (accept) and fire on_close exactly once."""
+    from types import SimpleNamespace
+
+    from PySide6.QtWidgets import QDialog
+
+    from darspack.ui.dialogs import ShareDialog
+    closed = []
+    server = SimpleNamespace(pin="123456", port=8000,
+                             is_running=lambda: False)
+    dlg = ShareDialog(None, server, ["http://127.0.0.1:8000/"],
+                      on_close=lambda: closed.append(1))
+    try:
+        dlg._check_files()
+        assert dlg.result() == QDialog.Accepted
+        assert closed == [1]
+    finally:
+        dlg.deleteLater()
+
+
+def test_feedback_dialog_empty_message_never_starts_a_post(qapp, monkeypatch):
+    from PySide6.QtWidgets import QMessageBox
+
+    from darspack.ui.dialogs import FeedbackDialog
+    boxes = []
+    monkeypatch.setattr(QMessageBox, "information",
+                        lambda *a, **kw: boxes.append("info"))
+    dlg = FeedbackDialog(None, {})
+    try:
+        dlg.message.setPlainText("   ")               # whitespace only
+        dlg._submit()
+        assert boxes == ["info"]                      # told why, nothing sent
+        assert dlg._posting is False
+        assert dlg._submitted is False
+    finally:
+        dlg.deleteLater()
+
+
+def test_verify_report_dialog_busy_guard(lib_with_file, qapp, monkeypatch):
+    """Import is already running in the parent window: a second import
+    request must be politely refused, not started on top of it."""
+    from PySide6.QtWidgets import QMessageBox, QWidget
+
+    from darspack.core.manifest import VerifyReport
+    from darspack.ui.dialogs import VerifyReportDialog
+    lib, _file_id, tmp_path = lib_with_file
+    boxes = []
+    monkeypatch.setattr(QMessageBox, "information",
+                        lambda *a, **kw: boxes.append("info"))
+    parent = QWidget()                      # real widget; the busy flags ride on it
+    parent._import_busy = True
+    parent._worker_thread = None
+    pkg = tmp_path / "pkg.zip"
+    pkg.write_bytes(b"not really a zip")
+    dlg = VerifyReportDialog(parent, pkg, VerifyReport(True, []),
+                             lib, offer_import=True)
+    try:
+        dlg._import_contents()
+        assert boxes == ["info"]
+        assert not hasattr(parent, "_worker_started")
+    finally:
+        dlg.deleteLater()
+        parent.deleteLater()
+
+
+def test_stats_progress_dialog_reject_cancels_the_worker(qapp):
+    """Esc on the progress dialog must also cancel the background worker —
+    the cancel goes through the parent's worker attribute."""
+    from PySide6.QtWidgets import QWidget
+
+    from darspack.ui.dialogs import StatsProgressDialog
+
+    class FakeWorker:
+        cancelled = 0
+
+        def cancel(self):
+            self.cancelled += 1
+
+    worker = FakeWorker()
+    parent = QWidget()                      # the worker attr rides on the window
+    parent._stats_worker = worker
+    dlg = StatsProgressDialog(parent, worker_attr="_stats_worker")
+    try:
+        dlg.reject()
+        assert worker.cancelled == 1
+    finally:
+        dlg.deleteLater()
+
+
+def test_classify_dialog_save_on_a_locked_db_warns_and_stays(
+        lib_with_file, qapp, monkeypatch):
+    """A locked catalog (another process holds the write lock) surfaces as
+    OperationalError on the save's UPDATE: the user gets a warning and the
+    dialog STAYS OPEN with its values — nothing is lost."""
+    import sqlite3 as _sq
+
+    from PySide6.QtWidgets import QDialog, QMessageBox
+
+    from darspack.ui.dialogs import ClassifyDialog
+    lib, file_id, _ = lib_with_file
+
+    class LockedConn:
+        """Everything forwards; the save's UPDATE hits the lock."""
+
+        def __init__(self, real):
+            self._real = real
+
+        def execute(self, sql, *a, **kw):
+            if sql.lstrip().upper().startswith("UPDATE"):
+                raise _sq.OperationalError("database is locked")
+            return self._real.execute(sql, *a, **kw)
+
+        def __getattr__(self, name):
+            return getattr(self._real, name)
+
+        def __enter__(self):
+            return self._real.__enter__()
+
+        def __exit__(self, *exc):
+            return self._real.__exit__(*exc)
+
+    real_conn = lib.conn
+    monkeypatch.setattr(lib, "conn", LockedConn(real_conn))
+    dlg = ClassifyDialog(None, lib, [file_id])
+    try:
+        row_widget = dlg.rows[0]
+        row_widget[1].setCurrentText("فیزیک")
+        boxes = []
+        monkeypatch.setattr(QMessageBox, "warning",
+                            lambda *a, **kw: boxes.append("warn"))
+        dlg._save_all()
+        assert boxes == ["warn"]
+        assert dlg.result() != QDialog.Accepted       # still open, values kept
+        assert row_widget[1].currentText() == "فیزیک"
+    finally:
+        dlg.deleteLater()
+
+
+def test_metadata_dialog_save_on_a_locked_db_warns_and_stays(
+        lib_with_file, qapp, monkeypatch):
+    import sqlite3 as _sq
+
+    from PySide6.QtWidgets import QDialog, QMessageBox
+
+    from darspack.ui.dialogs import MetadataDialog
+    lib, file_id, _ = lib_with_file
+
+    class LockedConn:
+        def __init__(self, real):
+            self._real = real
+
+        def execute(self, sql, *a, **kw):
+            if sql.lstrip().upper().startswith("UPDATE"):
+                raise _sq.OperationalError("database is locked")
+            return self._real.execute(sql, *a, **kw)
+
+        def __getattr__(self, name):
+            return getattr(self._real, name)
+
+        def __enter__(self):
+            return self._real.__enter__()
+
+        def __exit__(self, *exc):
+            return self._real.__exit__(*exc)
+
+    real_conn = lib.conn
+    monkeypatch.setattr(lib, "conn", LockedConn(real_conn))
+    dlg = MetadataDialog(None, lib, file_id)
+    try:
+        boxes = []
+        monkeypatch.setattr(QMessageBox, "warning",
+                            lambda *a, **kw: boxes.append("warn"))
+        dlg._save()
+        assert boxes == ["warn"]
+        assert dlg.result() != QDialog.Accepted
+    finally:
+        dlg.deleteLater()

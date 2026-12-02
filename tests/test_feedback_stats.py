@@ -19,12 +19,6 @@ import pytest
 from darspack.core.library import Library
 
 
-@pytest.fixture(scope="module")
-def qapp():
-    from PySide6.QtWidgets import QApplication
-    return QApplication.instance() or QApplication([])
-
-
 # ---- feedback payload + local save --------------------------------------
 
 def test_payload_shape_and_local_mirror(tmp_path):
@@ -560,3 +554,47 @@ def test_opening_with_pending_entries_offers_to_send(tmp_path, qapp,
     assert len(load_pending(parent)) == 1
     _wait_poster_threads(dlg2)                  # both stub posters must be
     _flush_dialog(dlg2)                         # done before the parent dies
+
+
+# --- the "failed is indistinguishable from cancelled" contract ---------------
+# StatsWorker/DuplicatesWorker emit done(None) on an unexpected exception —
+# the dialogs show «ناموفق» either way. Pin that the exception never escapes.
+
+def test_stats_worker_exception_yields_none(tmp_path, qapp, monkeypatch):
+    from PySide6.QtTest import QSignalSpy
+
+    import darspack.ui.workers as workers_mod
+    from darspack.ui.workers import StatsWorker, start_worker
+
+    def boom(conn):
+        raise RuntimeError("catalog vanished")
+
+    # the worker imported the function into ITS namespace at module load
+    monkeypatch.setattr(workers_mod, "library_stats", boom)
+    worker = StatsWorker(str(tmp_path / "lib"))
+    spy = QSignalSpy(worker.done)
+    thread = start_worker(worker)
+    _wait_signal(worker.done, 15)
+    thread.wait(5000)
+    assert spy.count() > 0
+    assert spy.at(0)[0] is None                # failure == None, never a raise
+
+
+def test_duplicates_worker_exception_yields_none(tmp_path, qapp, monkeypatch):
+    from PySide6.QtTest import QSignalSpy
+
+    import darspack.ui.workers as workers_mod
+    from darspack.ui.workers import DuplicatesWorker, start_worker
+
+    def boom(conn):
+        raise RuntimeError("catalog vanished")
+
+    # the worker imported the function into ITS namespace at module load
+    monkeypatch.setattr(workers_mod, "duplicate_groups", boom)
+    worker = DuplicatesWorker(str(tmp_path / "lib"))
+    spy = QSignalSpy(worker.done)
+    thread = start_worker(worker)
+    _wait_signal(worker.done, 15)
+    thread.wait(5000)
+    assert spy.count() > 0
+    assert spy.at(0)[0] is None

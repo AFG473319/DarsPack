@@ -4,7 +4,7 @@ import pytest
 from darspack.core import db
 from darspack.core.library import Library
 from darspack.core.normalize import match_key
-from darspack.core.search import search
+from darspack.core.search import _tokens, search
 
 
 @pytest.fixture()
@@ -352,3 +352,78 @@ def test_search_total_counts_match_search_rows(lib):
     assert search_total(lib.conn, "", unclassified_only=True) == 4
     assert search_total(lib.conn, "علوم") == 1
     assert search_total(lib.conn, "نیم‌فاصله‌ای که نیست") == 0
+
+
+# --- tokenization and LIKE-escape edges ---------------------------------------
+
+def test_escape_like_slash_reaches_the_query(lib):
+    # «/» is the LIKE escape character itself — a note holding "50%/x_y"
+    # must be findable literally, not mangled by the escaping
+    name = "شیمی.pdf"
+    fid = lib.conn.execute(
+        """INSERT INTO files(stored_name, original_name, name_norm,
+           size_bytes, sha256, imported_at, note)
+           VALUES ('', ?, ?, 10, 'sha-slash', '2026-10-30T10:00:00', '50%/x_y')
+           RETURNING id""", (name, match_key(name))).fetchone()[0]
+    lib.conn.commit()
+    rows = search(lib.conn, "50%/x_y")
+    assert [r["id"] for r in rows] == [fid]
+
+
+def test_overlong_query_token_is_truncated_not_dropped(lib):
+    # MAX_TOKEN_LEN=64: a pasted paragraph never hangs or errors — and the
+    # truncated token still matches a file whose name starts with that prefix
+    long_stem = "ط" * 80                                  # 80-char Persian token
+    name = f"{long_stem}.pdf"
+    fid = lib.conn.execute(
+        """INSERT INTO files(stored_name, original_name, name_norm,
+           size_bytes, sha256, imported_at)
+           VALUES ('', ?, ?, 10, 'sha-long', '2026-10-30T10:00:00')
+           RETURNING id""", (name, match_key(name))).fetchone()[0]
+    lib.conn.commit()
+    query = long_stem + "پایان"                           # 84 chars → truncated to 64
+    rows = search(lib.conn, query)
+    assert [r["id"] for r in rows] == [fid]               # the 64-char prefix matched
+
+
+def test_search_limit_zero_returns_nothing_but_total_counts(lib):
+    # limit=0 is SQL LIMIT 0 — an empty page, while the total is untouched
+    assert search(lib.conn, "ریاضی", limit=0) == []
+    assert search(lib.conn, "", limit=0) == []
+    from darspack.core.search import search_total
+    assert search_total(lib.conn, "ریاضی") == 2
+
+
+def test_tokens_phrase_lookahead_rejects_attached_letter():
+    # «فصل ۳م» must NOT parse as a structured chapter token (the number is
+    # glued to a Persian letter — likely a typo like «3م»), just plain words
+    toks = _tokens(match_key("فصل ۳م"))
+    assert all(t["num"] is None for t in toks)
+    assert {t["text"] for t in toks} == {"فصل", "3م"}
+
+
+def test_tokens_word_number_phrase_in_search():
+    # search parses word numbers longest-first — «فصل دوازده» is chapter 12
+    # here (unlike suggest's pinned «دو» quirk, the regex alternation is
+    # ordered longest-first for search)
+    toks = _tokens(match_key("فصل دوازده"))
+    assert any(t["num"] == 12 and t["field"] == "chapter" for t in toks)
+
+
+def test_kind_words_match_despite_zwnj_in_stored_kind(lib):
+    """The stored kind keeps its ZWNJ («نمونه‌سوال») while query tokens
+    normalize ZWNJ to a space — but the kind surface is a LIKE substring
+    match, so each WORD still finds the file. The whole-phrase worry
+    (a space-spelled kind never equaling the stored one) only matters for
+    the exact `kind=` filter, which the UI always fills from the same
+    canonical list."""
+    lib.conn.execute(
+        """INSERT INTO files(stored_name, original_name, name_norm,
+           size_bytes, sha256, imported_at, kind)
+           VALUES ('', 'x.pdf', 'x.pdf', 10, 'sha-kind', '2026-10-30T10:00:00',
+           'نمونه‌سوال')""")
+    lib.conn.commit()
+    assert any(r["original_name"] == "x.pdf"
+               for r in search(lib.conn, "سوال"))
+    assert any(r["original_name"] == "x.pdf"
+               for r in search(lib.conn, "نمونه"))

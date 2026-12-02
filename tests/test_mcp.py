@@ -7,8 +7,7 @@ import sys
 import pytest
 
 from darspack.mcp.launch import (
-    DEFAULT_LIBRARY_PATH, McpLaunch, SERVER_EXE_NAME, build_mcp_config,
-    build_opencode_config, build_selftest_command, resolve_library_path,
+    DEFAULT_LIBRARY_PATH, McpLaunch, SERVER_EXE_NAME, build_selftest_command, resolve_library_path,
 )
 from darspack.mcp.server import DarsPackMcpServer
 from darspack.mcp.extractor import extract_preview
@@ -757,15 +756,10 @@ def test_mcp_launch_resolve_library_path():
         Path("D:/School/Lib").resolve()
 
 
-def test_mcp_launch_build_configs_describe_the_launch():
-    cfg = build_mcp_config(library_path="D:/School/Lib")
-    entry = cfg["mcpServers"]["darspack"]
-    assert "darspack.mcp" in entry["args"]
-    lib_idx = entry["args"].index("--library")
-    assert entry["args"][lib_idx + 1] == str(Path("D:/School/Lib").resolve())
-    oc = build_opencode_config(library_path="D:/School/Lib")
-    assert oc["mcp"]["servers"]["darspack"]["type"] == "local"
-    assert "darspack.mcp" in oc["mcp"]["servers"]["darspack"]["command"]
+def test_build_selftest_command_ends_with_the_flag():
+    # (the config-shape assertions of the old
+    # test_mcp_launch_build_configs_describe_the_launch live in
+    # test_build_mcp_config_python_mode / test_build_opencode_config_shape)
     assert build_selftest_command(
         library_path="D:/School/Lib").endswith("--selftest")
 
@@ -983,3 +977,290 @@ def test_run_stdio_server_bails_out_without_pipes(tmp_path, monkeypatch):
     monkeypatch.setattr(sys, "stderr", stderr_buf)
     assert run_stdio_server(str(tmp_path / "lib")) == 2
     assert "stdin" in stderr_buf.getvalue()
+
+
+# --- dispatch edge cases: unknown tools, bad arguments, failing handlers -----
+
+def _call(server, name, arguments, req_id=99):
+    resp = server.handle_request({
+        "jsonrpc": "2.0", "id": req_id, "method": "tools/call",
+        "params": {"name": name, "arguments": arguments},
+    })
+    return json.loads(resp["result"]["content"][0]["text"])
+
+
+def test_mcp_unknown_tool_is_minus_32601(mcp_server):
+    # the -32601 test for unknown METHODS exists; an unknown TOOL name
+    # inside a valid tools/call is its own branch
+    resp = mcp_server.handle_request({
+        "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": {"name": "darspack_nope", "arguments": {}},
+    })
+    assert resp["error"]["code"] == -32601
+    assert "darspack_nope" in resp["error"]["message"]
+
+
+def test_mcp_non_dict_arguments_is_minus_32602(mcp_server):
+    # arguments is required to be an object — a list or string is a
+    # params-level error, distinct from bad values INSIDE the dict
+    for bad in ([1, 2], "file_id", 42):
+        resp = mcp_server.handle_request({
+            "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+            "params": {"name": "darspack_preview_file", "arguments": bad},
+        })
+        assert resp["error"]["code"] == -32602, bad
+
+
+def test_mcp_batch_of_only_notifications_returns_none(mcp_server):
+    # notifications never get replies; a batch holding only them answers
+    # nothing at all (the stdio loop must not write an empty response)
+    batch = [
+        {"jsonrpc": "2.0", "method": "notifications/initialized"},
+        {"jsonrpc": "2.0", "method": "ping"},
+    ]
+    assert mcp_server.handle_request(batch) is None
+
+
+def test_mcp_handler_exception_becomes_is_error_envelope(mcp_server):
+    """A tool handler that RAISES (not returns an error dict) must come
+    back as a JSON-RPC result with isError=True — the server never dies
+    on one bad call."""
+    resp = mcp_server.handle_request({
+        "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+        "params": {"name": "darspack_restore_trash_file",
+                   "arguments": {"trash_name": "ghost.pdf"}},
+    })
+    result = resp["result"]
+    assert result["isError"] is True
+    assert "error" in json.loads(result["content"][0]["text"])
+
+
+# --- per-tool validation branches ---------------------------------------------
+
+def test_mcp_add_subject_empty_name_is_rejected(mcp_server):
+    assert _call(mcp_server, "darspack_add_subject", {"name": "   "}) == \
+        {"error": "Subject name cannot be empty"}
+    assert _call(mcp_server, "darspack_add_subject", {}) == \
+        {"error": "Subject name cannot be empty"}
+
+
+def test_mcp_preview_file_id_validation(mcp_server, tmp_path):
+    # bool is not an id, junk strings are not ids, unknown ids are "not found"
+    sample = tmp_path / "s.txt"
+    sample.write_text("سلام", encoding="utf-8")
+    res = _call(mcp_server, "darspack_import_file",
+                {"path": str(sample)})
+    fid = res["file_id"]
+    for bad, why in ((True, "bool"), ("abc", "junk"), (None, "none")):
+        out = _call(mcp_server, "darspack_preview_file", {"file_id": bad})
+        assert out == {"error": "file_id is required and must be an integer"}, why
+    out = _call(mcp_server, "darspack_preview_file", {"file_id": 999999})
+    assert "not found" in out["error"]
+    out = _call(mcp_server, "darspack_preview_file", {"file_id": fid})
+    assert out["id"] == fid and "سلام" in out["preview"]
+
+
+def test_mcp_trash_file_id_validation_and_missing_row(mcp_server):
+    assert _call(mcp_server, "darspack_trash_file",
+                 {"file_id": True}) == \
+        {"error": "file_id is required and must be an integer"}
+    # a well-formed int whose row is gone raises inside move_to_trash —
+    # the handler wraps it into the isError envelope
+    resp = mcp_server.handle_request({
+        "jsonrpc": "2.0", "id": 5, "method": "tools/call",
+        "params": {"name": "darspack_trash_file", "arguments": {"file_id": 424242}},
+    })
+    assert resp["result"]["isError"] is True
+
+
+def test_mcp_restore_trash_name_validation(mcp_server):
+    for bad in (None, "", "   ", 5):
+        out = _call(mcp_server, "darspack_restore_trash_file",
+                    {"trash_name": bad})
+        assert out == {"error": "trash_name is required and must be a "
+                               "non-empty string"}, bad
+
+
+def test_mcp_batch_classify_items_validation(mcp_server):
+    out = _call(mcp_server, "darspack_batch_classify", {"items": None})
+    assert out == {"processed": 0, "results": []}
+    out = _call(mcp_server, "darspack_batch_classify",
+                {"items": "not-a-list"})
+    assert out == {"error": "items must be a list"}
+    out = _call(mcp_server, "darspack_batch_classify", {"items": ["junk"]})
+    assert out["processed"] == 1
+    assert out["results"][0]["error"] == "Each batch item must be an object"
+
+
+def test_mcp_export_package_validations(mcp_server, tmp_path):
+    err_ids = {"error": "file_ids must be a list of integers"}
+    assert _call(mcp_server, "darspack_export_package",
+                 {"file_ids": 5, "output_path": "x.zip"}) == err_ids
+    out = _call(mcp_server, "darspack_export_package",
+                {"file_ids": [True], "output_path": "x.zip"})
+    assert out == {"error": "file_ids must contain integers"}
+    out = _call(mcp_server, "darspack_export_package",
+                {"file_ids": ["abc"], "output_path": "x.zip"})
+    assert out == {"error": "file_ids must contain integers"}
+    out = _call(mcp_server, "darspack_export_package",
+                {"file_ids": [], "output_path": "x.zip"})
+    assert out == {"error": "file_ids cannot be empty"}
+    out = _call(mcp_server, "darspack_export_package",
+                {"file_ids": [1], "output_path": "   "})
+    assert out == {"error": "output_path is required"}
+    out = _call(mcp_server, "darspack_export_package",
+                {"file_ids": [1]})
+    assert out == {"error": "output_path is required"}
+
+
+def test_mcp_verify_package_path_validation(mcp_server):
+    out = _call(mcp_server, "darspack_verify_package", {"package_path": "  "})
+    assert out == {"error": "package_path is required"}
+    out = _call(mcp_server, "darspack_verify_package",
+                {"package_path": str(tmp_path_factory() / "no.zip")})
+    assert out["error"].startswith("Package file not found")
+
+
+def tmp_path_factory():
+    import tempfile
+    return Path(tempfile.mkdtemp())
+
+
+def test_mcp_import_keep_duplicate_passthrough(mcp_server, tmp_path):
+    # the MCP import tool exposes keep_duplicate exactly like the desktop
+    a = tmp_path / "a.txt"
+    a.write_text("same", encoding="utf-8")
+    b = tmp_path / "b.txt"
+    b.write_text("same", encoding="utf-8")
+    first = _call(mcp_server, "darspack_import_file", {"path": str(a)})
+    assert first["status"] == "imported"
+    second = _call(mcp_server, "darspack_import_file", {"path": str(b)})
+    assert second["status"] == "duplicate"
+    kept = _call(mcp_server, "darspack_import_file",
+                 {"path": str(b), "keep_duplicate": True})
+    assert kept["status"] == "imported" and kept["file_id"] is not None
+
+
+def test_mcp_backup_library_tool(mcp_server, tmp_path):
+    """The backup tool was never covered: it defaults the output dir,
+    creates it, writes the ZIP and logs mcp_backup."""
+    out_dir = tmp_path / "backups"
+    out = _call(mcp_server, "darspack_backup_library",
+                {"output_dir": str(out_dir)})
+    assert out["status"] == "success"
+    assert out["file_count"] == 0 and out["missing_count"] == 0
+    zips = list(out_dir.glob("darspack-backup-*.zip"))
+    assert len(zips) == 1
+    log = mcp_server.lib.conn.execute(
+        "SELECT detail FROM activity_log WHERE action='mcp_backup'").fetchone()
+    assert log is not None and zips[0].name in log["detail"]
+
+
+def test_mcp_check_duplicates_with_real_groups(mcp_server, tmp_path):
+    # the tool was only ever tested on an empty library; plant a real
+    # duplicate pair and a version conflict and check the serialized shapes
+    for i, (name, data) in enumerate((("dup a.pdf", b"same"),
+                                      ("dup b.pdf", b"same"),
+                                      ("conflict.pdf", b"v1"),
+                                      ("conflict.pdf", b"v2"))):
+        p = tmp_path / f"src{i}.bin"
+        p.write_bytes(data)
+        # keep_duplicate for the twin: the tool must still import it so the
+        # R1 group exists to be serialized
+        res = _call(mcp_server, "darspack_import_file",
+                    {"path": str(p), "keep_duplicate": i == 1})
+        fid = res["file_id"]
+        _call(mcp_server, "darspack_classify_file",
+              {"file_id": fid, "subject": "ریاضی"})
+        # fix up the names the importer kept from the tmp file
+        mcp_server.lib.conn.execute(
+            "UPDATE files SET original_name=?, name_norm=? WHERE id=?",
+            (name, name, fid))
+    mcp_server.lib.conn.commit()
+    out = _call(mcp_server, "darspack_check_duplicates", {})
+    assert len(out["exact_duplicates"]) == 1
+    assert {f["original_name"] for f in
+            out["exact_duplicates"][0]["files"]} == {"dup a.pdf", "dup b.pdf"}
+    assert len(out["version_conflicts"]) == 1
+    assert out["version_conflicts"][0]["label"] == "نسخه‌های متفاوت با نام یکسان"
+
+
+# --- library resolution without an explicit path ------------------------------
+
+def test_mcp_resolve_library_path_env_settings_and_fallback(monkeypatch, tmp_path):
+    """_resolve_library_path has three sources in order: the DARSPACK_LIBRARY
+    env var, settings.json in the default library folder, then the default
+    itself. A corrupt settings.json must behave like a missing one."""
+    import darspack.mcp.server as mcp_mod
+
+    fake_default = tmp_path / "default-lib"
+    monkeypatch.setattr(mcp_mod, "DEFAULT_LIBRARY_PATH", fake_default)
+    monkeypatch.delenv("DARSPACK_LIBRARY", raising=False)
+
+    # no env, no settings → the default
+    assert DarsPackMcpServer()._resolve_library_path() == fake_default
+
+    # settings.json wins when present
+    fake_default.mkdir()
+    (fake_default / "settings.json").write_text(
+        json.dumps({"library": str(tmp_path / "from-settings")}),
+        encoding="utf-8")
+    assert DarsPackMcpServer()._resolve_library_path() == \
+        tmp_path / "from-settings"
+
+    # a corrupt settings.json falls back instead of crashing the launch
+    (fake_default / "settings.json").write_text("{broken", encoding="utf-8")
+    assert DarsPackMcpServer()._resolve_library_path() == fake_default
+
+    # the env var beats everything
+    monkeypatch.setenv("DARSPACK_LIBRARY", str(tmp_path / "from-env"))
+    assert DarsPackMcpServer()._resolve_library_path() == tmp_path / "from-env"
+
+
+# --- extractor branches ---------------------------------------------------------
+
+def test_extractor_missing_file_and_unknown_suffix(tmp_path):
+    from darspack.mcp.extractor import extract_preview
+    out = extract_preview(tmp_path / "ghost.txt")
+    assert out.startswith("[Error: File not found")
+    img = tmp_path / "notes.png"
+    img.write_bytes(b"\x89PNG fake")
+    out = extract_preview(img)
+    assert "[File: notes.png, Type: .png, Size:" in out
+    assert "not supported" in out
+
+
+def test_extractor_cp1256_arabic_bytes(tmp_path):
+    # a file saved by an old Windows editor in codepage 1256 still previews
+    # (note: Arabic ي — the Persian ی has no cp1256 mapping at all)
+    from darspack.mcp.extractor import extract_preview
+    p = tmp_path / "old.txt"
+    p.write_bytes("الرياضي".encode("cp1256"))
+    out = extract_preview(p)
+    assert "الرياضي" in out
+
+
+def test_extractor_latin1_last_resort(tmp_path):
+    # 0x81 is undefined in cp1256 but valid latin-1: the last codec must
+    # catch it instead of giving up
+    from darspack.mcp.extractor import extract_preview
+    p = tmp_path / "odd.txt"
+    p.write_bytes(b"caf\xe9 \x81 note")
+    out = extract_preview(p)
+    assert "[Error" not in out
+    assert "caf" in out
+
+
+def test_extractor_pdf_tj_array_and_undecompressed_stream(tmp_path):
+    """PDF text also arrives as an array operator `[(A) 10 (B)] TJ`, and a
+    stream that fails zlib decompression is scanned raw — both paths."""
+    import zlib as _zlib
+    from darspack.mcp.extractor import extract_preview
+    payload = b"[(Hello) 10 (World)] TJ"
+    pdf = (b"%PDF-1.4\nstream\n" + _zlib.compress(payload) +
+           b"\nendstream\nstream\n(plain) Tj junk not-zlib\nendstream\n")
+    p = tmp_path / "arr.pdf"
+    p.write_bytes(pdf)
+    out = extract_preview(p)
+    assert "Hello" in out and "World" in out
+    assert "plain" in out                   # from the undecompressed stream

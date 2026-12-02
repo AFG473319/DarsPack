@@ -1,5 +1,5 @@
 """Table cell/label/badge helpers (نقاش‌های جدول)."""
-from PySide6.QtCore import QRectF
+from PySide6.QtCore import QRectF, Qt
 from PySide6.QtGui import QColor, QImage, QPainter, qAlpha
 from PySide6.QtWidgets import (
     QTableWidget, QTableWidgetItem, QStyleOptionViewItem,
@@ -78,3 +78,107 @@ def test_keycap_delegate_paint_draws_the_keycap():
 
 def test_file_name_delegate_paint_draws_the_badge():
     assert _alpha_pixels(_table_render(FileNameDelegate(), "نمونه سوال.pdf")) > 0
+
+
+# --- untested delegate branches -----------------------------------------------
+
+def test_split_filename_ext_non_ascii_extension_gets_no_badge():
+    # the badge only decorates ASCII extensions; «name.فارسی» has no
+    # recognizable extension and must keep the whole text as the stem
+    assert split_filename_ext("name.فارسی") == ("name.فارسی", "")
+
+
+def test_kind_badge_delegate_unknown_kind_falls_back_to_sayer(
+        qapp, monkeypatch):
+    """A kind the badge table does not know (a future kind, a corrupted
+    row) renders with the «سایر» fallback pair instead of crashing. The
+    sentinel background makes the fallback visible deterministically —
+    ink-COUNT comparisons are font-dependent and failed on Linux."""
+    import darspack.ui.delegates as delegates_mod
+    sentinel = "#ff0000"
+    monkeypatch.setattr(delegates_mod, "kind_badges",
+                        lambda: {"سایر": (sentinel, "#ffffff")})
+    image = _table_render(KindBadgeDelegate(), "نوع ناشناخته")
+    assert _alpha_pixels(image) > 0
+    # the pill FILL is the سایر background — solid color, antialiasing
+    # only touches the edges, so exact pixel equality is stable everywhere
+    reds = sum(1 for x in range(image.width()) for y in range(image.height())
+               if image.pixelColor(x, y) == QColor(sentinel))
+    assert reds > 0
+
+
+def test_paint_filename_badge_rtl_variants_render(qapp):
+    """The RTL paths (the Persian UI's whole point) were never rendered:
+    non-inline RTL paints the badge FIRST (at the far left), inline RTL
+    puts the badge LEFT of a right-anchored stem — so its ink starts much
+    further right. The LTR mirror pins the other two geometry branches."""
+    text = "نمونه سوال.pdf"
+
+    def render(rtl, inline):
+        image = QImage(220, 40, QImage.Format_ARGB32)
+        image.fill(QColor(0, 0, 0, 0))
+        painter = QPainter(image)
+        paint_filename_badge(painter, QRectF(0, 0, 220, 40), painter.font(),
+                             text, text_color=QColor("#ffffff"),
+                             selected=False, rtl=rtl, inline_badge=inline)
+        painter.end()
+        return image
+
+    def xs_with_ink(image):
+        return [x for x in range(image.width()) for y in range(image.height())
+                if qAlpha(image.pixel(x, y)) > 0]
+
+    for rtl in (True, False):
+        non, inline = render(rtl, False), render(rtl, True)
+        non_xs, inline_xs = xs_with_ink(non), xs_with_ink(inline)
+        assert non_xs and inline_xs, rtl
+        if rtl:
+            # badge-first starts at the far left; inline starts after it
+            assert min(non_xs) < 20
+            assert min(inline_xs) > min(non_xs) + 40, rtl
+        else:
+            # badge-last reaches the far right; inline ends before it
+            assert max(non_xs) > 200
+            assert max(inline_xs) < max(non_xs) - 40, rtl
+
+
+def test_keycap_delegate_multi_part_shortcut(qapp):
+    # "Ctrl + Z" (with spaces) renders TWO pills and the plus — a strictly
+    # wider ink footprint than the single-pill "Ctrl+Z" form (ink COUNT is
+    # too fragile a proxy: anti-aliasing eats the margin)
+    single = _table_render(KeycapDelegate(), "Ctrl+Z")
+    multi = _table_render(KeycapDelegate(), "Ctrl + Z")
+
+    def ink_span(image):
+        xs = [x for x in range(image.width()) for y in range(image.height())
+              if qAlpha(image.pixel(x, y)) > 0]
+        return max(xs) - min(xs) + 1
+
+    assert ink_span(multi) > ink_span(single)
+
+
+def test_file_name_delegate_filename_role_branches(qapp):
+    """With a filename_role set, the text comes from that role; an item
+    WITHOUT the role data falls back to super().paint() — no crash."""
+    delegate = FileNameDelegate(filename_role=Qt.UserRole + 77)
+    table = QTableWidget(1, 1)
+    table.setItemDelegate(delegate)
+    index = table.model().index(0, 0)
+
+    def render():
+        option = QStyleOptionViewItem()
+        option.rect = table.visualItemRect(table.item(0, 0))
+        option.widget = table
+        image = QImage(220, 40, QImage.Format_ARGB32)
+        image.fill(QColor(0, 0, 0, 0))
+        painter = QPainter(image)
+        delegate.paint(painter, option, index)
+        painter.end()
+        return image
+
+    # no role data → plain text paint (falls back to super), no crash
+    table.setItem(0, 0, QTableWidgetItem("plain.pdf"))
+    assert _alpha_pixels(render()) > 0
+    # role data present → badge paint of the role text
+    table.item(0, 0).setData(Qt.UserRole + 77, "نمونه سوال.pdf")
+    assert _alpha_pixels(render()) > 0

@@ -615,8 +615,13 @@ class Library:
                 # keep the metadata of any file that survived (failed
                 # delete): it must stay listed in the trash. Drop the
                 # metadata of files that are gone — just deleted, or
-                # removed behind the app's back earlier.
-                if (self.trash_dir / m.name[:-5]).exists():
+                # removed behind the app's back earlier. Only *.json
+                # names are trash metadata: the old blind m.name[:-5]
+                # slicing once matched stray non-json names against
+                # wrong paths (a 5-char name even matched the trash dir
+                # itself and was kept forever — fixed 2026-11-28).
+                if m.name.endswith(".json") and (
+                        self.trash_dir / m.name[:-5]).exists():
                     continue
                 try:
                     m.unlink()

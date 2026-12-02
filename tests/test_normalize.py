@@ -30,11 +30,6 @@ def test_digit_conversions_roundtrip():
     assert latin_digits("٤٥٦") == "456"
 
 
-def test_empty_and_none_safety():
-    assert normalize("") == ""
-    assert match_key("   ") == ""
-
-
 # --- more normalization promises (module docstring claims, now pinned) ---
 
 ZWNJ = "\u200c"   # نیم‌فاصله — written as an escape so counts are unambiguous

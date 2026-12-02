@@ -331,15 +331,6 @@ def _make_handler(server: ShareServer):
                 registry.append(lib)
         return lib
 
-    def _close_idle() -> None:
-        with registry_lock:
-            conns = list(idle_conns)
-        for conn in conns:
-            try:
-                conn.shutdown(socket.SHUT_RD)
-            except OSError:
-                pass
-
     def _close_all_conns() -> None:
         # M12: unblock in-flight reads/writes too — a download whose phone
         # stopped reading, or an upload waiting for the next chunk, would
@@ -387,7 +378,6 @@ def _make_handler(server: ShareServer):
                     pass   # thread already gone — nothing to save
             registry.clear()
 
-    server._close_idle_connections = _close_idle
     server._close_all_connections = _close_all_conns
     server._close_libraries = _close_all_libs
 
@@ -651,6 +641,16 @@ def _make_handler(server: ShareServer):
                                 break
                             remaining -= len(chunk)
                             f.write(chunk)
+                except TimeoutError:
+                    # a client that stalls mid-body (declared more bytes
+                    # than it sends, never EOF) burns the handler's 5 s
+                    # socket timeout here. TimeoutError IS an OSError
+                    # subclass and used to surface as 507 «space» — a
+                    # stalled body is an incomplete upload, not a disk
+                    # problem (fixed 2026-11-28).
+                    self.close_connection = True
+                    self._json({"error": "incomplete"}, 400)
+                    return
                 except OSError:
                     self.close_connection = True
                     self._json({"error": "space"}, 507)
