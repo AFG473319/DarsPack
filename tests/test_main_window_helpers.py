@@ -769,6 +769,12 @@ def test_import_worker_reentrancy_guard(tmp_path, qapp):
             def isRunning(self):
                 return True
 
+            def quit(self):
+                pass
+
+            def wait(self, timeout=None):
+                return True
+
         # Case 1: the import thread isRunning
         win._worker_thread = FakeRunningWorker()
         win.run_import_worker([tmp_path / "foo.pdf"])
