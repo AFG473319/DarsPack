@@ -10,12 +10,32 @@ import json
 import sys
 
 import pytest
-from PySide6.QtWidgets import QMessageBox
+from PySide6.QtWidgets import QApplication, QMessageBox
 
 import darspack.ui.app as app_module
 import darspack.ui.main_window as mw_module
 from darspack.ui.app import apply_font_size, load_settings
 from darspack.ui.dialogs import SettingsDialog
+
+
+@pytest.fixture(autouse=True)
+def _destroy_leaked_top_level_widgets(qapp):
+    """Destroy every top-level widget a test leaves behind.
+
+    SettingsDialogs built in these tests were never closed, so each one
+    stayed alive (with all its children) until session end — and every
+    later apply_theme/apply_font_size repolished the whole pile (CI #96:
+    test_settings.py alone took 119 s). The MainWindows below get the
+    same treatment in their own finally blocks; this catches the dialogs
+    (including ones returned by the _dialog helper).
+    """
+    before = set(qapp.topLevelWidgets())
+    yield
+    for widget in qapp.topLevelWidgets():
+        if widget not in before:
+            widget.close()
+            widget.deleteLater()
+    qapp.processEvents()
 
 
 @pytest.fixture()
@@ -286,6 +306,9 @@ def test_offer_restart_no_does_nothing(tmp_path, qapp, monkeypatch):
         assert asked
     finally:
         win.lib.close()
+        win.close()
+        win.deleteLater()
+        QApplication.processEvents()
 
 
 def test_offer_restart_yes_relaunches_and_quits(tmp_path, qapp, monkeypatch):
@@ -310,6 +333,9 @@ def test_offer_restart_yes_relaunches_and_quits(tmp_path, qapp, monkeypatch):
         assert quit_called  # ...and the old process quits
     finally:
         win.lib.close()
+        win.close()
+        win.deleteLater()
+        QApplication.processEvents()
 
 
 def test_open_settings_offers_restart_when_library_changes(
@@ -337,6 +363,9 @@ def test_open_settings_offers_restart_when_library_changes(
         assert asked  # the restart question was asked
     finally:
         win.lib.close()
+        win.close()
+        win.deleteLater()
+        QApplication.processEvents()
 
 
 # --- sanitize_settings: the mistyped-value repair contract -----------------
@@ -397,6 +426,9 @@ def test_offer_restart_uses_module_flag_when_not_frozen(tmp_path, qapp, monkeypa
         assert launched and launched[0][1][:2] == ["-m", "darspack"]
     finally:
         win.lib.close()
+        win.close()
+        win.deleteLater()
+        QApplication.processEvents()
 
 
 # --- theme setting (پوسته) ----------------------------------------------------
