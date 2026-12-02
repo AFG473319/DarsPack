@@ -386,6 +386,9 @@ def test_school_year_filter_isolates_years(tmp_path, qapp):
                 shown == persian_digits("1405-1406")
         finally:
             win.lib.close()
+            win.close()
+            win.deleteLater()
+            QApplication.processEvents()
 
 
 # --- E3: confirmed manual delete (design-approved 2026-10-24) -------------
@@ -439,6 +442,9 @@ def test_delete_moves_file_to_trash_and_removes_row(tmp_path, qapp, monkeypatch)
             assert result.status == "imported"
         finally:
             win.lib.close()
+            win.close()
+            win.deleteLater()
+            QApplication.processEvents()
 
 
 def test_delete_declined_keeps_everything(tmp_path, qapp, monkeypatch):
@@ -464,6 +470,9 @@ def test_delete_declined_keeps_everything(tmp_path, qapp, monkeypatch):
             assert win.table.rowCount() == 1   # table still shows it
         finally:
             win.lib.close()
+            win.close()
+            win.deleteLater()
+            QApplication.processEvents()
 
 
 def test_bulk_delete_moves_every_selected_file_to_the_trash(
@@ -505,6 +514,9 @@ def test_bulk_delete_moves_every_selected_file_to_the_trash(
             assert deletes == 2
         finally:
             win.lib.close()
+            win.close()
+            win.deleteLater()
+            QApplication.processEvents()
 
 
 def test_row_menu_opens_on_any_column(tmp_path, qapp, monkeypatch):
@@ -549,6 +561,9 @@ def test_row_menu_opens_on_any_column(tmp_path, qapp, monkeypatch):
             assert len(list((lib.files_dir / ".trash").iterdir())) == 1
         finally:
             win.lib.close()
+            win.close()
+            win.deleteLater()
+            QApplication.processEvents()
 
 
 def test_sweep_never_touches_the_trash(tmp_path):
@@ -615,6 +630,9 @@ def test_delete_collision_preserves_extension(tmp_path, qapp, monkeypatch):
             assert collided_file.suffix == ".pdf"
         finally:
             win.lib.close()
+            win.close()
+            win.deleteLater()
+            QApplication.processEvents()
 
 
 def test_row_menu_dismiss_fires_no_actions(tmp_path, qapp, monkeypatch):
@@ -654,6 +672,9 @@ def test_row_menu_dismiss_fires_no_actions(tmp_path, qapp, monkeypatch):
             assert called == [], f"Expected no action on menu dismiss, got {called}"
         finally:
             win.lib.close()
+            win.close()
+            win.deleteLater()
+            QApplication.processEvents()
 
 
 def test_header_click_sorts_table(tmp_path, qapp):
@@ -682,6 +703,9 @@ def test_header_click_sorts_table(tmp_path, qapp):
         assert row0_name == "large.pdf"
     finally:
         win.lib.close()
+        win.close()
+        win.deleteLater()
+        QApplication.processEvents()
 
 
 def test_drag_and_drop_import(tmp_path, qapp, monkeypatch):
@@ -728,6 +752,9 @@ def test_drag_and_drop_import(tmp_path, qapp, monkeypatch):
         assert imported[0] == sample
     finally:
         win.lib.close()
+        win.close()
+        win.deleteLater()
+        QApplication.processEvents()
 
 
 def test_import_worker_reentrancy_guard(tmp_path, qapp):
@@ -755,6 +782,9 @@ def test_import_worker_reentrancy_guard(tmp_path, qapp):
         assert tr("import_running_busy") in win.statusBar().currentMessage()
     finally:
         win.lib.close()
+        win.close()
+        win.deleteLater()
+        QApplication.processEvents()
 
 
 def test_import_finished_clears_progress_status(window, monkeypatch):
@@ -813,6 +843,9 @@ def test_open_selected_file_empty_selection_nudge(tmp_path, qapp):
         assert tr("err_no_selection") in win.statusBar().currentMessage()
     finally:
         win.lib.close()
+        win.close()
+        win.deleteLater()
+        QApplication.processEvents()
 
 
 def test_keyboard_shortcuts_esc_and_edit(tmp_path, qapp, monkeypatch):
@@ -856,6 +889,9 @@ def test_keyboard_shortcuts_esc_and_edit(tmp_path, qapp, monkeypatch):
         assert actions == ["single", "bulk"]
     finally:
         win.lib.close()
+        win.close()
+        win.deleteLater()
+        QApplication.processEvents()
 
 
 def test_create_localized_line_edit_context_menu_fa(qapp):
@@ -1010,6 +1046,9 @@ def test_close_during_import_waits_for_worker(tmp_path, qapp, monkeypatch):
             assert QApplication.activeModalWidget() is None
         finally:
             win.lib.close()
+            win.close()
+            win.deleteLater()
+            QApplication.processEvents()
 
 
 def test_open_selected_file_missing_row_shows_message(tmp_path, qapp):
@@ -1035,6 +1074,9 @@ def test_open_selected_file_missing_row_shows_message(tmp_path, qapp):
             assert "دیگر در کتابخانه نیست" in win.statusBar().currentMessage()
         finally:
             win.lib.close()
+            win.close()
+            win.deleteLater()
+            QApplication.processEvents()
 
 
 def test_edit_metadata_missing_row_shows_message(tmp_path, qapp):
@@ -1059,6 +1101,9 @@ def test_edit_metadata_missing_row_shows_message(tmp_path, qapp):
             assert "دیگر در کتابخانه نیست" in win.statusBar().currentMessage()
         finally:
             win.lib.close()
+            win.close()
+            win.deleteLater()
+            QApplication.processEvents()
 
 
 def test_bulk_delete_partial_failure_reports_split(tmp_path, qapp, monkeypatch):
@@ -1101,6 +1146,9 @@ def test_bulk_delete_partial_failure_reports_split(tmp_path, qapp, monkeypatch):
             assert "منتقل نشد" in win.statusBar().currentMessage()
         finally:
             win.lib.close()
+            win.close()
+            win.deleteLater()
+            QApplication.processEvents()
 
 
 def test_open_card_file_reads_stored_name_and_handles_missing_disk_file(tmp_path, qapp, monkeypatch):
@@ -1131,6 +1179,9 @@ def test_open_card_file_reads_stored_name_and_handles_missing_disk_file(tmp_path
             assert "دیگر در کتابخانه نیست" in win.statusBar().currentMessage()
         finally:
             win.lib.close()
+            win.close()
+            win.deleteLater()
+            QApplication.processEvents()
 
 
 def test_reload_filters_preserves_unclassified_and_nav_sync(tmp_path, qapp):
@@ -1150,6 +1201,9 @@ def test_reload_filters_preserves_unclassified_and_nav_sync(tmp_path, qapp):
             assert win.nav_unclassified.property("active") is True
         finally:
             win.lib.close()
+            win.close()
+            win.deleteLater()
+            QApplication.processEvents()
 
 
 def test_share_log_rows_commit_immediately(tmp_path, qapp, monkeypatch):
@@ -1168,6 +1222,9 @@ def test_share_log_rows_commit_immediately(tmp_path, qapp, monkeypatch):
         finally:
             win.stop_share(sync=True)
             win.lib.close()
+            win.close()
+            win.deleteLater()
+            QApplication.processEvents()
 
 def test_filter_lists_only_used_subjects_and_hides_empty_unclassified(tmp_path, qapp):
     from darspack.core import db
@@ -1196,6 +1253,9 @@ def test_filter_lists_only_used_subjects_and_hides_empty_unclassified(tmp_path, 
             assert names[1:] == ["math-only"]          # used only; no unclassified
         finally:
             win.lib.close()
+            win.close()
+            win.deleteLater()
+            QApplication.processEvents()
 
 
 # --- crash-audit regressions (2026-11-28) -----------------------------------
@@ -1527,7 +1587,14 @@ def _show(window):
     still select normally)."""
     window.resize(1000, 700)
     window.show()
-    QTest.qWaitForWindowExposed(window)
+    # qWaitForWindowExposed() waits up to 5 s when exposure is delayed on
+    # offscreen; the window exposes synchronously on show there, so poll
+    # briefly instead — a stuck expose must never eat the job timeout.
+    handle = window.windowHandle()
+    for _ in range(20):
+        if handle is not None and handle.isExposed():
+            break
+        QTest.qWait(50)
     QApplication.processEvents()     # flush pending layout before geometry math
 
 
