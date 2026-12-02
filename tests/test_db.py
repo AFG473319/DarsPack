@@ -249,21 +249,49 @@ def test_cascade_delete_removes_file_tags(conn):
     assert conn.execute("SELECT COUNT(*) c FROM tags WHERE id=?", (tag_id,)).fetchone()["c"] == 1
 
 
-def test_hint_rules_token_upsert(conn):
-    sid = db.get_or_create(conn, "subjects", "فیزیک")
-    conn.execute(
-        """INSERT INTO hint_rules(token, subject_id, hits, last_used)
-           VALUES ('فیزیک', ?, 1, '2026-10-25')
-           ON CONFLICT(token) DO UPDATE SET hits = hits + 1""", (sid,))
-    conn.commit()
-    row = conn.execute("SELECT hits FROM hint_rules WHERE token='فیزیک'").fetchone()
-    assert row["hits"] == 1
+# --- resolve_kind: the CHECK-constraint shield ------------------------------
+# Every external kind text (imports, manifests, the phone API, MCP) passes
+# through resolve_kind before reaching SQLite; a regression here crashes the
+# INSERT with IntegrityError instead of degrading gracefully.
 
-    # Second insert updates hits
-    conn.execute(
-        """INSERT INTO hint_rules(token, subject_id, hits, last_used)
-           VALUES ('فیزیک', ?, 1, '2026-10-26')
-           ON CONFLICT(token) DO UPDATE SET hits = hits + 1""", (sid,))
-    conn.commit()
-    row2 = conn.execute("SELECT hits FROM hint_rules WHERE token='فیزیک'").fetchone()
-    assert row2["hits"] == 2
+def test_resolve_kind_maps_space_to_zwnj_kind():
+    # the docstring's headline promise: «نمونه سوال» (with a space) lands on
+    # the canonical stored kind «نمونه‌سوال» (with ZWNJ)
+    assert db.resolve_kind("نمونه سوال") == "نمونه‌سوال"
+
+
+def test_resolve_kind_accepts_every_canonical_kind():
+    # a canonical value must pass through untouched — round-tripping a kind
+    # already in ALLOWED_KINDS must not change it
+    for kind in db.ALLOWED_KINDS:
+        assert db.resolve_kind(kind) == kind, kind
+
+
+def test_resolve_kind_accepts_arabic_letter_spellings():
+    # Arabic ي/ك spellings of the Persian kinds still resolve
+    assert db.resolve_kind("جزوه") == "جزوه"
+    assert db.resolve_kind("كاربرگ") == "کاربرگ"          # Arabic ك
+    assert db.resolve_kind("تکلیف ") == "تکلیف"            # surrounding space
+    assert db.resolve_kind(" نҦمونه سوال ") is None        # unknown word
+
+
+def test_resolve_kind_rejects_non_text_and_blank():
+    # the L24 early return: the phone API and manifests can send anything
+    assert db.resolve_kind(None) is None
+    assert db.resolve_kind(123) is None
+    assert db.resolve_kind(["جزوه"]) is None
+    assert db.resolve_kind("") is None
+    assert db.resolve_kind("   ") is None
+    assert db.resolve_kind("کاملاً ناشناس") is None
+
+
+def test_get_or_create_name_that_normalizes_to_empty(conn):
+    # a name made only of diacritics strips to the empty match key → the
+    # `if not key` branch returns None and stores nothing
+    assert db.get_or_create(conn, "subjects", "َُِ") is None
+    assert conn.execute("SELECT COUNT(*) c FROM subjects").fetchone()["c"] == 0
+
+
+# (the old raw-SQL test_hint_rules_token_upsert was removed: it tested
+# SQLite's ON CONFLICT, not DarsPack code — suggest.learn_hint is the real
+# upsert path and is pinned by test_learn_hint_round_trip_through_the_table)

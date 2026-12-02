@@ -232,7 +232,9 @@ setTimeout(() => {{
 
 def test_client_sequences_searches_and_ignores_stale_results():
     """M29: every search carries a sequence number, and a response from
-    an older search is ignored instead of overwriting the list."""
+    an older search is ignored instead of overwriting the list.
+    (Deliberately kept alongside the Node behavioral tests: CI installs
+    no Node, so those skip — this string pin is the node-free fallback.)"""
     html = CLIENT.read_text(encoding="utf-8")
     assert "searchSeq" in html
     assert "mySeq !== searchSeq" in html

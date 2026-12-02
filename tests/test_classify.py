@@ -75,9 +75,9 @@ def test_classify_dialog_can_leave_blank(lib, qapp):
     assert unclassified_count(lib.conn) == 2      # nothing forced
 
 
-def test_phone_upload_lands_unclassified(lib, qapp):
-    """Phone uploads have no dialog — they stay unclassified and show up
-    in the «بدون درس» filter for the desktop user to complete."""
+def test_classify_save_clears_only_its_own_files_from_unclassified(lib, qapp):
+    """Saving the dialog classifies exactly its own ids — the untouched
+    file stays unclassified and visible in the «بدون درس» filter."""
     from darspack.ui.dialogs import ClassifyDialog
     known = lib.conn.execute(
         """SELECT f.id FROM files f WHERE f.original_name LIKE 'نمونه%'"""
