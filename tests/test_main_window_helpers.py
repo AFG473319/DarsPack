@@ -74,6 +74,18 @@ def window(tmp_path, qapp):
                                tmp_path / "settings.json")
     yield win
     win.lib.close()
+    # Destroy the window NOW, not at session end: the outside-click
+    # filter lives on the application, so a leaked window leaves its
+    # filter installed — every later test's events then pay for all of
+    # them, and the suite slows from ~8 minutes past the 20-minute job
+    # timeout (CI #92/#94). Qt removes the filter when its window is
+    # destroyed. close() also stops the share server and background
+    # workers, which the bare lib.close() above never did.
+    from PySide6.QtWidgets import QApplication
+
+    win.close()
+    win.deleteLater()
+    QApplication.processEvents()
 
 
 def test_fast_typing_triggers_exactly_one_refresh(window, monkeypatch):
