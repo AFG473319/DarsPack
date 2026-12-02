@@ -75,8 +75,25 @@ def sanitize_settings(settings: dict) -> tuple[dict, bool]:
     if language not in ("fa", "en"):
         settings["language"] = "fa"
         damaged = True
-    if settings.get("theme", "dark") not in theme.THEMES:
-        settings["theme"] = "dark"
+    # Theme (پوسته): a family + a dark/light mode, migrated from the
+    # legacy single `theme` key so an existing settings file keeps the
+    # look it had ("light" → Classic light, "green" → Green dark).
+    if "theme" in settings:
+        legacy = settings.pop("theme")
+        family, mode = theme.family_and_mode(legacy)
+        settings["theme_family"] = family
+        settings["theme_mode"] = mode
+        if legacy not in theme.THEMES:
+            damaged = True
+    if ("theme_family" in settings
+            and settings["theme_family"] not in theme.THEME_FAMILIES):
+        settings["theme_family"] = "classic"
+        damaged = True
+    if "theme_mode" in settings and settings["theme_mode"] not in theme.THEME_MODES:
+        settings["theme_mode"] = "dark"
+        damaged = True
+    if "follow_system" in settings and not isinstance(settings["follow_system"], bool):
+        settings["follow_system"] = False
         damaged = True
     raw_size = settings.get("font_size", 10)
     if isinstance(raw_size, bool) or not isinstance(raw_size, (int, float, str)):
@@ -208,7 +225,9 @@ def load_settings() -> tuple[dict, Path, bool]:
     settings.setdefault("library", str(library))
     settings.setdefault("language", "fa")
     settings.setdefault("font_size", 10)
-    settings.setdefault("theme", "dark")
+    settings.setdefault("theme_family", "classic")
+    settings.setdefault("theme_mode", "dark")
+    settings.setdefault("follow_system", False)
     path = library / "settings.json"
     try:
         path.write_text(json.dumps(settings, ensure_ascii=False, indent=2),
@@ -382,7 +401,7 @@ def run() -> None:
         Qt.RightToLeft if i18n.language() == "fa" else Qt.LeftToRight)
     app.setStyle("Fusion")          # one predictable base before the QSS
     theme.load_fonts()
-    theme.apply_theme(app, settings.get("theme", "dark"))
+    theme.apply_theme(app, theme.settings_theme_name(settings, app))
     # apply_font_size below rebuilds the stylesheet with the font scaled,
     # reading the palette apply_theme just installed.
     apply_font_size(settings, app)

@@ -1277,3 +1277,25 @@ def test_stop_pkg_thread_parks_instead_of_freezing_forever(qapp, monkeypatch):
         release.set()
         thread.quit()
         thread.wait(5000)
+
+
+# --- theme mode following (Thread K) --------------------------------------
+
+def test_live_system_scheme_follows_only_when_enabled(window, qapp, monkeypatch):
+    """«پیروی از سیستم»: an OS light/dark flip repaints the app through the
+    family+mode derivation; with the box off, the switch keeps control."""
+    from darspack.ui import theme
+
+    window.settings.update(theme_family="green", theme_mode="dark",
+                           follow_system=False)
+    theme.apply_theme(qapp, theme.settings_theme_name(window.settings, qapp))
+    monkeypatch.setattr(theme, "system_is_dark", lambda *a, **k: False)
+    window._on_system_color_scheme()
+    assert theme.active_theme() == "green"
+    window.settings["follow_system"] = True
+    window._on_system_color_scheme()
+    assert theme.active_theme() == "green_light"
+    monkeypatch.setattr(theme, "system_is_dark", lambda *a, **k: True)
+    window._on_system_color_scheme()
+    assert theme.active_theme() == "green"
+    theme.apply_theme(qapp, "dark")
