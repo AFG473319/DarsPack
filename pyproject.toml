@@ -26,3 +26,6 @@ where = ["src"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+# TEMPORARY (CI #95 diagnosis): -v so the log shows per-test timing
+# and the slow tests can be named. Remove before merging.
+addopts = ["-v"]
