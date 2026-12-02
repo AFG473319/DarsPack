@@ -66,3 +66,40 @@ def test_rtl_flows_right_to_left(qapp):
     qapp.processEvents()                       # let the layout settle
     assert first.geometry().right() >= 395
     assert second.geometry().right() < first.geometry().left()
+
+
+# --- bookkeeping and stretch-collapse edges ------------------------------------
+
+def test_count_item_at_take_at_bookkeeping(qapp):
+    host = QWidget()
+    lay = FlowLayout(host)
+    b1, b2, b3 = _button("A"), _button("B"), _button("C")
+    lay.addWidget(b1)
+    lay.addWidget(b2)
+    lay.addWidget(b3)
+    assert lay.count() == 3
+    assert lay.itemAt(0) is not None
+    assert lay.itemAt(9) is None            # out of range is a clean None
+    taken = lay.takeAt(1)
+    assert taken is not None
+    assert lay.count() == 2
+    assert lay.itemAt(2) is None            # indices shifted down, 2 is gone
+
+
+def test_stretch_collapses_when_items_wrap(qapp):
+    """A stretch between two items that no longer fit one line must not
+    push the second item to a bogus far-right position on its own line:
+    the stretch collapses, both items start near the origin."""
+    host = QWidget()
+    host.resize(150, 100)
+    lay = FlowLayout(host)
+    first = _button("AAAAAAAAAA")           # wider than 150 with the second
+    last = _button("BBBBBBBBBB")
+    lay.addWidget(first)
+    lay.addStretch()
+    lay.addWidget(last)
+    host.show()
+    qapp.processEvents()
+    assert first.geometry().left() == 0
+    assert last.y() > first.y()             # wrapped to line two
+    assert last.x() < 40                    # NOT pushed to a far edge

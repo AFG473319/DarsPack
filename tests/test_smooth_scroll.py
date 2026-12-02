@@ -6,11 +6,12 @@ from PySide6.QtCore import QAbstractAnimation, QEvent, QPoint, QPointF, Qt
 from PySide6.QtGui import QKeyEvent, QMouseEvent, QWheelEvent
 from PySide6.QtWidgets import (
     QAbstractItemView,
+    QApplication,
     QListWidget,
     QTableWidget,
 )
 
-from darspack.ui.smooth_scroll import enable_smooth_scroll
+from darspack.ui.smooth_scroll import SmoothScroller, enable_smooth_scroll
 
 
 def make_wheel_event(
@@ -147,3 +148,63 @@ def test_smooth_scroll_works_on_qlistwidget(qapp):
     scroller = enable_smooth_scroll(list_widget)
     assert list_widget.verticalScrollMode() == QAbstractItemView.ScrollPerPixel
     assert scroller is not None
+
+
+# --- interrupt and limit edges ---------------------------------------------------
+
+def test_slider_pressed_stops_the_animation(qapp):
+    """Grabbing the scrollbar mid-glide must hand control back to the
+    user instantly — the animation stops and the target is dropped."""
+    from PySide6.QtWidgets import QListWidget
+    lst = QListWidget()
+    for i in range(200):
+        lst.addItem(f"item {i}")
+    enable_smooth_scroll(lst)
+    lst.resize(300, 300)
+    lst.show()
+    qapp.processEvents()
+    vbar = lst.verticalScrollBar()
+    vbar.setValue(0)
+    scroller = lst.findChild(SmoothScroller)
+    assert scroller is not None
+    # simulate one glide: feed a wheel event through the filter
+    # (pixelDelta must be NULL — a real one takes the native trackpad path)
+    wheel = QWheelEvent(QPoint(150, 150), QPoint(150, 150),
+                        QPoint(0, 0), QPoint(0, -240),
+                        Qt.NoButton, Qt.NoModifier, Qt.NoScrollPhase,
+                        False)
+    QApplication.sendEvent(lst.viewport(), wheel)
+    qapp.processEvents()
+    assert scroller._v_target is not None        # gliding toward somewhere
+    vbar.sliderPressed.emit()
+    assert scroller._v_target is None            # user grabbed: target dropped
+
+
+def test_wheel_at_the_end_of_the_list_does_not_stall(qapp):
+    """Scrolling DOWN at the very bottom (target == current) must be a
+    cheap no-op early return, and scrolling UP from the bottom still glides."""
+    from PySide6.QtWidgets import QListWidget
+    from PySide6.QtCore import QPoint
+    lst = QListWidget()
+    for i in range(50):
+        lst.addItem(f"item {i}")
+    enable_smooth_scroll(lst)
+    lst.resize(300, 300)
+    lst.show()
+    qapp.processEvents()
+    vbar = lst.verticalScrollBar()
+    vbar.setValue(vbar.maximum())
+    scroller = lst.findChild(SmoothScroller)
+
+    def wheel(dy):
+        ev = QWheelEvent(QPoint(150, 150), QPoint(150, 150),
+                         QPoint(0, 0), QPoint(0, dy),
+                         Qt.NoButton, Qt.NoModifier, Qt.NoScrollPhase, False)
+        return QApplication.sendEvent(lst.viewport(), ev)
+
+    assert wheel(-240) is True                    # at the limit: accepted…
+    assert scroller._v_target == vbar.maximum()   # …clamped to the edge,
+    # but NO animation was started (the early return)
+    assert scroller._v_anim.state() != QAbstractAnimation.Running
+    assert wheel(240) is True                     # upward still glides
+    assert scroller._v_target < vbar.maximum()

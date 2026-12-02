@@ -269,6 +269,11 @@ def iter_files(paths):
     for raw in paths:
         if raw is None:
             continue
+        if isinstance(raw, str) and not raw.strip():
+            # a blank string normalizes to Path('.'), which would silently
+            # walk the WHOLE current directory into the import (found by
+            # the 2026-11-28 test audit); skip it like a None
+            continue
         p = Path(raw)
         try:
             is_dir = p.is_dir()

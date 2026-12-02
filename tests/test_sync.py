@@ -4,17 +4,6 @@ from darspack.core.library import Library
 from darspack.web.sync import catalog_manifest, diff
 
 
-def test_manifest_groups_by_content(tmp_path):
-    with Library(tmp_path / "lib") as lib:
-        for i, name in enumerate(("a.pdf", "b.pdf")):
-            p = tmp_path / name
-            p.write_bytes(b"same-bytes")
-            import_file(lib, p)
-        manifest = catalog_manifest(lib.conn)
-        assert len(manifest) == 1              # one sha256, not two rows
-        assert next(iter(manifest.values()))["size"] == len(b"same-bytes")
-
-
 def test_diff_symmetry_and_rename_detection():
     ours = {"S1": {"name": "a.pdf"}, "S2": {"name": "b.pdf"}}
     theirs = {"S1": {"name": "a-old.pdf"}, "S3": {"name": "c.pdf"}}
@@ -45,10 +34,11 @@ def test_manifest_entries_carry_name_and_size(tmp_path):
         assert {e["size"] for e in m.values()} == {len("bytes-0"), len("bytes-1")}
 
 
-def test_manifest_picks_one_name_per_content(tmp_path):
-    # known quirk (⚖️): with two names for the same bytes, catalog_manifest
-    # keeps ONE entry per sha256 and its name is whichever row the GROUP BY
-    # returns — deliberately not pinned to a specific name. Fine for diff
+def test_manifest_groups_same_content_into_one_entry(tmp_path):
+    # (merged with the old test_manifest_groups_by_content) known quirk (⚖️):
+    # with two names for the same bytes, catalog_manifest keeps ONE entry per
+    # sha256 and its name is whichever row the GROUP BY returns —
+    # deliberately not pinned to a specific name. Fine for diff
     # semantics; the rewrite should make the choice deterministic.
     with Library(tmp_path / "lib") as lib:
         for name in ("first.pdf", "second.pdf"):

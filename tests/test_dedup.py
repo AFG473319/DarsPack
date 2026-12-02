@@ -205,3 +205,70 @@ def test_strip_version_noise_caps_pathological_input():
     elapsed = time.perf_counter() - start
     assert len(out) <= 1024
     assert elapsed < 1.0
+
+
+# --- more dedup edges ---------------------------------------------------------
+
+def test_duplicate_groups_zero_byte_files_waste_nothing(conn):
+    # an empty file imports with size 0 (real phone-upload scenario); the
+    # wasted count uses the FIRST row's size, so plant the empty one first —
+    # the `size_bytes or 0` branch fires and wasted must be 0, not a crash
+    conn.execute(
+        """INSERT INTO files(stored_name, original_name, name_norm,
+           size_bytes, sha256, imported_at) VALUES ('', 'empty-b.pdf',
+           'empty-b.pdf', 0, 'sha-zero', '2026-10-25T10:00:00')""")
+    _insert_file(conn, "empty-a.pdf", "sha-zero",
+                 ts="2026-10-25T10:01:00")
+    conn.execute(
+        """INSERT INTO files(stored_name, original_name, name_norm,
+           size_bytes, sha256, imported_at) VALUES ('', 'empty-c.pdf',
+           'empty-c.pdf', 0, 'sha-zero', '2026-10-25T10:02:00')""")
+    groups = duplicate_groups(conn)
+    assert len(groups) == 1
+    assert "فضای اشغال‌شده‌ی تکراری: 0 بایت" in groups[0].detail_fa
+
+
+def test_rename_hints_skip_same_name_duplicates(conn):
+    # R3 is only for SAME content under DIFFERENT names: identical content
+    # under one normalized name is a plain R1 group and no rename hint
+    _insert_file(conn, "جزوه.pdf", "sha-same")
+    _insert_file(conn, "جزوه.pdf", "sha-same")
+    assert duplicate_groups(conn)          # R1 still flags the copy
+    assert rename_hints(conn) == []
+
+
+def test_strip_version_noise_more_tokens(conn):
+    # the remaining noise tokens of _NOISE_RE, plus noise-only stems
+    # without an extension and stacked noise in one name
+    assert strip_version_noise("جزوه ریاضی کپی.pdf") == "جزوه ریاضی.pdf"
+    assert strip_version_noise("جزوه ریاضی جدید.pdf") == "جزوه ریاضی.pdf"
+    assert strip_version_noise("جزوه ریاضی copy.pdf") == "جزوه ریاضی.pdf"
+    assert strip_version_noise("جزوه نهایی") == "جزوه"       # no extension
+    assert strip_version_noise("جزوه (1) نهایی.pdf") == "جزوه.pdf"  # stacked
+
+
+def test_kopi_shode_strips_cleanly(conn):
+    """Regression (2026-11-28): _NOISE_RE listed «کپی» before «کپی شده»,
+    so alternation always matched the shorter one first and «کپی شده»
+    left a «شده» residue — the name never bucketed with its clean twin
+    in likely_versions(). The longer form now comes first."""
+    assert strip_version_noise("جزوه ریاضی کپی شده.pdf") == \
+        "جزوه ریاضی.pdf"
+    # the pair buckets together as one likely-version group again
+    _insert_file(conn, "جزوه ریاضی.pdf", "sha-a")
+    _insert_file(conn, "جزوه ریاضی کپی شده.pdf", "sha-b")
+    groups = likely_versions(conn)
+    assert len(groups) == 1
+
+
+def test_likely_versions_groups_are_ordered_by_key(conn):
+    # the UI shows groups in bucket order; pin the deterministic
+    # sorted(buckets.items()) ordering so a refactor can't shuffle it
+    _insert_file(conn, "b.pdf", "sha-b1", ts="2026-10-25T10:00:00")
+    _insert_file(conn, "b (1).pdf", "sha-b2", ts="2026-10-25T10:01:00")
+    _insert_file(conn, "a.pdf", "sha-a1", ts="2026-10-25T10:02:00")
+    _insert_file(conn, "a (1).pdf", "sha-a2", ts="2026-10-25T10:03:00")
+    groups = likely_versions(conn)
+    assert len(groups) == 2
+    assert [[r["original_name"] for r in g.rows] for g in groups] == [
+        ["a.pdf", "a (1).pdf"], ["b.pdf", "b (1).pdf"]]
