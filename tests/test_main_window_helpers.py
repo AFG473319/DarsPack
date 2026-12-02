@@ -1279,7 +1279,7 @@ def test_stop_pkg_thread_parks_instead_of_freezing_forever(qapp, monkeypatch):
         thread.wait(5000)
 
 
-# --- theme mode following (Thread K) --------------------------------------
+# --- theme mode following --------------------------------------
 
 def test_live_system_scheme_follows_only_when_enabled(window, qapp, monkeypatch):
     """«پیروی از سیستم»: an OS light/dark flip repaints the app through the
