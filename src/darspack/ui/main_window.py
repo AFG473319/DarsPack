@@ -20,6 +20,7 @@ from PySide6.QtCore import (QEvent, QObject, QPoint, QSize, Qt, QThread,
 from PySide6.QtGui import QAction, QDesktopServices, QKeySequence, QShortcut
 from PySide6.QtSvgWidgets import QSvgWidget
 from PySide6.QtWidgets import (
+    QAbstractButton,
     QApplication,
     QComboBox, QFileDialog, QFrame, QGridLayout, QHBoxLayout, QHeaderView,
     QLabel, QLineEdit, QMainWindow, QMenu, QMessageBox, QPushButton,
@@ -751,6 +752,12 @@ class MainWindow(QMainWindow):
         self.apply_font_metrics()
         self.reload_filters()
         self.refresh()
+        # Outside-click selection clearing (issue #5): the application
+        # filter in eventFilter. Installed once here; Qt removes it
+        # when this window is destroyed.
+        app = QApplication.instance()
+        if app is not None:
+            app.installEventFilter(self)
 
     def apply_font_metrics(self) -> None:
         """Size every font-dependent fixed dimension from the app font.
@@ -1317,6 +1324,26 @@ class MainWindow(QMainWindow):
             self._dark_titlebar = dark
 
     def eventFilter(self, obj, event) -> bool:
+        if (event.type() == QEvent.MouseButtonPress
+                and event.button() == Qt.LeftButton
+                and isinstance(obj, QWidget)
+                and obj.window() is self):
+            # «کلیک بیرون از لیست، انتخاب را پاک می‌کند» — the press is
+            # never consumed: it still reaches its widget as usual, so
+            # buttons, combos and the table behave exactly as before.
+            # The filter lives on the application (installed in __init__),
+            # not on the windowHandle: installing this window as a filter
+            # on its own QWindow segfaulted on Linux + Python 3.14 — the
+            # QWindow can outlive the window in deferred teardown, and its
+            # filter list then points at the destroyed MainWindow. The
+            # app filter sees every press for the window tree (nav rail,
+            # toolbar, canvas) before Qt routes it to the child widget,
+            # and obj.window() is self only for this window's own widgets,
+            # so dialogs and popups are untouched. The fast path is a
+            # single event-type check, so the paint/timer/hover flood
+            # costs almost nothing.
+            self._clear_selection_on_outside_click(obj)
+            return False
         table = getattr(self, "table", None)
         if (table is not None
                 and obj is table.viewport()
@@ -1345,6 +1372,46 @@ class MainWindow(QMainWindow):
                 QToolTip.hideText()
                 return True
         return super().eventFilter(obj, event)
+
+    def _clear_selection_on_outside_click(self, watched) -> None:
+        """A left-press on the main window outside the file list drops its
+        selection, so no old row keeps the inactive «half-blue» tint after
+        focus moved away. The clear flows through itemSelectionChanged →
+        _update_action_states, so edit/delete disable exactly as when
+        nothing was selected. `watched` is the widget the press was
+        delivered to — the MainWindow itself for a press on the window's
+        own surface, which is always outside the table.
+
+        Deliberately left alone:
+        - clicks inside the table (viewport, header, scrollbars) — the
+          table manages its own selection;
+        - clicks in dialogs and popups — they are their own window()/QWindow,
+          and a click blocked behind an open modal must not silently drop
+          the rows the modal is working on (delete confirm, import…);
+        - menu-opening buttons («بسته‌ها», «بیشتر») — their menus act on
+          the selection (export scope, edit/delete), so the press must
+          not discard it first.
+        """
+        table = getattr(self, "table", None)
+        if table is None or not table.selectedItems():
+            return
+        if QApplication.activeModalWidget() is not None:
+            return
+        if watched is not None:
+            if not isinstance(watched, QWidget):
+                return
+            if watched.window() is not self:
+                return
+            if table.isAncestorOf(watched):  # covers the table itself
+                return
+            if isinstance(watched, QAbstractButton) and watched.menu() is not None:
+                return
+        table.clearSelection()
+        # Clear the current cell too: when the click lands on a widget
+        # that does not take focus (the empty canvas), the table keeps
+        # focus and the current cell would still paint its outline —
+        # «clears completely», half-blue or otherwise.
+        table.setCurrentCell(-1, -1)
 
     def _cell_text_fits(self, index) -> bool:
         """True when the cell shows its text in full; tooltips then add

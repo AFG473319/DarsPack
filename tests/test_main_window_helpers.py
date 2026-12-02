@@ -74,6 +74,18 @@ def window(tmp_path, qapp):
                                tmp_path / "settings.json")
     yield win
     win.lib.close()
+    # Destroy the window NOW, not at session end: the outside-click
+    # filter lives on the application, so a leaked window leaves its
+    # filter installed — every later test's events then pay for all of
+    # them, and the suite slows from ~8 minutes past the 20-minute job
+    # timeout (CI #92/#94). Qt removes the filter when its window is
+    # destroyed. close() also stops the share server and background
+    # workers, which the bare lib.close() above never did.
+    from PySide6.QtWidgets import QApplication
+
+    win.close()
+    win.deleteLater()
+    QApplication.processEvents()
 
 
 def test_fast_typing_triggers_exactly_one_refresh(window, monkeypatch):
@@ -374,6 +386,9 @@ def test_school_year_filter_isolates_years(tmp_path, qapp):
                 shown == persian_digits("1405-1406")
         finally:
             win.lib.close()
+            win.close()
+            win.deleteLater()
+            QApplication.processEvents()
 
 
 # --- E3: confirmed manual delete (design-approved 2026-10-24) -------------
@@ -427,6 +442,9 @@ def test_delete_moves_file_to_trash_and_removes_row(tmp_path, qapp, monkeypatch)
             assert result.status == "imported"
         finally:
             win.lib.close()
+            win.close()
+            win.deleteLater()
+            QApplication.processEvents()
 
 
 def test_delete_declined_keeps_everything(tmp_path, qapp, monkeypatch):
@@ -452,6 +470,9 @@ def test_delete_declined_keeps_everything(tmp_path, qapp, monkeypatch):
             assert win.table.rowCount() == 1   # table still shows it
         finally:
             win.lib.close()
+            win.close()
+            win.deleteLater()
+            QApplication.processEvents()
 
 
 def test_bulk_delete_moves_every_selected_file_to_the_trash(
@@ -493,6 +514,9 @@ def test_bulk_delete_moves_every_selected_file_to_the_trash(
             assert deletes == 2
         finally:
             win.lib.close()
+            win.close()
+            win.deleteLater()
+            QApplication.processEvents()
 
 
 def test_row_menu_opens_on_any_column(tmp_path, qapp, monkeypatch):
@@ -537,6 +561,9 @@ def test_row_menu_opens_on_any_column(tmp_path, qapp, monkeypatch):
             assert len(list((lib.files_dir / ".trash").iterdir())) == 1
         finally:
             win.lib.close()
+            win.close()
+            win.deleteLater()
+            QApplication.processEvents()
 
 
 def test_sweep_never_touches_the_trash(tmp_path):
@@ -603,6 +630,9 @@ def test_delete_collision_preserves_extension(tmp_path, qapp, monkeypatch):
             assert collided_file.suffix == ".pdf"
         finally:
             win.lib.close()
+            win.close()
+            win.deleteLater()
+            QApplication.processEvents()
 
 
 def test_row_menu_dismiss_fires_no_actions(tmp_path, qapp, monkeypatch):
@@ -642,6 +672,9 @@ def test_row_menu_dismiss_fires_no_actions(tmp_path, qapp, monkeypatch):
             assert called == [], f"Expected no action on menu dismiss, got {called}"
         finally:
             win.lib.close()
+            win.close()
+            win.deleteLater()
+            QApplication.processEvents()
 
 
 def test_header_click_sorts_table(tmp_path, qapp):
@@ -670,6 +703,9 @@ def test_header_click_sorts_table(tmp_path, qapp):
         assert row0_name == "large.pdf"
     finally:
         win.lib.close()
+        win.close()
+        win.deleteLater()
+        QApplication.processEvents()
 
 
 def test_drag_and_drop_import(tmp_path, qapp, monkeypatch):
@@ -716,6 +752,9 @@ def test_drag_and_drop_import(tmp_path, qapp, monkeypatch):
         assert imported[0] == sample
     finally:
         win.lib.close()
+        win.close()
+        win.deleteLater()
+        QApplication.processEvents()
 
 
 def test_import_worker_reentrancy_guard(tmp_path, qapp):
@@ -728,6 +767,12 @@ def test_import_worker_reentrancy_guard(tmp_path, qapp):
     try:
         class FakeRunningWorker:
             def isRunning(self):
+                return True
+
+            def quit(self):
+                pass
+
+            def wait(self, timeout=None):
                 return True
 
         # Case 1: the import thread isRunning
@@ -743,6 +788,9 @@ def test_import_worker_reentrancy_guard(tmp_path, qapp):
         assert tr("import_running_busy") in win.statusBar().currentMessage()
     finally:
         win.lib.close()
+        win.close()
+        win.deleteLater()
+        QApplication.processEvents()
 
 
 def test_import_finished_clears_progress_status(window, monkeypatch):
@@ -801,6 +849,9 @@ def test_open_selected_file_empty_selection_nudge(tmp_path, qapp):
         assert tr("err_no_selection") in win.statusBar().currentMessage()
     finally:
         win.lib.close()
+        win.close()
+        win.deleteLater()
+        QApplication.processEvents()
 
 
 def test_keyboard_shortcuts_esc_and_edit(tmp_path, qapp, monkeypatch):
@@ -844,6 +895,9 @@ def test_keyboard_shortcuts_esc_and_edit(tmp_path, qapp, monkeypatch):
         assert actions == ["single", "bulk"]
     finally:
         win.lib.close()
+        win.close()
+        win.deleteLater()
+        QApplication.processEvents()
 
 
 def test_create_localized_line_edit_context_menu_fa(qapp):
@@ -998,6 +1052,9 @@ def test_close_during_import_waits_for_worker(tmp_path, qapp, monkeypatch):
             assert QApplication.activeModalWidget() is None
         finally:
             win.lib.close()
+            win.close()
+            win.deleteLater()
+            QApplication.processEvents()
 
 
 def test_open_selected_file_missing_row_shows_message(tmp_path, qapp):
@@ -1023,6 +1080,9 @@ def test_open_selected_file_missing_row_shows_message(tmp_path, qapp):
             assert "دیگر در کتابخانه نیست" in win.statusBar().currentMessage()
         finally:
             win.lib.close()
+            win.close()
+            win.deleteLater()
+            QApplication.processEvents()
 
 
 def test_edit_metadata_missing_row_shows_message(tmp_path, qapp):
@@ -1047,6 +1107,9 @@ def test_edit_metadata_missing_row_shows_message(tmp_path, qapp):
             assert "دیگر در کتابخانه نیست" in win.statusBar().currentMessage()
         finally:
             win.lib.close()
+            win.close()
+            win.deleteLater()
+            QApplication.processEvents()
 
 
 def test_bulk_delete_partial_failure_reports_split(tmp_path, qapp, monkeypatch):
@@ -1089,6 +1152,9 @@ def test_bulk_delete_partial_failure_reports_split(tmp_path, qapp, monkeypatch):
             assert "منتقل نشد" in win.statusBar().currentMessage()
         finally:
             win.lib.close()
+            win.close()
+            win.deleteLater()
+            QApplication.processEvents()
 
 
 def test_open_card_file_reads_stored_name_and_handles_missing_disk_file(tmp_path, qapp, monkeypatch):
@@ -1119,6 +1185,9 @@ def test_open_card_file_reads_stored_name_and_handles_missing_disk_file(tmp_path
             assert "دیگر در کتابخانه نیست" in win.statusBar().currentMessage()
         finally:
             win.lib.close()
+            win.close()
+            win.deleteLater()
+            QApplication.processEvents()
 
 
 def test_reload_filters_preserves_unclassified_and_nav_sync(tmp_path, qapp):
@@ -1138,6 +1207,9 @@ def test_reload_filters_preserves_unclassified_and_nav_sync(tmp_path, qapp):
             assert win.nav_unclassified.property("active") is True
         finally:
             win.lib.close()
+            win.close()
+            win.deleteLater()
+            QApplication.processEvents()
 
 
 def test_share_log_rows_commit_immediately(tmp_path, qapp, monkeypatch):
@@ -1156,6 +1228,9 @@ def test_share_log_rows_commit_immediately(tmp_path, qapp, monkeypatch):
         finally:
             win.stop_share(sync=True)
             win.lib.close()
+            win.close()
+            win.deleteLater()
+            QApplication.processEvents()
 
 def test_filter_lists_only_used_subjects_and_hides_empty_unclassified(tmp_path, qapp):
     from darspack.core import db
@@ -1184,6 +1259,9 @@ def test_filter_lists_only_used_subjects_and_hides_empty_unclassified(tmp_path, 
             assert names[1:] == ["math-only"]          # used only; no unclassified
         finally:
             win.lib.close()
+            win.close()
+            win.deleteLater()
+            QApplication.processEvents()
 
 
 # --- crash-audit regressions (2026-11-28) -----------------------------------
@@ -1483,3 +1561,179 @@ def test_feedback_menu_action_opens_the_dialog(window, monkeypatch, qapp):
     assert hit, [a.text() for a in actions]
     hit[0].trigger()
     assert "exec" in opened
+
+
+# --- click outside the file list clears the selection -----------------------
+
+from PySide6.QtCore import QPoint, Qt
+from PySide6.QtTest import QTest
+from PySide6.QtWidgets import QApplication
+
+
+def _with_two_files(window):
+    """Two imported rows so there is something to select. Distinct content:
+    identical bytes dedup into ONE catalog row."""
+    from darspack.core.importer import import_file
+    for name, content in (("f1.pdf", b"one"), ("f2.pdf", b"two")):
+        src = window.lib.root.parent / name
+        src.write_bytes(content)
+        import_file(window.lib, src)
+    window.refresh()
+    assert window.table.rowCount() == 2
+
+
+def _show(window):
+    """Show the window offscreen and settle the layout.
+
+    The outside-click filter is an application filter installed at
+    construction, so it is live as soon as the window exists — showing
+    only matters because every simulated click below targets the
+    windowHandle, the exact path real mouse input takes (Qt routes it
+    to the child widget after the filter has seen it, so row clicks
+    still select normally)."""
+    window.resize(1000, 700)
+    window.show()
+    # qWaitForWindowExposed() waits up to 5 s when exposure is delayed on
+    # offscreen; the window exposes synchronously on show there, so poll
+    # briefly instead — a stuck expose must never eat the job timeout.
+    handle = window.windowHandle()
+    for _ in range(20):
+        if handle is not None and handle.isExposed():
+            break
+        QTest.qWait(50)
+    QApplication.processEvents()     # flush pending layout before geometry math
+
+
+def _window_point(widget, local=QPoint(10, 15)):
+    """A window-local point over `widget` (mapTo, never hardcoded x — the
+    RTL layout mirrors the sidebar to the right)."""
+    return widget.mapTo(widget.window(), local)
+
+
+def _click(window, widget, local=QPoint(10, 15)):
+    QTest.mouseClick(window.windowHandle(), Qt.LeftButton,
+                     pos=_window_point(widget, local))
+
+
+def test_click_outside_the_table_clears_the_selection(window):
+    """A left-click outside the file list (sidebar, another panel) drops
+    the selection: no stuck inactive «half-blue» row, the current cell
+    goes too, and edit/delete disable exactly as with an empty selection
+    (the clear flows through itemSelectionChanged)."""
+    _with_two_files(window)
+    _show(window)
+    window.table.selectRow(0)
+    assert window.edit_action.isEnabled()
+    assert window.delete_action.isEnabled()
+
+    _click(window, window.nav_rail)                    # the sidebar
+    assert len(window.table.selectedItems()) == 0
+    assert window.table.currentRow() == -1
+    assert not window.edit_action.isEnabled()
+    assert not window.delete_action.isEnabled()
+
+    window.table.selectRow(0)
+    cs = window.content_stack
+    _click(window, cs, QPoint(3, cs.height() // 2))    # canvas margin
+    assert len(window.table.selectedItems()) == 0
+
+    window.hide()
+    QApplication.processEvents()
+
+
+def test_click_inside_the_table_still_selects_normally(window):
+    """The outside-click rule must not eat the table's own clicks: a row
+    selects on click and another row replaces the selection as before."""
+    _with_two_files(window)
+    _show(window)
+    vp = window.table.viewport()
+
+    rect0 = window.table.visualItemRect(window.table.item(0, 0))
+    _click(window, vp, rect0.center())
+    assert window.table.item(0, 0).isSelected()
+
+    rect1 = window.table.visualItemRect(window.table.item(1, 0))
+    _click(window, vp, rect1.center())
+    assert window.table.item(1, 0).isSelected()
+    assert not window.table.item(0, 0).isSelected()
+
+    window.hide()
+    QApplication.processEvents()
+
+
+def test_ctrl_multiselect_clears_together_on_outside_click(window):
+    """Ctrl/Shift multi-select still works inside the table, and one click
+    outside clears all of it at once."""
+    from PySide6.QtCore import QItemSelectionModel
+
+    _with_two_files(window)
+    _show(window)
+    window.table.selectRow(0)
+    window.table.selectionModel().select(
+        window.table.model().index(1, 0),
+        QItemSelectionModel.Select | QItemSelectionModel.Rows)
+    assert len({i.row() for i in window.table.selectedItems()}) == 2
+
+    _click(window, window.nav_rail)
+    assert len(window.table.selectedItems()) == 0
+
+    window.hide()
+    QApplication.processEvents()
+
+
+def test_menu_buttons_keep_the_selection(window):
+    """«بسته‌ها»/«بیشتر» menus act on the selection (export scope,
+    edit/delete) — their press must not discard it first. Ordinary
+    buttons like «ورود فایل» do clear."""
+    _with_two_files(window)
+    window.table.selectRow(0)
+
+    window._clear_selection_on_outside_click(window.more_button)
+    assert len(window.table.selectedItems()) > 0
+    window._clear_selection_on_outside_click(window.packages_button)
+    assert len(window.table.selectedItems()) > 0
+
+    window._clear_selection_on_outside_click(window.import_button)
+    assert len(window.table.selectedItems()) == 0
+
+
+def test_click_behind_an_open_modal_keeps_the_selection(window):
+    """Clicks blocked behind an open modal (delete confirm, import dialog)
+    must not silently drop the rows the modal is working on."""
+    from PySide6.QtWidgets import QDialog
+
+    _with_two_files(window)
+    _show(window)
+    window.table.selectRow(0)
+    modal = QDialog(window)
+    modal.setModal(True)
+    modal.show()
+    try:
+        _click(window, window.nav_rail)
+        assert len(window.table.selectedItems()) > 0
+    finally:
+        # hide + drain NOW: deleteLater alone would leave the dialog
+        # registered as the session's active modal widget, blocking
+        # input to every later test in the run.
+        modal.hide()
+        modal.deleteLater()
+        QApplication.processEvents()
+
+    window.hide()
+    QApplication.processEvents()
+
+
+def test_click_inside_a_dialog_never_touches_the_selection(window):
+    """Dialogs and popups are their own window()/QWindow — clicking inside
+    one is not a click outside the file list."""
+    from PySide6.QtWidgets import QDialog, QLabel
+
+    _with_two_files(window)
+    window.table.selectRow(0)
+    dlg = QDialog(window)
+    label = QLabel(dlg)
+    try:
+        window._clear_selection_on_outside_click(label)
+        assert len(window.table.selectedItems()) > 0
+    finally:
+        dlg.deleteLater()
