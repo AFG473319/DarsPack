@@ -401,72 +401,123 @@ def test_offer_restart_uses_module_flag_when_not_frozen(tmp_path, qapp, monkeypa
 
 # --- theme setting (پوسته) ----------------------------------------------------
 
-def test_load_settings_defaults_theme_to_dark(app_default):
+def test_load_settings_defaults_theme_to_classic_dark(app_default):
     settings, _, damaged = load_settings()
     assert damaged is False
-    assert settings["theme"] == "dark"
+    assert settings["theme_family"] == "classic"
+    assert settings["theme_mode"] == "dark"
+    assert settings["follow_system"] is False
+    assert "theme" not in settings
 
 
 def test_load_settings_repairs_bad_theme(app_default):
     _write_settings(app_default / "settings.json", json.dumps({"theme": "blue"}))
     settings, _, damaged = load_settings()
     assert damaged is True
-    assert settings["theme"] == "dark"
+    assert settings["theme_family"] == "classic"
+    assert settings["theme_mode"] == "dark"
+    assert "theme" not in settings
+
+
+def test_load_settings_migrates_old_theme_values(app_default):
+    """An existing settings file opens with the look it had."""
+    for legacy, family, mode in (("dark", "classic", "dark"),
+                                 ("light", "classic", "light"),
+                                 ("green", "green", "dark")):
+        _write_settings(app_default / "settings.json",
+                        json.dumps({"theme": legacy}))
+        settings, _, damaged = load_settings()
+        assert damaged is False, legacy
+        assert (settings["theme_family"], settings["theme_mode"]) == (
+            family, mode), legacy
+        assert "theme" not in settings
 
 
 def test_sanitize_settings_repairs_bad_theme():
     from darspack.ui.app import sanitize_settings
     assert sanitize_settings({"theme": "blue"}) == (
-        {"theme": "dark", "font_size": 10}, True)
-    clean = {"language": "en", "font_size": 12, "theme": "light"}
+        {"theme_family": "classic", "theme_mode": "dark",
+         "font_size": 10}, True)
+    clean = {"language": "en", "font_size": 12, "theme_family": "classic",
+             "theme_mode": "light", "follow_system": False}
     assert sanitize_settings(dict(clean)) == (clean, False)
-    green = {"language": "en", "font_size": 12, "theme": "green"}
+    green = {"language": "en", "font_size": 12, "theme_family": "green",
+             "theme_mode": "dark", "follow_system": True}
     assert sanitize_settings(dict(green)) == (green, False)
+    assert sanitize_settings({"theme_family": "blue"}) == (
+        {"theme_family": "classic", "font_size": 10}, True)
+    assert sanitize_settings({"theme_mode": "dim", "follow_system": "yes"}) == (
+        {"theme_mode": "dark", "follow_system": False, "font_size": 10}, True)
 
 
-def test_settings_theme_combo_follows_the_registry(tmp_path, qapp):
-    """The combo is built from theme.THEMES in registry order; a saved
-    green theme is preselected and an unknown value falls back to dark."""
+def test_settings_family_combo_follows_the_registry(tmp_path, qapp):
+    """The family combo is built from theme.THEME_FAMILIES in registry
+    order; a saved green family is preselected and an unknown value falls
+    back to Classic."""
     from darspack.ui import theme
     dlg = SettingsDialog(None, {"language": "fa", "font_size": 10,
                                 "theme": "green", "library": ""},
                          tmp_path / "settings.json")
-    assert dlg.theme_choice.count() == len(theme.THEMES)
-    assert [dlg.theme_choice.itemData(i) for i in range(dlg.theme_choice.count())] \
-        == list(theme.THEMES)
-    assert dlg.theme_choice.currentData() == "green"
-    for i in range(dlg.theme_choice.count()):
-        label = dlg.theme_choice.itemText(i)
-        assert label and not label.startswith("settings_theme_")
+    assert dlg.theme_family.count() == len(theme.THEME_FAMILIES)
+    assert [dlg.theme_family.itemData(i)
+            for i in range(dlg.theme_family.count())] \
+        == list(theme.THEME_FAMILIES)
+    assert dlg.theme_family.currentData() == "green"
+    assert dlg.dark_mode.isChecked() is True
+    for i in range(dlg.theme_family.count()):
+        label = dlg.theme_family.itemText(i)
+        assert label and not label.startswith("settings_family_")
     dlg2 = SettingsDialog(None, {"language": "fa", "font_size": 10,
-                                 "theme": "bogus", "library": ""},
+                                 "theme_family": "bogus", "library": ""},
                           tmp_path / "settings2.json")
-    assert dlg2.theme_choice.currentData() == "dark"
+    assert dlg2.theme_family.currentData() == "classic"
 
 
-def test_settings_dialog_theme_defaults_to_dark(tmp_path, qapp):
+def test_settings_dialog_theme_defaults_to_classic_dark(tmp_path, qapp):
     dlg = SettingsDialog(None, {"language": "fa", "font_size": 10,
                                 "library": ""}, tmp_path / "settings.json")
-    assert dlg.theme_choice.currentData() == "dark"
+    assert dlg.theme_family.currentData() == "classic"
+    assert dlg.dark_mode.isChecked() is True
+    assert dlg.follow_system.isChecked() is False
+    assert dlg.dark_mode.isEnabled() is True
 
 
 def test_settings_dialog_remembers_light_theme(tmp_path, qapp):
     dlg = SettingsDialog(None, {"language": "fa", "font_size": 10,
                                 "theme": "light", "library": ""},
                          tmp_path / "settings.json")
-    assert dlg.theme_choice.currentData() == "light"
+    assert dlg.theme_family.currentData() == "classic"
+    assert dlg.dark_mode.isChecked() is False
 
 
-def test_settings_dialog_saves_theme_choice(tmp_path, qapp):
+def test_follow_system_disables_the_switch(tmp_path, qapp):
+    from darspack.ui import theme as theme_module
+    dlg = SettingsDialog(None, {"language": "fa", "font_size": 10,
+                                "library": ""}, tmp_path / "settings.json")
+    dlg.follow_system.setChecked(True)
+    assert dlg.dark_mode.isEnabled() is False
+    assert dlg.dark_mode.isChecked() == theme_module.system_is_dark()
+    dlg.follow_system.setChecked(False)
+    assert dlg.dark_mode.isEnabled() is True
+
+
+def test_settings_dialog_saves_family_and_mode(tmp_path, qapp):
     lib = tmp_path / "lib"
     lib.mkdir()
-    settings = {"language": "fa", "font_size": 10, "library": str(lib)}
+    settings = {"language": "fa", "font_size": 10, "library": str(lib),
+                "theme": "green"}
     dlg = SettingsDialog(None, settings, tmp_path / "settings.json")
-    dlg.theme_choice.setCurrentIndex(dlg.theme_choice.findData("light"))
+    dlg.theme_family.setCurrentIndex(dlg.theme_family.findData("yellow"))
+    dlg.dark_mode.setChecked(False)
     dlg._save()
-    assert settings["theme"] == "light"
+    assert settings["theme_family"] == "yellow"
+    assert settings["theme_mode"] == "light"
+    assert settings["follow_system"] is False
+    assert "theme" not in settings
     saved = json.loads((tmp_path / "settings.json").read_text(encoding="utf-8"))
-    assert saved["theme"] == "light"
+    assert saved["theme_family"] == "yellow"
+    assert saved["theme_mode"] == "light"
+    assert "theme" not in saved
 
 
 def test_settings_dialog_reset_restores_dark(tmp_path, qapp):
@@ -474,7 +525,9 @@ def test_settings_dialog_reset_restores_dark(tmp_path, qapp):
                                 "theme": "light", "library": ""},
                          tmp_path / "settings.json")
     dlg._reset_defaults()
-    assert dlg.theme_choice.currentData() == "dark"
+    assert dlg.theme_family.currentData() == "classic"
+    assert dlg.dark_mode.isChecked() is True
+    assert dlg.follow_system.isChecked() is False
 
 
 # --- crash-audit regressions (2026-11-28) -----------------------------------

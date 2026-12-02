@@ -36,7 +36,7 @@ KIND_BADGES_LIGHT = {
 
 def kind_badges() -> dict:
     """The kind-colour pairs for the active theme (table rows and cards)."""
-    if theme.active_theme() == "light":
+    if not theme.theme_is_dark(theme.active_theme()):
         return KIND_BADGES_LIGHT
     return KIND_BADGES
 

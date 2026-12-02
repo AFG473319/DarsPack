@@ -17,12 +17,14 @@ import zipfile
 from datetime import datetime
 from pathlib import Path
 
-from PySide6.QtCore import QLocale, QSize, QStandardPaths, Qt, QTimer, QUrl
-from PySide6.QtGui import QBrush, QColor, QDesktopServices, QFont, QKeySequence
+from PySide6.QtCore import QLocale, QRectF, QSize, QStandardPaths, Qt, QTimer, QUrl
+from PySide6.QtGui import (
+    QBrush, QColor, QDesktopServices, QFont, QKeySequence, QPainter, QPen,
+)
 from PySide6.QtWidgets import (
     QProgressBar,
 
-    QApplication, QCheckBox, QComboBox, QDialog, QFileDialog, QFrame,
+    QAbstractButton, QApplication, QCheckBox, QComboBox, QDialog, QFileDialog, QFrame,
     QHBoxLayout, QHeaderView, QLabel, QLineEdit, QListWidget, QMessageBox,
     QPushButton, QScrollArea, QSizePolicy, QSpinBox, QStackedWidget,
     QTableWidget, QTabWidget, QTableWidgetItem, QTextEdit, QVBoxLayout,
@@ -1843,6 +1845,55 @@ class BulkEditDialog(QDialog):
         self.accept()
 
 
+class ToggleSwitch(QAbstractButton):
+    """A compact on/off switch (حالت تیره); Qt has no switch widget.
+
+    Painted from the live palette like the other custom painters, so it
+    matches whichever theme the dialog was opened in.
+    """
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setCheckable(True)
+        self.setCursor(Qt.PointingHandCursor)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self.setFixedSize(46, 24)
+
+    def sizeHint(self) -> QSize:
+        return QSize(46, 24)
+
+    def paintEvent(self, event) -> None:
+        pal = theme.PALETTE
+        enabled = self.isEnabled()
+        on = self.isChecked()
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        track = QRectF(0.5, 0.5, self.width() - 1, self.height() - 1)
+        radius = track.height() / 2
+        if on:
+            fill = pal["accent"] if enabled else pal["accent_soft"]
+            border = pal["accent"] if enabled else pal["check_border"]
+        else:
+            fill = pal["surface_3"]
+            border = pal["check_border"] if enabled else pal["border_soft"]
+        painter.setPen(QPen(QColor(border), 1))
+        painter.setBrush(QColor(fill))
+        painter.drawRoundedRect(track, radius, radius)
+        knob_d = track.height() - 6
+        x = (track.right() - knob_d - 2) if on else (track.left() + 3)
+        knob = QRectF(x, track.top() + 3, knob_d, knob_d)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor(
+            pal["on_accent"] if (on and enabled)
+            else pal["muted"] if enabled else pal["faint"]))
+        painter.drawEllipse(knob)
+        if self.hasFocus():
+            painter.setPen(QPen(QColor(pal["accent"]), 1.5))
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.drawRoundedRect(track.adjusted(2, 2, -2, -2), radius, radius)
+        painter.end()
+
+
 class SettingsDialog(QDialog):
     """Language, font size, library folder. Saved next to the catalog."""
 
@@ -1866,15 +1917,24 @@ class SettingsDialog(QDialog):
             _font_size = 10  # damaged value (H5): fall back, don't crash
         self.font_size.setValue(max(8, min(18, _font_size)))
 
-        # One item per registered theme (theme.THEMES order); each name
-        # needs an i18n label pair «settings_theme_<name>» — a parity
-        # test in tests/test_theme.py enforces that.
-        self.theme_choice = QComboBox()
-        for theme_name in theme.THEMES:
-            self.theme_choice.addItem(tr(f"settings_theme_{theme_name}"),
-                                      theme_name)
-        index = self.theme_choice.findData(settings.get("theme", "dark"))
-        self.theme_choice.setCurrentIndex(index if index >= 0 else 0)
+        # Colour theme = family + mode. The family combo lists the
+        # registry groupings (theme.THEME_FAMILIES); the switch is the
+        # mode and the checkbox hands control to the OS. The saved
+        # palette is derived from these two, never stored separately.
+        family, mode, follow = theme.theme_settings(settings)
+        self.theme_family = QComboBox()
+        for family_name in theme.THEME_FAMILIES:
+            self.theme_family.addItem(
+                tr(f"settings_family_{family_name}"), family_name)
+        index = self.theme_family.findData(family)
+        self.theme_family.setCurrentIndex(index if index >= 0 else 0)
+
+        self.dark_mode = ToggleSwitch()
+        self.dark_mode.setChecked(mode == "dark")
+        self.follow_system = QCheckBox(tr("settings_follow_system"))
+        self.follow_system.setChecked(follow)
+        self.follow_system.toggled.connect(self._on_follow_system)
+        self._on_follow_system(follow)
 
         self.library = QLineEdit(str(settings.get("library", "")))
         self.library.setPlaceholderText(tr("settings_lib_placeholder"))
@@ -1911,22 +1971,39 @@ class SettingsDialog(QDialog):
         form = QVBoxLayout(self)
         form.setSpacing(10)
         row_labels: list[QLabel] = []
-        for label, widget in ((tr("settings_lang"), self.lang),
-                              (tr("settings_font"), self.font_size),
-                              (tr("settings_theme"), self.theme_choice),
-                              (tr("settings_lib"), None)):
+
+        def add_row(label: str, widget: QWidget, *extra: QWidget) -> None:
             row = QHBoxLayout()
             lab = QLabel(label)
             row_labels.append(lab)
             row.addWidget(lab)
-            if widget is None:
-                self.library.setLayoutDirection(Qt.LeftToRight)
-                row.addWidget(self.library, 1)
-                row.addWidget(browse)
-            else:
-                widget.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
-                row.addWidget(widget, 1)
+            widget.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+            row.addWidget(widget, 1)
+            for other in extra:
+                row.addWidget(other)
             form.addLayout(row)
+
+        add_row(tr("settings_lang"), self.lang)
+        add_row(tr("settings_font"), self.font_size)
+        add_row(tr("settings_family"), self.theme_family)
+
+        mode_row = QHBoxLayout()
+        mode_label = QLabel(tr("settings_dark_mode"))
+        row_labels.append(mode_label)
+        mode_row.addWidget(mode_label)
+        mode_row.addWidget(self.dark_mode)
+        mode_row.addWidget(self.follow_system)
+        mode_row.addStretch(1)
+        form.addLayout(mode_row)
+
+        library_row = QHBoxLayout()
+        library_label = QLabel(tr("settings_lib"))
+        row_labels.append(library_label)
+        library_row.addWidget(library_label)
+        self.library.setLayoutDirection(Qt.LeftToRight)
+        library_row.addWidget(self.library, 1)
+        library_row.addWidget(browse)
+        form.addLayout(library_row)
         _equalize_label_widths(row_labels)
 
         restart = QLabel(tr("settings_restart"))
@@ -1967,11 +2044,19 @@ class SettingsDialog(QDialog):
         self.adjustSize()
         self.resize(max(self.width(), 540), self.sizeHint().height())
 
+    def _on_follow_system(self, follow: bool) -> None:
+        """Follow-system takes the switch out of the user's hands."""
+        self.dark_mode.setDisabled(follow)
+        if follow:
+            self.dark_mode.setChecked(theme.system_is_dark(QApplication.instance()))
+
     def _reset_defaults(self) -> None:
         from .. import feedback_config
         self.lang.setCurrentIndex(0)
         self.font_size.setValue(10)
-        self.theme_choice.setCurrentIndex(0)
+        self.theme_family.setCurrentIndex(0)
+        self.follow_system.setChecked(False)
+        self.dark_mode.setChecked(True)
         self.fb_endpoint.setText(feedback_config.FEEDBACK_ENDPOINT)
         self.fb_form_url.setText(feedback_config.FEEDBACK_FORM_URL)
 
@@ -2009,7 +2094,11 @@ class SettingsDialog(QDialog):
                 return
         self.settings["language"] = self.lang.currentData()
         self.settings["font_size"] = self.font_size.value()
-        self.settings["theme"] = self.theme_choice.currentData()
+        self.settings["theme_family"] = self.theme_family.currentData()
+        self.settings["theme_mode"] = (
+            "dark" if self.dark_mode.isChecked() else "light")
+        self.settings["follow_system"] = self.follow_system.isChecked()
+        self.settings.pop("theme", None)   # migrated: family + mode win now
         self.settings["library"] = library_text
         self.settings["feedback_endpoint"] = self.fb_endpoint.text().strip()
         self.settings["feedback_form_url"] = self.fb_form_url.text().strip()

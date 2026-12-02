@@ -202,28 +202,53 @@ def test_theme_registry_is_the_single_source_of_truth():
     """Every theme lives in THEMES with a full palette; unknown names fall
     back to dark. The Settings combo and the QSS follow this registry, so
     a new theme needs only a palette dict + one entry here + tests."""
-    assert list(theme.THEMES) == ["dark", "light", "green"]
+    assert list(theme.THEMES) == [
+        "dark", "light", "green", "green_light",
+        "pink", "pink_light", "yellow", "yellow_light"]
     for name, palette in theme.THEMES.items():
         assert palette.keys() == theme.DARK_PALETTE.keys(), name
         assert theme.theme_overrides(name) is palette
     assert theme.theme_overrides("nonsense") is theme.DARK_PALETTE
 
 
-def test_every_theme_has_settings_labels():
-    """The Settings combo builds its items from the registry, so each theme
-    name needs a translated «settings_theme_<name>» pair in i18n."""
+def test_every_family_and_theme_has_settings_labels():
+    """The family combo and the registry both need translated labels: the
+    combo lists THEME_FAMILIES, and every registry entry keeps its
+    «settings_theme_<name>» pair so nothing pickable is unlabelled."""
     from darspack import i18n
     for name in theme.THEMES:
         key = f"settings_theme_{name}"
         for lang in ("fa", "en"):
             assert i18n.tr(key, lang) != key, (name, lang)
+    for family in theme.THEME_FAMILIES:
+        key = f"settings_family_{family}"
+        for lang in ("fa", "en"):
+            assert i18n.tr(key, lang) != key, (family, lang)
+    for key in ("settings_family", "settings_dark_mode",
+                "settings_follow_system"):
+        for lang in ("fa", "en"):
+            assert i18n.tr(key, lang) != key, (key, lang)
 
 
 def test_theme_is_dark_decides_the_native_titlebar():
-    assert not theme.theme_is_dark("light")
-    assert theme.theme_is_dark("dark")
-    assert theme.theme_is_dark("green")
+    for light_name in ("light", "green_light", "pink_light", "yellow_light"):
+        assert not theme.theme_is_dark(light_name), light_name
+    for dark_name in ("dark", "green", "pink", "yellow"):
+        assert theme.theme_is_dark(dark_name), dark_name
     assert theme.theme_is_dark("nonsense")   # unknown → dark surfaces
+
+
+def test_every_family_has_a_dark_and_light_name():
+    assert list(theme.THEME_FAMILIES) == ["classic", "green", "pink", "yellow"]
+    pairs = list(theme.THEME_FAMILIES.values())
+    assert sorted(name for pair in pairs for name in pair) == sorted(theme.THEMES)
+    for family, (dark_name, light_name) in theme.THEME_FAMILIES.items():
+        assert theme.theme_name(family, True) == dark_name
+        assert theme.theme_name(family, False) == light_name
+        assert theme.family_and_mode(dark_name) == (family, "dark")
+        assert theme.family_and_mode(light_name) == (family, "light")
+    assert theme.theme_name("nonsense", False) == "light"
+    assert theme.family_and_mode("nonsense") == ("classic", "dark")
 
 
 def test_light_palette_contrast_passes_wcag():
@@ -264,6 +289,121 @@ def test_brand_accents_survive_the_light_theme():
     """Navy and saffron stay as accents; only surfaces/text/borders flip."""
     for key in ("primary", "accent", "on_accent"):
         assert theme.LIGHT_PALETTE[key] == theme.PALETTE[key]
+
+
+def _rgb(color: str) -> tuple[int, int, int]:
+    value = color.lstrip("#")
+    return tuple(int(value[i:i + 2], 16) for i in (0, 2, 4))
+
+
+def test_light_variants_keep_their_family_hue():
+    """A family's light theme keeps its accent hue (green/orange/pink) and
+    its accent tint tokens; only the surfaces flip to light. The exact
+    tone is adjusted for contrast on light surfaces, like Classic light
+    keeps navy and saffron."""
+    for family in ("green", "pink", "yellow"):
+        dark_name, light_name = theme.THEME_FAMILIES[family]
+        dark, light = theme.THEMES[dark_name], theme.THEMES[light_name]
+        light_r, light_g, light_b = _rgb(light["accent"])
+        dark_r, dark_g, dark_b = _rgb(dark["accent"])
+        if family == "green":
+            assert light_g > light_r and light_g > light_b
+            assert dark_g > dark_r and dark_g > dark_b
+        elif family == "pink":
+            assert light_r > light_g and light_b > light_g
+        else:
+            assert light_r > light_b and light_g > light_b
+        # the tinted support tokens follow the family, not Classic
+        for key in ("accent_soft", "accent_text", "nav_badge_bg",
+                    "warn_pill_bg", "info_callout_bg"):
+            assert light[key] != theme.LIGHT_PALETTE[key], (light_name, key)
+
+
+def test_every_new_palette_passes_wcag_contrast():
+    pairs = [
+        ("text", "bg", 7.0),
+        ("text", "surface", 7.0),
+        ("muted", "bg", 4.5),
+        ("text_on_primary", "primary", 4.5),
+        ("on_accent", "accent", 4.5),
+        ("accent_text", "accent_soft", 4.5),
+        ("selection_text", "selection", 4.5),
+        ("nav_active_text", "nav_active_bg", 4.5),
+    ]
+    for name in ("green_light", "pink", "pink_light", "yellow",
+                 "yellow_light"):
+        palette = theme.THEMES[name]
+        for foreground, background, minimum in pairs:
+            ratio = _contrast(palette[foreground], palette[background])
+            assert ratio >= minimum, f"{name} {foreground}/{background}: {ratio:.2f}"
+
+
+def test_new_palettes_have_no_wrong_family_leftovers(qapp):
+    """The built QSS must not carry another family's surfaces or accent
+    tints: a leftover would paint a stray patch from the wrong theme."""
+    classic_dark = ("#14161b", "#1a1d24", "#202634", "#323b4c",
+                    "#2a3a63", "#f6c453", "#e0a83c", "#2d3f6e")
+    classic_light = ("#f3f1ea", "#fbfaf5", "#edece4", "#e4e2d8",
+                     "#ccd8f0", "#2d3f6e")
+    green = ("#121712", "#171d18", "#46b366", "#24503c")
+    green_light = ("#eef2ec", "#f7faf6", "#4fae6f", "#cfe8d8")
+    pink = ("#1a1216", "#211820", "#e88aa8", "#4a2a3c")
+    pink_light = ("#f7eef1", "#fdf8fa", "#cf5f82", "#f0cfdb")
+    saffron_tints = ("rgba(230, 179, 77", "rgba(224, 168, 60")
+    families = {
+        "classic": (classic_dark, classic_light),
+        "green": (green, green_light),
+        "pink": (pink, pink_light),
+        "yellow": (("#191510", "#201b14", "#e8b93c", "#4a3a1e"),
+                   ("#f5f0e2", "#fcfaf3", "#d9a52c", "#f1e3bd")),
+    }
+    for tested_family, (dark_name, light_name) in theme.THEME_FAMILIES.items():
+        for name in (dark_name, light_name):
+            with _with_theme(qapp, name):
+                qss = theme.build_qss()
+                for other_family, groups in families.items():
+                    if other_family == tested_family:
+                        continue
+                    for group in groups:
+                        for leftover in group:
+                            assert leftover not in qss, (name, other_family, leftover)
+                if tested_family != "classic":
+                    for leftover in saffron_tints:
+                        assert leftover not in qss, (name, leftover)
+                assert theme.THEMES[name]["accent"] in qss
+                assert theme.THEMES[name]["nav_badge_bg"] in qss
+
+
+def test_mode_toggle_and_follow_system_resolve_to_the_right_palette(qapp):
+    """One derivation point: family + mode, or the OS scheme when the
+    follow-system box is ticked. The switch never disagrees with the
+    applied palette because nothing stores the effective name."""
+    for family in theme.THEME_FAMILIES:
+        dark_name, light_name = theme.THEME_FAMILIES[family]
+        assert theme.settings_theme_name(
+            {"theme_family": family, "theme_mode": "dark"}) == dark_name
+        assert theme.settings_theme_name(
+            {"theme_family": family, "theme_mode": "light"}) == light_name
+        assert theme.settings_theme_name(
+            {"theme_family": family, "theme_mode": "light",
+             "follow_system": True}, system_dark=True) == dark_name
+        assert theme.settings_theme_name(
+            {"theme_family": family, "theme_mode": "dark",
+             "follow_system": True}, system_dark=False) == light_name
+
+
+def test_old_theme_settings_migrate_to_family_and_mode():
+    """A settings file from an older version opens with the look it had."""
+    assert theme.theme_settings({"theme": "light"}) == ("classic", "light", False)
+    assert theme.theme_settings({"theme": "dark"}) == ("classic", "dark", False)
+    assert theme.theme_settings({"theme": "green"}) == ("green", "dark", False)
+    assert theme.theme_settings({"theme": "pink_light"}) == (
+        "pink", "light", False)
+    assert theme.theme_settings({}) == ("classic", "dark", False)
+    # a corrupt value resets to Classic dark rather than raising
+    assert theme.theme_settings({"theme": "blue"}) == ("classic", "dark", False)
+    assert theme.settings_theme_name({"theme": "green"}) == "green"
+    assert theme.settings_theme_name({"theme": "light"}) == "light"
 
 
 def test_dark_palette_definitions_do_not_drift():
@@ -352,14 +492,19 @@ def test_kind_badges_follow_the_active_theme(qapp):
     from darspack.ui.delegates import (
         KIND_BADGES, KIND_BADGES_LIGHT, kind_badges)
     assert kind_badges() is KIND_BADGES
-    with _with_theme(qapp, "light"):
-        assert kind_badges() is KIND_BADGES_LIGHT
-    assert kind_badges() is KIND_BADGES
-    with _with_theme(qapp, "green"):
-        # green is dark-surfaced: the dark badge set stays legible on it
-        # (badge text contrast and pill-vs-row separation match dark)
+    for light_name in ("light", "green_light", "pink_light", "yellow_light"):
+        with _with_theme(qapp, light_name):
+            assert kind_badges() is KIND_BADGES_LIGHT, light_name
         assert kind_badges() is KIND_BADGES
-    assert kind_badges() is KIND_BADGES
+    # the light badge pills (light tint + dark same-hue text) read the
+    # same on every light family; the dark set stays on dark families
+    for dark_name in ("green", "pink", "yellow"):
+        with _with_theme(qapp, dark_name):
+            assert kind_badges() is KIND_BADGES, dark_name
+        assert kind_badges() is KIND_BADGES
+    for pills in (KIND_BADGES, KIND_BADGES_LIGHT):
+        for background, foreground in pills.values():
+            assert _contrast(foreground, background) >= 4.5, (background, foreground)
 
 
 def test_menu_painter_uses_the_live_palette(qapp):

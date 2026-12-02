@@ -209,6 +209,15 @@ class MainWindow(QMainWindow):
         from ..core.library import Library
         self.settings = settings
         self.settings_path = settings_path
+        # «پیروی از سیستم»: repaint when Windows flips light/dark while
+        # the app runs. Qt 6.5+ exposes the platform hint; without it the
+        # saved mode is still applied at startup (no live following).
+        app = QApplication.instance()
+        color_scheme_changed = (
+            getattr(app.styleHints(), "colorSchemeChanged", None)
+            if app is not None else None)
+        if color_scheme_changed is not None:
+            color_scheme_changed.connect(self._on_system_color_scheme)
         self.lib = Library(library_root).open()
         self.share_server: ShareServer | None = None
         self.last_rows: list = []
@@ -1886,9 +1895,20 @@ class MainWindow(QMainWindow):
         app = QApplication.instance()
         if app is None:
             return
-        theme.apply_theme(app, self.settings.get("theme", "dark"))
+        theme.apply_theme(app, theme.settings_theme_name(self.settings, app))
         self._refresh_theme_icons()
         self._apply_dark_titlebar(theme.theme_is_dark(theme.active_theme()))
+
+    def _on_system_color_scheme(self, *_args) -> None:
+        """Follow a live OS light/dark switch when the user asked to."""
+        if not self.settings.get("follow_system"):
+            return
+        from .app import apply_font_size
+        self._apply_theme_setting()
+        # apply_theme installs an unscaled stylesheet; re-scale it to the
+        # user's font setting, then re-measure the custom chrome.
+        apply_font_size(self.settings)
+        self.apply_font_metrics()
 
     def _refresh_theme_icons(self) -> None:
         """Re-tint the pixmaps that were baked at construction time.
