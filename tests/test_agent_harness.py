@@ -1,0 +1,125 @@
+"""Tests for the agent harness: inspection (tree, selectors, state).
+
+The harness drives the real MainWindow over a throwaway sandbox library,
+so an agent can see and point at the UI without a display (Qt offscreen).
+One module-scoped driver keeps the suite fast; the fixture tears the
+window down with the same close/deleteLater/processEvents sequence the
+main-window tests use, so no event filter leaks into later tests.
+"""
+import importlib.util
+import sys
+from pathlib import Path
+
+import pytest
+
+HARNESS_PATH = Path(__file__).resolve().parent.parent / "scripts" / "app_harness.py"
+
+
+def _load_harness():
+    spec = importlib.util.spec_from_file_location("app_harness", HARNESS_PATH)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules["app_harness"] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+HARNESS = _load_harness()
+
+
+@pytest.fixture(scope="module")
+def driver(qapp):
+    """One AppDriver for the whole module, closed afterwards."""
+    drv = HARNESS.AppDriver()
+    yield drv
+    drv.close()
+    from PySide6.QtWidgets import QApplication
+
+    QApplication.processEvents()
+
+
+def _walk(node):
+    yield node
+    for child in node.get("children", []):
+        yield from _walk(child)
+
+
+def _find_node(tree, class_name):
+    for node in _walk(tree):
+        if node["class"] == class_name:
+            return node
+    return None
+
+
+def test_tree_dump_contains_main_widgets(driver):
+    tree = driver.dump_tree()
+    assert tree["class"] == "MainWindow"
+    assert tree["object_name"] == ""
+    classes = {node["class"] for node in _walk(tree)}
+    assert "QLineEdit" in classes        # search box
+    assert "QTableWidget" in classes     # catalog table
+    assert "QComboBox" in classes        # filters
+    table = _find_node(tree, "QTableWidget")
+    assert table["value"]["row_count"] == 8  # the sandbox library
+
+
+def test_tree_dump_of_one_widget(driver):
+    node = driver.dump_tree("main.search_box")
+    assert node["class"] == "QLineEdit"
+    assert node["object_name"] == "SearchField"
+
+
+def test_find_by_object_name(driver):
+    assert driver.find("#SearchField") is driver.window.search_box
+
+
+def test_find_by_attribute_fallback(driver):
+    # most widgets have no objectName; #name falls back to the attribute
+    assert driver.find("#search_box") is driver.window.search_box
+    assert driver.find("#table") is driver.window.table
+
+
+def test_find_by_main_attribute(driver):
+    assert driver.find("main.search_box") is driver.window.search_box
+    assert driver.find("main.subject_combo") is driver.window.subject_combo
+
+
+def test_find_by_class(driver):
+    from PySide6.QtWidgets import QLineEdit
+
+    found = driver.find("QLineEdit")
+    assert isinstance(found, QLineEdit)
+    assert found is driver.window.search_box
+
+
+def test_find_by_text(driver):
+    from darspack.i18n import tr
+
+    assert driver.find("text=" + tr("btn_import")) is driver.window.import_button
+
+
+def test_find_unknown_selector_raises(driver):
+    with pytest.raises(ValueError):
+        driver.find("#no_such_widget")
+    with pytest.raises(ValueError):
+        driver.find("main.no_such_attr")
+
+
+def test_state_snapshot_initial(driver):
+    state = driver.get_state()
+    assert state["search_text"] == ""
+    assert state["view_mode"] == "table"
+    assert len(state["rows"]) == 8
+    assert state["selected_ids"] == []
+    assert state["status"]["total_rows"] == 8
+
+
+def test_state_snapshot_after_search(driver):
+    rows = driver.search("ریاضی")
+    assert len(rows) == 3
+    assert all("ریاضی" in r["name"] or "ریاضی" in r["subject"] for r in rows)
+    state = driver.get_state()
+    assert state["search_text"] == "ریاضی"
+    assert len(state["rows"]) == 3
+    # leave the driver clean for the next tests
+    driver.search("")
+    assert driver.get_state()["search_text"] == ""

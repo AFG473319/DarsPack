@@ -19,6 +19,11 @@ Usage examples:
 
     # 5. Start a sandbox LAN server for interactive browser preview:
     python scripts/app_harness.py serve --port 8765
+
+    # 6. Dump the widget tree / app state, or resolve one selector (JSON):
+    python scripts/app_harness.py tree [--selector main.search_box]
+    python scripts/app_harness.py state
+    python scripts/app_harness.py find --selector "#SearchField"
 """
 from __future__ import annotations
 
@@ -226,11 +231,161 @@ class AppDriver:
         pix.save(str(target_path), "PNG")
         return target_path
 
+    def dump_tree(self, selector: str | None = None, max_depth: int = 12) -> dict:
+        """Widget-tree snapshot of the whole window or one selected widget."""
+        root = self.window if selector is None else self.find(selector)
+        return dump_widget_tree(root, max_depth=max_depth)
+
+    def find(self, selector: str):
+        """Resolve a selector to a widget, or raise ValueError."""
+        widget = find_widget(self.window, selector)
+        if widget is None:
+            raise ValueError(f"No widget matches selector: {selector!r}")
+        return widget
+
+    def get_state(self) -> dict:
+        """App-state snapshot: search, filters, rows, selection, view mode."""
+        window = self.window
+        rows = self.get_table_rows()
+        selected_ids = []
+        try:
+            for index in window.table.selectionModel().selectedRows():
+                row = index.row()
+                if 0 <= row < len(rows):
+                    selected_ids.append(rows[row]["id"])
+        except Exception:
+            selected_ids = []
+        return {
+            "search_text": window.search_box.text(),
+            "subject_filter": window.subject_combo.currentText(),
+            "kind_filter": window.kind_combo.currentText(),
+            "year_filter": window.year_combo.currentText(),
+            "view_mode": "cards" if bool(window.btn_view_cards.property("active")) else "table",
+            "rows": rows,
+            "selected_ids": selected_ids,
+            "status": self.get_status_info(),
+            "window_title": window.windowTitle(),
+        }
+
     def close(self):
         """Close window and teardown."""
         self.window.close()
         self.process_events(50)
         self.sandbox.cleanup()
+
+
+# --- Agent inspection -------------------------------------------------------
+# An AI agent driving the app needs three things: see the UI (widget tree),
+# point at one widget (selectors), and read the app state (search, filters,
+# rows, selection, view mode). All of it is plain data — no network, no
+# side effects beyond the reads themselves.
+
+MAX_TREE_NODES = 5000
+
+
+def _widget_text(widget) -> str:
+    """Best-effort visible text of a widget ("" when it has none)."""
+    text = getattr(widget, "text", None)
+    if callable(text):
+        try:
+            return str(text())
+        except Exception:
+            return ""
+    return ""
+
+
+def _widget_value(widget) -> dict:
+    """Best-effort state value: checked / current text / numeric value."""
+    from PySide6.QtWidgets import (
+        QAbstractButton, QComboBox, QDoubleSpinBox, QSlider, QSpinBox, QTableWidget,
+    )
+    try:
+        if isinstance(widget, QAbstractButton):
+            return {"checked": widget.isChecked()}
+        if isinstance(widget, QComboBox):
+            return {"current_text": widget.currentText(), "current_index": widget.currentIndex()}
+        if isinstance(widget, (QSpinBox, QDoubleSpinBox, QSlider)):
+            return {"value": widget.value()}
+        if isinstance(widget, QTableWidget):
+            return {"row_count": widget.rowCount(), "column_count": widget.columnCount()}
+    except Exception:
+        return {}
+    return {}
+
+
+def dump_widget_tree(widget, max_depth: int = 12, _budget: list | None = None) -> dict:
+    """Recursive, JSON-safe snapshot of a widget subtree.
+
+    Each node carries the widget's class, objectName, visible text, state
+    value, geometry, visibility and enabled flag, plus its children. The
+    node budget stops a huge window (e.g. a card grid with hundreds of
+    cards) from exploding the output: nodes past the budget are dropped
+    and the node is marked truncated.
+    """
+    from PySide6.QtWidgets import QWidget
+
+    if _budget is None:
+        _budget = [MAX_TREE_NODES]
+    geometry = widget.geometry()
+    node = {
+        "class": type(widget).__name__,
+        "object_name": widget.objectName(),
+        "text": _widget_text(widget),
+        "value": _widget_value(widget),
+        "geometry": {"x": geometry.x(), "y": geometry.y(),
+                     "width": geometry.width(), "height": geometry.height()},
+        "visible": widget.isVisible(),
+        "enabled": widget.isEnabled(),
+        "children": [],
+    }
+    if max_depth <= 0 or _budget[0] <= 0:
+        node["truncated"] = True
+        return node
+    _budget[0] -= 1
+    for child in widget.findChildren(QWidget, options=Qt.FindDirectChildrenOnly):
+        if _budget[0] <= 0:
+            node["truncated"] = True
+            break
+        node["children"].append(dump_widget_tree(child, max_depth - 1, _budget))
+    return node
+
+
+def find_widget(root, selector: str):
+    """Resolve a selector to one widget, or None when nothing matches.
+
+    Selector forms:
+      #objectName   Qt objectName (recursive); falls back to an attribute
+                    of the main window, so #search_box finds the search
+                    box even though its objectName is "SearchField".
+      main.attr     attribute of the main window (e.g. main.search_box).
+      text=<exact>  first widget whose text() equals <exact>.
+      ClassName     first widget of that Qt class (e.g. QLineEdit).
+    """
+    from PySide6.QtWidgets import QWidget
+
+    if not selector:
+        return None
+    if selector.startswith("#"):
+        name = selector[1:]
+        found = root.findChild(QWidget, name)
+        if found is not None:
+            return found
+        attr = getattr(root, name, None)
+        return attr if isinstance(attr, QWidget) else None
+    if selector.startswith("main."):
+        attr = getattr(root, selector[5:], None)
+        return attr if isinstance(attr, QWidget) else None
+    candidates = [root] + root.findChildren(QWidget)
+    if selector.startswith("text="):
+        wanted = selector[5:]
+        for widget in candidates:
+            if _widget_text(widget) == wanted:
+                return widget
+        return None
+    for widget in candidates:
+        if type(widget).__name__ == selector:
+            return widget
+    return None
 
 
 def run_smoke_test(out_dir: Path | None = None) -> dict:
@@ -387,12 +542,17 @@ def run_smoke_test(out_dir: Path | None = None) -> dict:
 
 def main():
     parser = argparse.ArgumentParser(description="DarsPack App Control & Test Harness")
-    parser.add_argument("command", choices=["smoke", "screenshot", "search", "test-server", "serve"],
+    parser.add_argument("command", choices=["smoke", "screenshot", "search", "test-server", "serve",
+                                             "tree", "find", "state"],
                         help="Action to perform")
     parser.add_argument("--query", type=str, default="", help="Query for search command")
     parser.add_argument("--out-dir", type=str, default="eval/screenshots", help="Directory for screenshots")
     parser.add_argument("--port", type=int, default=0, help="Port for server (0 = auto-assign)")
     parser.add_argument("--headed", action="store_true", help="Run with onscreen window display")
+    parser.add_argument("--selector", type=str, default=None,
+                        help="Widget selector for tree/find/click/type/select/key/shot "
+                             "(#objectName, main.attr, text=<exact>, ClassName)")
+    parser.add_argument("--max-depth", type=int, default=12, help="Max depth for the tree command")
 
     args = parser.parse_args()
 
@@ -454,6 +614,32 @@ def main():
         except KeyboardInterrupt:
             server.stop()
             sandbox.cleanup()
+
+    elif args.command == "tree":
+        driver = AppDriver()
+        try:
+            print(json.dumps(driver.dump_tree(args.selector, args.max_depth),
+                             indent=2, ensure_ascii=False))
+        finally:
+            driver.close()
+
+    elif args.command == "find":
+        if not args.selector:
+            parser.error("find needs --selector")
+        driver = AppDriver()
+        try:
+            widget = driver.find(args.selector)
+            print(json.dumps(dump_widget_tree(widget, max_depth=1),
+                             indent=2, ensure_ascii=False))
+        finally:
+            driver.close()
+
+    elif args.command == "state":
+        driver = AppDriver()
+        try:
+            print(json.dumps(driver.get_state(), indent=2, ensure_ascii=False))
+        finally:
+            driver.close()
 
 
 if __name__ == "__main__":
