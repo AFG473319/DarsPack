@@ -297,12 +297,30 @@ class AppDriver:
         return {"clicked": selector, "class": type(widget).__name__}
 
     def type_text(self, selector: str, text: str) -> dict:
-        """Type text into a widget as real key events (debounce included)."""
+        """Type text into a widget as real input events (debounce included).
+
+        Latin text goes through QTest.keyClicks, i.e. real key events.
+        Non-Latin text (Persian, Arabic, ...) cannot go that way:
+        QTest.keyClicks aborts the process on characters it cannot map
+        to a Qt key (reproduced 2026-12-03: typing "ریاضی" killed the
+        test run). Those characters go through QInputMethodEvent instead
+        — the same path a real input method uses for non-Latin scripts —
+        so the widget still receives the text as input events and
+        textChanged still fires.
+        """
         from PySide6.QtTest import QTest
 
         widget = self.find(selector)
         widget.setFocus()
-        QTest.keyClicks(widget, text)
+        if text.isascii():
+            QTest.keyClicks(widget, text)
+        else:
+            from PySide6.QtCore import QCoreApplication
+            from PySide6.QtGui import QInputMethodEvent
+
+            event = QInputMethodEvent()
+            event.setCommitString(text)
+            QCoreApplication.sendEvent(widget, event)
         self.process_events(300)  # let the 200 ms search debounce settle
         return {"typed": text, "selector": selector, "current_text": _widget_text(widget)}
 
@@ -321,11 +339,17 @@ class AppDriver:
         return {"selected": text, "selector": selector, "current_text": widget.currentText()}
 
     def press_key(self, selector: str, key_name: str) -> dict:
-        """Press one key (Qt key name, e.g. Return, Escape, Delete) on a widget."""
+        """Press one key on a widget.
+
+        Qt key name, e.g. Return, Escape, Delete — the ``Key_`` prefix
+        is optional (``Key_Escape`` works too).
+        """
         from PySide6.QtTest import QTest
 
         widget = self.find(selector)
         key = getattr(Qt, key_name, None)
+        if key is None and not key_name.startswith("Key_"):
+            key = getattr(Qt, "Key_" + key_name, None)
         if key is None:
             raise ValueError(f"Unknown key: {key_name!r}")
         QTest.keyClick(widget, key)

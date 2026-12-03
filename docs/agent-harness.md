@@ -144,7 +144,7 @@ output; nodes past the budget are dropped and the node is marked
 | `find --selector S` | Print one widget's snapshot as JSON |
 | `state` | Print the app-state snapshot as JSON |
 | `click --selector S` | Click a widget |
-| `type --selector S --text T` | Type text as real key events |
+| `type --selector S --text T` | Type text as real key events (non-Latin text goes through the input-method path, because `QTest.keyClicks` aborts on it) |
 | `select --selector S --text T` | Pick a combo-box option by text |
 | `key --selector S --text Return` | Press a Qt key on a widget |
 | `select-row --row N` | Select a catalog row, print the state |

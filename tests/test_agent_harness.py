@@ -143,6 +143,15 @@ def test_type_filters_search(driver):
     assert driver.get_state()["search_text"] == ""
 
 
+def test_type_ascii_uses_key_events(driver):
+    # the Latin branch of type_text goes through QTest.keyClicks; pin it
+    # separately from the Persian input-method branch above
+    result = driver.type_text("main.search_box", "abc")
+    assert result["current_text"] == "abc"
+    driver.search("")
+    assert driver.get_state()["search_text"] == ""
+
+
 def test_select_combo_filters_subject(driver):
     from darspack.i18n import tr
 
