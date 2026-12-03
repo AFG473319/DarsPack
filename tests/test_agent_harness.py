@@ -241,6 +241,11 @@ def test_agent_cli_subprocess(tmp_path):
 
     env = dict(os.environ)
     env["QT_QPA_PLATFORM"] = "offscreen"
+    # The agent protocol prints rows with Persian text as UTF-8 (the
+    # script reconfigures its stdout). Decode as UTF-8 explicitly: on
+    # Windows the locale encoding is cp1252, which cannot decode the
+    # Persian bytes and fails the test (CI: Windows jobs failed while
+    # Linux passed, 2026-12-03).
     commands = "\n".join(json.dumps(c) for c in [
         {"cmd": "ping"},
         {"cmd": "state"},
@@ -248,7 +253,7 @@ def test_agent_cli_subprocess(tmp_path):
     ]) + "\n"
     proc = subprocess.run(
         [sys.executable, str(HARNESS_PATH), "agent"],
-        input=commands, capture_output=True, text=True,
+        input=commands, capture_output=True, text=True, encoding="utf-8",
         cwd=HARNESS_PATH.parent.parent, env=env, timeout=180)
     assert proc.returncode == 0, proc.stderr
     replies = [json.loads(line) for line in proc.stdout.splitlines() if line.strip()]
