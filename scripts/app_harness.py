@@ -19,6 +19,19 @@ Usage examples:
 
     # 5. Start a sandbox LAN server for interactive browser preview:
     python scripts/app_harness.py serve --port 8765
+
+    # 6. Dump the widget tree / app state, or resolve one selector (JSON):
+    python scripts/app_harness.py tree [--selector main.search_box]
+    python scripts/app_harness.py state
+    python scripts/app_harness.py find --selector "#SearchField"
+
+    # 7. Drive one widget (JSON result), or capture just that widget:
+    python scripts/app_harness.py click --selector main.btn_view_cards
+    python scripts/app_harness.py type --selector main.search_box --text "ریاضی"
+    python scripts/app_harness.py shot --selector main.table --out eval/screenshots/table.png
+
+    # 8. Talk to the app as JSON lines over stdin/stdout (see docs/agent-harness.md):
+    python scripts/app_harness.py agent
 """
 from __future__ import annotations
 
@@ -226,11 +239,339 @@ class AppDriver:
         pix.save(str(target_path), "PNG")
         return target_path
 
+    def dump_tree(self, selector: str | None = None, max_depth: int = 12) -> dict:
+        """Widget-tree snapshot of the whole window or one selected widget."""
+        root = self.window if selector is None else self.find(selector)
+        return dump_widget_tree(root, max_depth=max_depth)
+
+    def find(self, selector: str):
+        """Resolve a selector to a widget, or raise ValueError."""
+        widget = find_widget(self.window, selector)
+        if widget is None:
+            raise ValueError(f"No widget matches selector: {selector!r}")
+        return widget
+
+    def get_state(self) -> dict:
+        """App-state snapshot: search, filters, rows, selection, view mode."""
+        window = self.window
+        rows = self.get_table_rows()
+        selected_ids = []
+        try:
+            for index in window.table.selectionModel().selectedRows():
+                row = index.row()
+                if 0 <= row < len(rows):
+                    selected_ids.append(rows[row]["id"])
+        except Exception:
+            selected_ids = []
+        return {
+            "search_text": window.search_box.text(),
+            "subject_filter": window.subject_combo.currentText(),
+            "kind_filter": window.kind_combo.currentText(),
+            "year_filter": window.year_combo.currentText(),
+            "view_mode": "cards" if bool(window.btn_view_cards.property("active")) else "table",
+            "rows": rows,
+            "selected_ids": selected_ids,
+            "status": self.get_status_info(),
+            "window_title": window.windowTitle(),
+        }
+
+    def screenshot(self, out_path, selector: str | None = None) -> Path:
+        """Capture a PNG of one widget, or the whole window by default."""
+        widget = self.window if selector is None else self.find(selector)
+        return self.capture_screenshot(Path(out_path), widget)
+
+    def click(self, selector: str) -> dict:
+        """Click a widget: .click() for buttons, a real mouse click otherwise."""
+        from PySide6.QtTest import QTest
+        from PySide6.QtWidgets import QAbstractButton
+
+        widget = self.find(selector)
+        if not widget.isVisible():
+            widget.show()
+            self.process_events(100)
+        if isinstance(widget, QAbstractButton):
+            widget.click()
+        else:
+            QTest.mouseClick(widget, Qt.LeftButton, pos=widget.rect().center())
+        self.process_events(100)
+        return {"clicked": selector, "class": type(widget).__name__}
+
+    def type_text(self, selector: str, text: str) -> dict:
+        """Type text into a widget as real input events (debounce included).
+
+        Latin text goes through QTest.keyClicks, i.e. real key events.
+        Non-Latin text (Persian, Arabic, ...) cannot go that way:
+        QTest.keyClicks aborts the process on characters it cannot map
+        to a Qt key (reproduced 2026-12-03: typing "ریاضی" killed the
+        test run). Those characters go through QInputMethodEvent instead
+        — the same path a real input method uses for non-Latin scripts —
+        so the widget still receives the text as input events and
+        textChanged still fires.
+        """
+        from PySide6.QtTest import QTest
+
+        widget = self.find(selector)
+        widget.setFocus()
+        if text.isascii():
+            QTest.keyClicks(widget, text)
+        else:
+            from PySide6.QtCore import QCoreApplication
+            from PySide6.QtGui import QInputMethodEvent
+
+            event = QInputMethodEvent()
+            event.setCommitString(text)
+            QCoreApplication.sendEvent(widget, event)
+        self.process_events(300)  # let the 200 ms search debounce settle
+        return {"typed": text, "selector": selector, "current_text": _widget_text(widget)}
+
+    def select_combo(self, selector: str, text: str) -> dict:
+        """Pick a combo-box option by its visible text."""
+        from PySide6.QtWidgets import QComboBox
+
+        widget = self.find(selector)
+        if not isinstance(widget, QComboBox):
+            raise ValueError(f"Selector {selector!r} is not a combo box")
+        index = widget.findText(text)
+        if index < 0:
+            raise ValueError(f"Option {text!r} not in combo box {selector!r}")
+        widget.setCurrentIndex(index)
+        self.process_events(100)
+        return {"selected": text, "selector": selector, "current_text": widget.currentText()}
+
+    def press_key(self, selector: str, key_name: str) -> dict:
+        """Press one key on a widget.
+
+        Qt key name, e.g. Return, Escape, Delete — the ``Key_`` prefix
+        is optional (``Key_Escape`` works too).
+        """
+        from PySide6.QtTest import QTest
+
+        widget = self.find(selector)
+        key = getattr(Qt, key_name, None)
+        if key is None and not key_name.startswith("Key_"):
+            key = getattr(Qt, "Key_" + key_name, None)
+        if key is None:
+            raise ValueError(f"Unknown key: {key_name!r}")
+        QTest.keyClick(widget, key)
+        self.process_events(100)
+        return {"pressed": key_name, "selector": selector}
+
     def close(self):
         """Close window and teardown."""
         self.window.close()
         self.process_events(50)
         self.sandbox.cleanup()
+
+
+# --- Agent inspection -------------------------------------------------------
+# An AI agent driving the app needs three things: see the UI (widget tree),
+# point at one widget (selectors), and read the app state (search, filters,
+# rows, selection, view mode). All of it is plain data — no network, no
+# side effects beyond the reads themselves.
+
+MAX_TREE_NODES = 5000
+
+
+def _widget_text(widget) -> str:
+    """Best-effort visible text of a widget ("" when it has none)."""
+    text = getattr(widget, "text", None)
+    if callable(text):
+        try:
+            return str(text())
+        except Exception:
+            return ""
+    return ""
+
+
+def _widget_value(widget) -> dict:
+    """Best-effort state value: checked / current text / numeric value."""
+    from PySide6.QtWidgets import (
+        QAbstractButton, QComboBox, QDoubleSpinBox, QSlider, QSpinBox, QTableWidget,
+    )
+    try:
+        if isinstance(widget, QAbstractButton):
+            return {"checked": widget.isChecked()}
+        if isinstance(widget, QComboBox):
+            return {"current_text": widget.currentText(), "current_index": widget.currentIndex()}
+        if isinstance(widget, (QSpinBox, QDoubleSpinBox, QSlider)):
+            return {"value": widget.value()}
+        if isinstance(widget, QTableWidget):
+            return {"row_count": widget.rowCount(), "column_count": widget.columnCount()}
+    except Exception:
+        return {}
+    return {}
+
+
+def dump_widget_tree(widget, max_depth: int = 12, _budget: list | None = None) -> dict:
+    """Recursive, JSON-safe snapshot of a widget subtree.
+
+    Each node carries the widget's class, objectName, visible text, state
+    value, geometry, visibility and enabled flag, plus its children. The
+    node budget stops a huge window (e.g. a card grid with hundreds of
+    cards) from exploding the output: nodes past the budget are dropped
+    and the node is marked truncated.
+    """
+    from PySide6.QtWidgets import QWidget
+
+    if _budget is None:
+        _budget = [MAX_TREE_NODES]
+    geometry = widget.geometry()
+    node = {
+        "class": type(widget).__name__,
+        "object_name": widget.objectName(),
+        "text": _widget_text(widget),
+        "value": _widget_value(widget),
+        "geometry": {"x": geometry.x(), "y": geometry.y(),
+                     "width": geometry.width(), "height": geometry.height()},
+        "visible": widget.isVisible(),
+        "enabled": widget.isEnabled(),
+        "children": [],
+    }
+    if max_depth <= 0 or _budget[0] <= 0:
+        node["truncated"] = True
+        return node
+    _budget[0] -= 1
+    for child in widget.findChildren(QWidget, options=Qt.FindDirectChildrenOnly):
+        if _budget[0] <= 0:
+            node["truncated"] = True
+            break
+        node["children"].append(dump_widget_tree(child, max_depth - 1, _budget))
+    return node
+
+
+def find_widget(root, selector: str):
+    """Resolve a selector to one widget, or None when nothing matches.
+
+    Selector forms:
+      #objectName   Qt objectName (recursive); falls back to an attribute
+                    of the main window, so #search_box finds the search
+                    box even though its objectName is "SearchField".
+      main.attr     attribute of the main window (e.g. main.search_box).
+      text=<exact>  first widget whose text() equals <exact>.
+      ClassName     first widget of that Qt class (e.g. QLineEdit).
+    """
+    from PySide6.QtWidgets import QWidget
+
+    if not selector:
+        return None
+    if selector.startswith("#"):
+        name = selector[1:]
+        found = root.findChild(QWidget, name)
+        if found is not None:
+            return found
+        attr = getattr(root, name, None)
+        return attr if isinstance(attr, QWidget) else None
+    if selector.startswith("main."):
+        attr = getattr(root, selector[5:], None)
+        return attr if isinstance(attr, QWidget) else None
+    candidates = [root] + root.findChildren(QWidget)
+    if selector.startswith("text="):
+        wanted = selector[5:]
+        for widget in candidates:
+            if _widget_text(widget) == wanted:
+                return widget
+        return None
+    for widget in candidates:
+        if type(widget).__name__ == selector:
+            return widget
+    return None
+
+
+# --- Agent protocol ---------------------------------------------------------
+# One persistent app instance driven over stdin/stdout: the agent sends one
+# JSON object per line and gets one JSON object back per line. No network
+# port, no extra process per command — the window stays alive between
+# commands, so a multi-step check (search, then click a row, then read the
+# state) is fast. Errors never kill the loop; they come back as
+# {"ok": false, "error": ...} and the next line is read as usual.
+
+
+def _run_agent_command(driver, req: dict):
+    """Run one protocol command and return its JSON-safe result."""
+    cmd = req.get("cmd")
+    if cmd == "ping":
+        return {"pong": True}
+    if cmd == "tree":
+        return driver.dump_tree(req.get("selector"), req.get("max_depth", 12))
+    if cmd == "find":
+        if not req.get("selector"):
+            raise ValueError("find needs 'selector'")
+        return dump_widget_tree(driver.find(req["selector"]),
+                                max_depth=req.get("max_depth", 1))
+    if cmd == "state":
+        return driver.get_state()
+    if cmd == "search":
+        if "text" not in req:
+            raise ValueError("search needs 'text'")
+        return driver.search(req["text"])
+    if cmd == "filter":
+        return driver.set_filter(req.get("subject"), req.get("kind"), req.get("year"))
+    if cmd == "rows":
+        return driver.get_table_rows()
+    if cmd == "status":
+        return driver.get_status_info()
+    if cmd == "screenshot":
+        if not req.get("out"):
+            raise ValueError("screenshot needs 'out'")
+        return {"screenshot": str(driver.screenshot(req["out"], req.get("selector")))}
+    if cmd == "click":
+        if not req.get("selector"):
+            raise ValueError("click needs 'selector'")
+        return driver.click(req["selector"])
+    if cmd == "type":
+        if not req.get("selector") or "text" not in req:
+            raise ValueError("type needs 'selector' and 'text'")
+        return driver.type_text(req["selector"], req["text"])
+    if cmd == "select":
+        if not req.get("selector") or "text" not in req:
+            raise ValueError("select needs 'selector' and 'text'")
+        return driver.select_combo(req["selector"], req["text"])
+    if cmd == "key":
+        if not req.get("selector") or "text" not in req:
+            raise ValueError("key needs 'selector' and 'text' (a Qt key name)")
+        return driver.press_key(req["selector"], req["text"])
+    if cmd == "select_row":
+        if "row" not in req:
+            raise ValueError("select_row needs 'row'")
+        driver.select_row(req["row"])
+        return driver.get_state()
+    if cmd == "quit":
+        return {"bye": True}
+    raise ValueError(f"Unknown command: {cmd!r}")
+
+
+def run_agent_loop(driver, stdin=None, stdout=None) -> None:
+    """Serve JSON-lines commands until 'quit' or end of input."""
+    import sys
+
+    inp = stdin if stdin is not None else sys.stdin
+    out = stdout if stdout is not None else sys.stdout
+
+    def emit(payload):
+        out.write(json.dumps(payload, ensure_ascii=False) + "\n")
+        out.flush()
+
+    for line in inp:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            req = json.loads(line)
+        except json.JSONDecodeError as exc:
+            emit({"ok": False, "error": f"invalid JSON: {exc}"})
+            continue
+        if not isinstance(req, dict):
+            emit({"ok": False, "error": "each line must be a JSON object"})
+            continue
+        cmd = req.get("cmd")
+        try:
+            result = _run_agent_command(driver, req)
+        except Exception as exc:
+            emit({"ok": False, "cmd": cmd, "error": str(exc)})
+            continue
+        emit({"ok": True, "cmd": cmd, "result": result})
+        if cmd == "quit":
+            break
 
 
 def run_smoke_test(out_dir: Path | None = None) -> dict:
@@ -387,12 +728,23 @@ def run_smoke_test(out_dir: Path | None = None) -> dict:
 
 def main():
     parser = argparse.ArgumentParser(description="DarsPack App Control & Test Harness")
-    parser.add_argument("command", choices=["smoke", "screenshot", "search", "test-server", "serve"],
+    parser.add_argument("command", choices=["smoke", "screenshot", "search", "test-server", "serve",
+                                             "tree", "find", "state",
+                                             "click", "type", "select", "key", "select-row", "shot",
+                                             "agent"],
                         help="Action to perform")
     parser.add_argument("--query", type=str, default="", help="Query for search command")
     parser.add_argument("--out-dir", type=str, default="eval/screenshots", help="Directory for screenshots")
     parser.add_argument("--port", type=int, default=0, help="Port for server (0 = auto-assign)")
     parser.add_argument("--headed", action="store_true", help="Run with onscreen window display")
+    parser.add_argument("--selector", type=str, default=None,
+                        help="Widget selector for tree/find/click/type/select/key/shot "
+                             "(#objectName, main.attr, text=<exact>, ClassName)")
+    parser.add_argument("--max-depth", type=int, default=12, help="Max depth for the tree command")
+    parser.add_argument("--text", type=str, default=None,
+                        help="Text for type/select, or Qt key name for key")
+    parser.add_argument("--row", type=int, default=None, help="Row index for select-row")
+    parser.add_argument("--out", type=str, default=None, help="Output file for shot")
 
     args = parser.parse_args()
 
@@ -454,6 +806,98 @@ def main():
         except KeyboardInterrupt:
             server.stop()
             sandbox.cleanup()
+
+    elif args.command == "tree":
+        driver = AppDriver()
+        try:
+            print(json.dumps(driver.dump_tree(args.selector, args.max_depth),
+                             indent=2, ensure_ascii=False))
+        finally:
+            driver.close()
+
+    elif args.command == "find":
+        if not args.selector:
+            parser.error("find needs --selector")
+        driver = AppDriver()
+        try:
+            widget = driver.find(args.selector)
+            print(json.dumps(dump_widget_tree(widget, max_depth=1),
+                             indent=2, ensure_ascii=False))
+        finally:
+            driver.close()
+
+    elif args.command == "state":
+        driver = AppDriver()
+        try:
+            print(json.dumps(driver.get_state(), indent=2, ensure_ascii=False))
+        finally:
+            driver.close()
+
+    elif args.command == "click":
+        if not args.selector:
+            parser.error("click needs --selector")
+        driver = AppDriver()
+        try:
+            print(json.dumps(driver.click(args.selector), indent=2, ensure_ascii=False))
+        finally:
+            driver.close()
+
+    elif args.command == "type":
+        if not args.selector or args.text is None:
+            parser.error("type needs --selector and --text")
+        driver = AppDriver()
+        try:
+            print(json.dumps(driver.type_text(args.selector, args.text),
+                             indent=2, ensure_ascii=False))
+        finally:
+            driver.close()
+
+    elif args.command == "select":
+        if not args.selector or args.text is None:
+            parser.error("select needs --selector and --text")
+        driver = AppDriver()
+        try:
+            print(json.dumps(driver.select_combo(args.selector, args.text),
+                             indent=2, ensure_ascii=False))
+        finally:
+            driver.close()
+
+    elif args.command == "key":
+        if not args.selector or args.text is None:
+            parser.error("key needs --selector and --text (a Qt key name)")
+        driver = AppDriver()
+        try:
+            print(json.dumps(driver.press_key(args.selector, args.text),
+                             indent=2, ensure_ascii=False))
+        finally:
+            driver.close()
+
+    elif args.command == "select-row":
+        if args.row is None:
+            parser.error("select-row needs --row")
+        driver = AppDriver()
+        try:
+            driver.select_row(args.row)
+            print(json.dumps(driver.get_state(), indent=2, ensure_ascii=False))
+        finally:
+            driver.close()
+
+    elif args.command == "shot":
+        if not args.out:
+            parser.error("shot needs --out")
+        driver = AppDriver()
+        try:
+            path = driver.screenshot(args.out, args.selector)
+            print(json.dumps({"screenshot": str(path)}, indent=2, ensure_ascii=False))
+        finally:
+            driver.close()
+
+    elif args.command == "agent":
+        driver = AppDriver()
+        try:
+            run_agent_loop(driver)
+        finally:
+            driver.close()
 
 
 if __name__ == "__main__":
