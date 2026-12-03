@@ -1809,6 +1809,43 @@ def apply_theme(app, name: str) -> None:
     PALETTE.update(pal)
     apply_palette(app, palette=dict(pal))
     app.setStyleSheet(qss)
+    # The native frame is not part of the stylesheet: every window that is
+    # already open (the Settings dialog previews themes live) is repainted
+    # in the new colours here.
+    for widget in app.topLevelWidgets():
+        if widget.isVisible() and _has_native_frame(widget):
+            apply_window_frame(widget)
+
+
+def _has_native_frame(widget) -> bool:
+    """Whether a top-level widget owns a title bar worth theming."""
+    if not widget.isWindow():
+        return False
+    flags = widget.windowFlags()
+    for popup_flag in (Qt.WindowType.Popup, Qt.WindowType.ToolTip,
+                       Qt.WindowType.SplashScreen):
+        if flags & popup_flag:
+            return False
+    return True
+
+
+def apply_window_frame(window) -> bool:
+    """Match a top-level window's native frame to the active theme.
+
+    Every dialog calls this when it is built (polish_dialog), so a light
+    theme never leaves a black title bar on a dialog just because only
+    the main window knew about the theme.
+    """
+    if sys.platform != "win32":
+        return False
+    from . import fluent_win32
+    return fluent_win32.set_titlebar_theme(
+        window,
+        dark=theme_is_dark(_active_theme),
+        background=PALETTE["bg"],
+        text=PALETTE["text"],
+        border=PALETTE["border_soft"],
+    )
 
 
 def apply_palette(app, palette: dict | None = None) -> None:

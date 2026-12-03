@@ -59,6 +59,10 @@ def polish_dialog(dialog, min_width: int | None = None) -> None:
         layout.setSpacing(10)
     if min_width:
         dialog.setMinimumWidth(min_width)
+    # The native title bar is painted by Windows, not by the stylesheet:
+    # without this a dialog keeps the OS frame and shows a black title bar
+    # in the light theme (the main window already did this for itself).
+    theme.apply_window_frame(dialog)
 
 
 def _wrap_table_widget(widget: QWidget, height: int = 28) -> QWidget:

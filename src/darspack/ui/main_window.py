@@ -1316,12 +1316,18 @@ class MainWindow(QMainWindow):
         """Apply native Windows 11 Immersive Dark Mode and Mica backdrop.
 
         dark=False flips the titlebar to the light look (پوسته‌ی روشن);
-        the theme switch calls this again so the change is live."""
-        if dark and getattr(self, "_dark_titlebar", False):
-            return
+        the theme switch calls this again so the change is live. The
+        caption is painted in the theme's own colours, so the frame never
+        disagrees with the window below it (see theme.apply_window_frame,
+        which does the same for every dialog)."""
         from . import fluent_win32
-        if fluent_win32.apply_fluent_window_effects(self, dark=dark):
-            self._dark_titlebar = dark
+        fluent_win32.apply_fluent_window_effects(
+            self,
+            dark=dark,
+            background=theme.PALETTE["bg"],
+            text=theme.PALETTE["text"],
+            border=theme.PALETTE["border_soft"],
+        )
 
     def eventFilter(self, obj, event) -> bool:
         if (event.type() == QEvent.MouseButtonPress

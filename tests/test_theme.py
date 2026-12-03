@@ -638,3 +638,19 @@ def test_combo_popup_fades_in_from_a_painted_frame(qapp):
     fader.eventFilter(container, QEvent(QEvent.Type.Hide))
     assert container.windowOpacity() == 1.0      # next open is not stuck at 0
 
+
+def test_every_dialog_paints_its_native_title_bar(qapp, monkeypatch):
+    """Only the main window used to follow the theme, so dialogs kept the
+    OS frame — a black title bar on a light-theme dialog. polish_dialog is
+    the one place every dialog goes through, so the frame is themed there."""
+    from PySide6.QtWidgets import QDialog
+
+    from darspack.ui import dialogs
+
+    themed = []
+    monkeypatch.setattr(theme, "apply_window_frame",
+                        lambda window: themed.append(window) or True)
+    dialog = QDialog()
+    dialogs.polish_dialog(dialog, 420)
+    assert themed == [dialog]
+
