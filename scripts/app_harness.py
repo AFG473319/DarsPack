@@ -453,6 +453,103 @@ def find_widget(root, selector: str):
     return None
 
 
+# --- Agent protocol ---------------------------------------------------------
+# One persistent app instance driven over stdin/stdout: the agent sends one
+# JSON object per line and gets one JSON object back per line. No network
+# port, no extra process per command — the window stays alive between
+# commands, so a multi-step check (search, then click a row, then read the
+# state) is fast. Errors never kill the loop; they come back as
+# {"ok": false, "error": ...} and the next line is read as usual.
+
+
+def _run_agent_command(driver, req: dict):
+    """Run one protocol command and return its JSON-safe result."""
+    cmd = req.get("cmd")
+    if cmd == "ping":
+        return {"pong": True}
+    if cmd == "tree":
+        return driver.dump_tree(req.get("selector"), req.get("max_depth", 12))
+    if cmd == "find":
+        if not req.get("selector"):
+            raise ValueError("find needs 'selector'")
+        return dump_widget_tree(driver.find(req["selector"]),
+                                max_depth=req.get("max_depth", 1))
+    if cmd == "state":
+        return driver.get_state()
+    if cmd == "search":
+        if "text" not in req:
+            raise ValueError("search needs 'text'")
+        return driver.search(req["text"])
+    if cmd == "filter":
+        return driver.set_filter(req.get("subject"), req.get("kind"), req.get("year"))
+    if cmd == "rows":
+        return driver.get_table_rows()
+    if cmd == "status":
+        return driver.get_status_info()
+    if cmd == "screenshot":
+        if not req.get("out"):
+            raise ValueError("screenshot needs 'out'")
+        return {"screenshot": str(driver.screenshot(req["out"], req.get("selector")))}
+    if cmd == "click":
+        if not req.get("selector"):
+            raise ValueError("click needs 'selector'")
+        return driver.click(req["selector"])
+    if cmd == "type":
+        if not req.get("selector") or "text" not in req:
+            raise ValueError("type needs 'selector' and 'text'")
+        return driver.type_text(req["selector"], req["text"])
+    if cmd == "select":
+        if not req.get("selector") or "text" not in req:
+            raise ValueError("select needs 'selector' and 'text'")
+        return driver.select_combo(req["selector"], req["text"])
+    if cmd == "key":
+        if not req.get("selector") or "text" not in req:
+            raise ValueError("key needs 'selector' and 'text' (a Qt key name)")
+        return driver.press_key(req["selector"], req["text"])
+    if cmd == "select_row":
+        if "row" not in req:
+            raise ValueError("select_row needs 'row'")
+        driver.select_row(req["row"])
+        return driver.get_state()
+    if cmd == "quit":
+        return {"bye": True}
+    raise ValueError(f"Unknown command: {cmd!r}")
+
+
+def run_agent_loop(driver, stdin=None, stdout=None) -> None:
+    """Serve JSON-lines commands until 'quit' or end of input."""
+    import sys
+
+    inp = stdin if stdin is not None else sys.stdin
+    out = stdout if stdout is not None else sys.stdout
+
+    def emit(payload):
+        out.write(json.dumps(payload, ensure_ascii=False) + "\n")
+        out.flush()
+
+    for line in inp:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            req = json.loads(line)
+        except json.JSONDecodeError as exc:
+            emit({"ok": False, "error": f"invalid JSON: {exc}"})
+            continue
+        if not isinstance(req, dict):
+            emit({"ok": False, "error": "each line must be a JSON object"})
+            continue
+        cmd = req.get("cmd")
+        try:
+            result = _run_agent_command(driver, req)
+        except Exception as exc:
+            emit({"ok": False, "cmd": cmd, "error": str(exc)})
+            continue
+        emit({"ok": True, "cmd": cmd, "result": result})
+        if cmd == "quit":
+            break
+
+
 def run_smoke_test(out_dir: Path | None = None) -> dict:
     """Runs a complete test of the Desktop UI, Dialogs, and Web Server."""
     out_dir = out_dir or (REPO_ROOT / "eval" / "screenshots")
@@ -609,7 +706,8 @@ def main():
     parser = argparse.ArgumentParser(description="DarsPack App Control & Test Harness")
     parser.add_argument("command", choices=["smoke", "screenshot", "search", "test-server", "serve",
                                              "tree", "find", "state",
-                                             "click", "type", "select", "key", "select-row", "shot"],
+                                             "click", "type", "select", "key", "select-row", "shot",
+                                             "agent"],
                         help="Action to perform")
     parser.add_argument("--query", type=str, default="", help="Query for search command")
     parser.add_argument("--out-dir", type=str, default="eval/screenshots", help="Directory for screenshots")
@@ -767,6 +865,13 @@ def main():
         try:
             path = driver.screenshot(args.out, args.selector)
             print(json.dumps({"screenshot": str(path)}, indent=2, ensure_ascii=False))
+        finally:
+            driver.close()
+
+    elif args.command == "agent":
+        driver = AppDriver()
+        try:
+            run_agent_loop(driver)
         finally:
             driver.close()
 

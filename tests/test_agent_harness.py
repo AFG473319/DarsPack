@@ -175,3 +175,75 @@ def test_widget_screenshot(driver, tmp_path):
     assert path.exists()
     assert path.stat().st_size > 0
 
+
+# --- Agent protocol ---------------------------------------------------------
+
+
+def test_agent_loop_over_stringio(driver):
+    import io
+    import json
+
+    lines = [
+        {"cmd": "ping"},
+        {"cmd": "state"},
+        {"cmd": "search", "text": "ریاضی"},
+        {"cmd": "tree", "selector": "main.search_box"},
+        {"cmd": "click", "selector": "main.btn_view_cards"},
+        {"cmd": "state"},
+        {"cmd": "quit"},
+    ]
+    stdin = io.StringIO("\n".join(json.dumps(line, ensure_ascii=False) for line in lines))
+    stdout = io.StringIO()
+    HARNESS.run_agent_loop(driver, stdin=stdin, stdout=stdout)
+    replies = [json.loads(line) for line in stdout.getvalue().splitlines()]
+    assert [r["ok"] for r in replies] == [True] * 7
+    assert replies[0]["result"] == {"pong": True}
+    assert len(replies[1]["result"]["rows"]) == 8
+    assert len(replies[2]["result"]) == 3
+    assert replies[3]["result"]["class"] == "QLineEdit"
+    assert replies[5]["result"]["view_mode"] == "cards"
+    assert replies[6]["result"] == {"bye": True}
+    # leave the driver clean: table view, no search text
+    driver.click("main.btn_view_table")
+    driver.search("")
+
+
+def test_agent_loop_bad_input_keeps_going(driver):
+    import io
+    import json
+
+    stdin = io.StringIO('not json\n{"cmd": "nope"}\n{"cmd": "search"}\n{"cmd": "ping"}\n{"cmd": "quit"}\n')
+    stdout = io.StringIO()
+    HARNESS.run_agent_loop(driver, stdin=stdin, stdout=stdout)
+    replies = [json.loads(line) for line in stdout.getvalue().splitlines()]
+    assert len(replies) == 5
+    assert replies[0]["ok"] is False
+    assert replies[1]["ok"] is False
+    assert replies[2]["ok"] is False
+    assert replies[3] == {"ok": True, "cmd": "ping", "result": {"pong": True}}
+    assert replies[4]["result"] == {"bye": True}
+
+
+def test_agent_cli_subprocess(tmp_path):
+    import json
+    import os
+    import subprocess
+    import sys
+
+    env = dict(os.environ)
+    env["QT_QPA_PLATFORM"] = "offscreen"
+    commands = "\n".join(json.dumps(c) for c in [
+        {"cmd": "ping"},
+        {"cmd": "state"},
+        {"cmd": "quit"},
+    ]) + "\n"
+    proc = subprocess.run(
+        [sys.executable, str(HARNESS_PATH), "agent"],
+        input=commands, capture_output=True, text=True,
+        cwd=HARNESS_PATH.parent.parent, env=env, timeout=180)
+    assert proc.returncode == 0, proc.stderr
+    replies = [json.loads(line) for line in proc.stdout.splitlines() if line.strip()]
+    assert replies[0]["result"] == {"pong": True}
+    assert len(replies[1]["result"]["rows"]) == 8
+    assert replies[2]["result"] == {"bye": True}
+
