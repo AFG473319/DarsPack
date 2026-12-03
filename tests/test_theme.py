@@ -594,3 +594,108 @@ def test_icon_disabled_mode_returns_a_dimmed_pixmap(qapp):
     disabled = icon.pixmap(24, 24, QIcon.Mode.Disabled)
     assert not disabled.isNull()
     assert disabled.toImage() != normal.toImage()
+
+def test_combo_popup_paints_its_own_panel(qapp):
+    """The dropdown window fills its whole area by itself.
+
+    The popup is translucent so its corners can be round; a transparent
+    container leaves everything the item view has not repainted yet
+    showing the desktop, which is the black box that used to flash behind
+    a filter dropdown while it opened.
+    """
+    import re
+
+    qss = theme.build_qss()
+    container = re.search(r"QComboBoxPrivateContainer\s*\{([^}]*)\}", qss)
+    assert container is not None, "the popup container lost its QSS rule"
+    body = container.group(1)
+    assert "transparent" not in body
+    assert theme.PALETTE["surface_2"] in body
+    # the container draws the panel border; the list must not double it
+    view = re.search(r"QComboBox QAbstractItemView\s*\{([^}]*)\}", qss)
+    assert view is not None
+    assert "border: none" in view.group(1)
+
+
+def test_combo_popup_fades_in_from_a_painted_frame(qapp):
+    """The reveal is a fade of an already-painted panel, never a row-by-row
+    paint, and a popup that closes early is not left invisible."""
+    from PySide6.QtCore import QEvent
+    from PySide6.QtWidgets import QComboBox
+
+    combo = QComboBox()
+    container = combo.view().parentWidget()
+    faders = [child for child in container.children()
+              if isinstance(child, theme._ComboPopupFader)]
+    assert len(faders) == 1
+    theme.setup_combobox(combo)                  # re-run: no second fader
+    assert len([child for child in container.children()
+                if isinstance(child, theme._ComboPopupFader)]) == 1
+
+    fader = faders[0]
+    fader.eventFilter(container, QEvent(QEvent.Type.Show))
+    assert container.windowOpacity() == 0.0      # the first frame is the fade
+    fader.eventFilter(container, QEvent(QEvent.Type.Hide))
+    assert container.windowOpacity() == 1.0      # next open is not stuck at 0
+
+
+def test_every_dialog_paints_its_native_title_bar(qapp, monkeypatch):
+    """Only the main window used to follow the theme, so dialogs kept the
+    OS frame — a black title bar on a light-theme dialog. polish_dialog is
+    the one place every dialog goes through, so the frame is themed there."""
+    from PySide6.QtWidgets import QDialog
+
+    from darspack.ui import dialogs
+
+    themed = []
+    monkeypatch.setattr(theme, "apply_window_frame",
+                        lambda window: themed.append(window) or True)
+    dialog = QDialog()
+    dialogs.polish_dialog(dialog, 420)
+    assert themed == [dialog]
+
+
+def test_only_real_windows_have_a_native_frame(qapp):
+    """Dialogs and the main window do; popups and menus do not.
+
+    Qt's window types are masks that all carry the Window bit, so a naive
+    `flags & Qt.WindowType.Popup` is true for a QDialog as well (Dialog is
+    0x3, Popup is 0x9) — which silently exempted every dialog from the
+    theme."""
+    from PySide6.QtWidgets import QDialog, QMenu, QWidget
+
+    dialog = QDialog()
+    assert theme._has_native_frame(dialog) is True
+    assert theme._has_native_frame(QMenu()) is False
+    assert theme._has_native_frame(QWidget(dialog)) is False    # a child
+
+
+def test_windows_that_appear_later_are_themed_too(qapp, monkeypatch):
+    """Qt's own windows (QMessageBox, file dialogs) never go through
+    polish_dialog, so the application filter has to catch them."""
+    from PySide6.QtWidgets import QDialog
+
+    themed = []
+    monkeypatch.setattr(theme, "apply_window_frame",
+                        lambda window: themed.append(window) or True)
+    theme.apply_theme(qapp, "light")          # installs the frame styler
+    try:
+        assert isinstance(qapp._dp_frame_styler, theme._WindowFrameStyler)
+        dialog = QDialog()
+        dialog.show()
+        qapp.processEvents()
+        assert dialog in themed
+        dialog.close()
+    finally:
+        theme.apply_theme(qapp, "dark")
+
+
+def test_window_frame_styler_is_installed_once(qapp):
+    theme.apply_theme(qapp, "light")
+    try:
+        styler = qapp._dp_frame_styler
+        theme.apply_theme(qapp, "green")
+        assert qapp._dp_frame_styler is styler
+    finally:
+        theme.apply_theme(qapp, "dark")
+

@@ -15,11 +15,13 @@ import re
 import sys
 from string import Template
 
-from PySide6.QtCore import QEvent, QObject, QRect, QRectF, Qt
+from PySide6.QtCore import (
+    QEasingCurve, QEvent, QObject, QPropertyAnimation, QRect, QRectF, Qt,
+)
 from PySide6.QtGui import (
     QColor, QFontDatabase, QFontMetrics, QPainter, QPainterPath, QPalette, QPen,
 )
-from PySide6.QtWidgets import QApplication, QComboBox, QMenu
+from PySide6.QtWidgets import QApplication, QComboBox, QMenu, QWidget
 
 from .. import asset_path
 
@@ -1234,8 +1236,14 @@ QLineEdit:disabled, QComboBox:disabled, QSpinBox:disabled {
 QComboBox {
     combobox-popup: 0;
 }
+/* The popup window itself paints the panel, not just the list inside it:
+   a translucent container that leaves its own area unpainted shows the
+   desktop (black on a dark desktop) until the item view repaints, which
+   is the black box that used to flash while the dropdown opened. */
 QComboBoxPrivateContainer {
-    background: transparent;
+    background: $surface_2;
+    border: 1px solid $border;
+    border-radius: $radius;
 }
 QComboBox::drop-down {
     subcontrol-origin: padding;
@@ -1251,7 +1259,7 @@ QComboBox::down-arrow {
 QComboBox[emptyList="true"]::down-arrow { image: none; width: 0; height: 0; }
 QComboBox[emptyList="true"]::drop-down { width: 4px; }
 QComboBox QAbstractItemView {
-    background: $surface_2; border: 1px solid $border;
+    background: $surface_2; border: none;
     border-radius: $radius; padding: 4px; outline: 0;
     selection-background-color: $primary; selection-color: $text_on_primary;
 }
@@ -1801,6 +1809,69 @@ def apply_theme(app, name: str) -> None:
     PALETTE.update(pal)
     apply_palette(app, palette=dict(pal))
     app.setStyleSheet(qss)
+    # The native frame is not part of the stylesheet: every window that is
+    # already open (the Settings dialog previews themes live) is repainted
+    # in the new colours here.
+    for widget in app.topLevelWidgets():
+        if widget.isVisible() and _has_native_frame(widget):
+            apply_window_frame(widget)
+    _install_window_frame_styler(app)
+
+
+class _WindowFrameStyler(QObject):
+    """Theme a window's native frame the moment it appears.
+
+    polish_dialog covers the dialogs this app builds; this catches the
+    ones it does not build itself — QMessageBox, QFileDialog, anything Qt
+    creates on its own — so no window can keep the OS frame while the
+    rest of the app is in another theme.
+    """
+
+    def eventFilter(self, obj, event) -> bool:
+        if event.type() == QEvent.Type.Show and isinstance(obj, QWidget):
+            if _has_native_frame(obj):
+                apply_window_frame(obj)
+        return False
+
+
+def _install_window_frame_styler(app) -> None:
+    """Install the frame styler once per application."""
+    if getattr(app, "_dp_frame_styler", None) is not None:
+        return
+    styler = _WindowFrameStyler(app)
+    app.installEventFilter(styler)
+    app._dp_frame_styler = styler      # keep it alive for the whole run
+
+
+def _has_native_frame(widget) -> bool:
+    """Whether a top-level widget owns a title bar worth theming."""
+    if not widget.isWindow():
+        return False
+    # Compare the type bits only: Qt's window types are masks that all
+    # carry the Window bit, so `flags & Qt.WindowType.Popup` is also true
+    # for a plain QDialog (Dialog is 0x3, Popup is 0x9 — both have 0x1).
+    window_type = widget.windowFlags() & Qt.WindowType.WindowType_Mask
+    return window_type not in (Qt.WindowType.Popup, Qt.WindowType.ToolTip,
+                               Qt.WindowType.SplashScreen)
+
+
+def apply_window_frame(window) -> bool:
+    """Match a top-level window's native frame to the active theme.
+
+    Every dialog calls this when it is built (polish_dialog), so a light
+    theme never leaves a black title bar on a dialog just because only
+    the main window knew about the theme.
+    """
+    if sys.platform != "win32":
+        return False
+    from . import fluent_win32
+    return fluent_win32.set_titlebar_theme(
+        window,
+        dark=theme_is_dark(_active_theme),
+        background=PALETTE["bg"],
+        text=PALETTE["text"],
+        border=PALETTE["border_soft"],
+    )
 
 
 def apply_palette(app, palette: dict | None = None) -> None:
@@ -1814,18 +1885,80 @@ def apply_palette(app, palette: dict | None = None) -> None:
     app.setPalette(pal)
 
 
+class _ComboPopupFader(QObject):
+    """Reveal a dropdown with a short fade instead of Qt's row-by-row one.
+
+    Qt's built-in combo reveal grows the popup while the item view paints
+    its rows one at a time. The popup window is translucent, so the rows
+    that have not been painted yet show the desktop — the black box that
+    flashes while a filter dropdown opens on Windows. The native reveal is
+    switched off (see _disable_native_combo_animation) and replaced by a
+    window-opacity fade that starts from an already-painted panel, so the
+    first frame the user sees is the finished surface, only faded in.
+    """
+
+    DURATION_MS = 110
+
+    def __init__(self, container) -> None:
+        super().__init__(container)
+        self._anim = QPropertyAnimation(container, b"windowOpacity", self)
+        self._anim.setDuration(self.DURATION_MS)
+        self._anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+        self._anim.setStartValue(0.0)
+        self._anim.setEndValue(1.0)
+
+    def eventFilter(self, obj, event) -> bool:
+        etype = event.type()
+        if etype == QEvent.Type.Show:
+            # Show is delivered before the native window is mapped, so the
+            # very first frame is already transparent: no flash of a
+            # full-opacity panel.
+            self._anim.stop()
+            obj.setWindowOpacity(0.0)
+            self._anim.start()
+        elif etype in (QEvent.Type.Hide, QEvent.Type.Close):
+            # Leave the container opaque again for the next open, even if
+            # the animation never ran to the end (fast open/close).
+            self._anim.stop()
+            obj.setWindowOpacity(1.0)
+        return False
+
+
+def _disable_native_combo_animation() -> None:
+    """Turn off Qt's own combo reveal, once, for the whole application.
+
+    It is the animation that paints the popup row by row; the fader in
+    setup_combobox takes over the reveal from an opaque first frame.
+    """
+    app = QApplication.instance()
+    if app is None or getattr(app, "_dp_combo_reveal_off", False):
+        return
+    effect = getattr(getattr(Qt, "UIEffect", None), "UI_AnimateCombo", None)
+    if effect is not None:
+        app.setEffectEnabled(effect, False)
+    app._dp_combo_reveal_off = True
+
+
 def setup_combobox(combo: QComboBox) -> None:
-    """Ensure the combobox popup container is translucent and frameless,
-    preventing any un-rounded rectangular background artifact from showing
-    behind the rounded dropdown menu."""
+    """Make the dropdown a rounded, translucent panel that opens cleanly.
+
+    The container keeps WA_TranslucentBackground so the rounded corners
+    are really cut out (the QSS paints the panel on the container, see
+    QComboBoxPrivateContainer), and a fader replaces Qt's native reveal.
+    """
     container = combo.view().parentWidget()
-    if container is not None:
-        container.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
-        container.setWindowFlags(
-            Qt.WindowType.Popup
-            | Qt.WindowType.FramelessWindowHint
-            | Qt.WindowType.NoDropShadowWindowHint
-        )
+    if container is None:
+        return
+    container.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+    container.setWindowFlags(
+        Qt.WindowType.Popup
+        | Qt.WindowType.FramelessWindowHint
+        | Qt.WindowType.NoDropShadowWindowHint
+    )
+    _disable_native_combo_animation()
+    if container.property("_dp_faded_popup") is None:
+        container.setProperty("_dp_faded_popup", True)
+        container.installEventFilter(_ComboPopupFader(container))
 
 
 _orig_combo_init = QComboBox.__init__
