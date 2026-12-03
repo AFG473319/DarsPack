@@ -594,3 +594,47 @@ def test_icon_disabled_mode_returns_a_dimmed_pixmap(qapp):
     disabled = icon.pixmap(24, 24, QIcon.Mode.Disabled)
     assert not disabled.isNull()
     assert disabled.toImage() != normal.toImage()
+
+def test_combo_popup_paints_its_own_panel(qapp):
+    """The dropdown window fills its whole area by itself.
+
+    The popup is translucent so its corners can be round; a transparent
+    container leaves everything the item view has not repainted yet
+    showing the desktop, which is the black box that used to flash behind
+    a filter dropdown while it opened.
+    """
+    import re
+
+    qss = theme.build_qss()
+    container = re.search(r"QComboBoxPrivateContainer\s*\{([^}]*)\}", qss)
+    assert container is not None, "the popup container lost its QSS rule"
+    body = container.group(1)
+    assert "transparent" not in body
+    assert theme.PALETTE["surface_2"] in body
+    # the container draws the panel border; the list must not double it
+    view = re.search(r"QComboBox QAbstractItemView\s*\{([^}]*)\}", qss)
+    assert view is not None
+    assert "border: none" in view.group(1)
+
+
+def test_combo_popup_fades_in_from_a_painted_frame(qapp):
+    """The reveal is a fade of an already-painted panel, never a row-by-row
+    paint, and a popup that closes early is not left invisible."""
+    from PySide6.QtCore import QEvent
+    from PySide6.QtWidgets import QComboBox
+
+    combo = QComboBox()
+    container = combo.view().parentWidget()
+    faders = [child for child in container.children()
+              if isinstance(child, theme._ComboPopupFader)]
+    assert len(faders) == 1
+    theme.setup_combobox(combo)                  # re-run: no second fader
+    assert len([child for child in container.children()
+                if isinstance(child, theme._ComboPopupFader)]) == 1
+
+    fader = faders[0]
+    fader.eventFilter(container, QEvent(QEvent.Type.Show))
+    assert container.windowOpacity() == 0.0      # the first frame is the fade
+    fader.eventFilter(container, QEvent(QEvent.Type.Hide))
+    assert container.windowOpacity() == 1.0      # next open is not stuck at 0
+
