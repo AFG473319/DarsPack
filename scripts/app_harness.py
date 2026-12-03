@@ -24,6 +24,14 @@ Usage examples:
     python scripts/app_harness.py tree [--selector main.search_box]
     python scripts/app_harness.py state
     python scripts/app_harness.py find --selector "#SearchField"
+
+    # 7. Drive one widget (JSON result), or capture just that widget:
+    python scripts/app_harness.py click --selector main.btn_view_cards
+    python scripts/app_harness.py type --selector main.search_box --text "ریاضی"
+    python scripts/app_harness.py shot --selector main.table --out eval/screenshots/table.png
+
+    # 8. Talk to the app as JSON lines over stdin/stdout (see docs/agent-harness.md):
+    python scripts/app_harness.py agent
 """
 from __future__ import annotations
 
@@ -266,6 +274,63 @@ class AppDriver:
             "status": self.get_status_info(),
             "window_title": window.windowTitle(),
         }
+
+    def screenshot(self, out_path, selector: str | None = None) -> Path:
+        """Capture a PNG of one widget, or the whole window by default."""
+        widget = self.window if selector is None else self.find(selector)
+        return self.capture_screenshot(Path(out_path), widget)
+
+    def click(self, selector: str) -> dict:
+        """Click a widget: .click() for buttons, a real mouse click otherwise."""
+        from PySide6.QtTest import QTest
+        from PySide6.QtWidgets import QAbstractButton
+
+        widget = self.find(selector)
+        if not widget.isVisible():
+            widget.show()
+            self.process_events(100)
+        if isinstance(widget, QAbstractButton):
+            widget.click()
+        else:
+            QTest.mouseClick(widget, Qt.LeftButton, pos=widget.rect().center())
+        self.process_events(100)
+        return {"clicked": selector, "class": type(widget).__name__}
+
+    def type_text(self, selector: str, text: str) -> dict:
+        """Type text into a widget as real key events (debounce included)."""
+        from PySide6.QtTest import QTest
+
+        widget = self.find(selector)
+        widget.setFocus()
+        QTest.keyClicks(widget, text)
+        self.process_events(300)  # let the 200 ms search debounce settle
+        return {"typed": text, "selector": selector, "current_text": _widget_text(widget)}
+
+    def select_combo(self, selector: str, text: str) -> dict:
+        """Pick a combo-box option by its visible text."""
+        from PySide6.QtWidgets import QComboBox
+
+        widget = self.find(selector)
+        if not isinstance(widget, QComboBox):
+            raise ValueError(f"Selector {selector!r} is not a combo box")
+        index = widget.findText(text)
+        if index < 0:
+            raise ValueError(f"Option {text!r} not in combo box {selector!r}")
+        widget.setCurrentIndex(index)
+        self.process_events(100)
+        return {"selected": text, "selector": selector, "current_text": widget.currentText()}
+
+    def press_key(self, selector: str, key_name: str) -> dict:
+        """Press one key (Qt key name, e.g. Return, Escape, Delete) on a widget."""
+        from PySide6.QtTest import QTest
+
+        widget = self.find(selector)
+        key = getattr(Qt, key_name, None)
+        if key is None:
+            raise ValueError(f"Unknown key: {key_name!r}")
+        QTest.keyClick(widget, key)
+        self.process_events(100)
+        return {"pressed": key_name, "selector": selector}
 
     def close(self):
         """Close window and teardown."""
@@ -543,7 +608,8 @@ def run_smoke_test(out_dir: Path | None = None) -> dict:
 def main():
     parser = argparse.ArgumentParser(description="DarsPack App Control & Test Harness")
     parser.add_argument("command", choices=["smoke", "screenshot", "search", "test-server", "serve",
-                                             "tree", "find", "state"],
+                                             "tree", "find", "state",
+                                             "click", "type", "select", "key", "select-row", "shot"],
                         help="Action to perform")
     parser.add_argument("--query", type=str, default="", help="Query for search command")
     parser.add_argument("--out-dir", type=str, default="eval/screenshots", help="Directory for screenshots")
@@ -553,6 +619,10 @@ def main():
                         help="Widget selector for tree/find/click/type/select/key/shot "
                              "(#objectName, main.attr, text=<exact>, ClassName)")
     parser.add_argument("--max-depth", type=int, default=12, help="Max depth for the tree command")
+    parser.add_argument("--text", type=str, default=None,
+                        help="Text for type/select, or Qt key name for key")
+    parser.add_argument("--row", type=int, default=None, help="Row index for select-row")
+    parser.add_argument("--out", type=str, default=None, help="Output file for shot")
 
     args = parser.parse_args()
 
@@ -638,6 +708,65 @@ def main():
         driver = AppDriver()
         try:
             print(json.dumps(driver.get_state(), indent=2, ensure_ascii=False))
+        finally:
+            driver.close()
+
+    elif args.command == "click":
+        if not args.selector:
+            parser.error("click needs --selector")
+        driver = AppDriver()
+        try:
+            print(json.dumps(driver.click(args.selector), indent=2, ensure_ascii=False))
+        finally:
+            driver.close()
+
+    elif args.command == "type":
+        if not args.selector or args.text is None:
+            parser.error("type needs --selector and --text")
+        driver = AppDriver()
+        try:
+            print(json.dumps(driver.type_text(args.selector, args.text),
+                             indent=2, ensure_ascii=False))
+        finally:
+            driver.close()
+
+    elif args.command == "select":
+        if not args.selector or args.text is None:
+            parser.error("select needs --selector and --text")
+        driver = AppDriver()
+        try:
+            print(json.dumps(driver.select_combo(args.selector, args.text),
+                             indent=2, ensure_ascii=False))
+        finally:
+            driver.close()
+
+    elif args.command == "key":
+        if not args.selector or args.text is None:
+            parser.error("key needs --selector and --text (a Qt key name)")
+        driver = AppDriver()
+        try:
+            print(json.dumps(driver.press_key(args.selector, args.text),
+                             indent=2, ensure_ascii=False))
+        finally:
+            driver.close()
+
+    elif args.command == "select-row":
+        if args.row is None:
+            parser.error("select-row needs --row")
+        driver = AppDriver()
+        try:
+            driver.select_row(args.row)
+            print(json.dumps(driver.get_state(), indent=2, ensure_ascii=False))
+        finally:
+            driver.close()
+
+    elif args.command == "shot":
+        if not args.out:
+            parser.error("shot needs --out")
+        driver = AppDriver()
+        try:
+            path = driver.screenshot(args.out, args.selector)
+            print(json.dumps({"screenshot": str(path)}, indent=2, ensure_ascii=False))
         finally:
             driver.close()
 

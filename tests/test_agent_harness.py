@@ -123,3 +123,55 @@ def test_state_snapshot_after_search(driver):
     # leave the driver clean for the next tests
     driver.search("")
     assert driver.get_state()["search_text"] == ""
+
+
+# --- Interaction ------------------------------------------------------------
+
+
+def test_click_switches_view_mode(driver):
+    assert driver.click("main.btn_view_cards")["class"] == "QToolButton"
+    assert driver.get_state()["view_mode"] == "cards"
+    driver.click("main.btn_view_table")
+    assert driver.get_state()["view_mode"] == "table"
+
+
+def test_type_filters_search(driver):
+    result = driver.type_text("main.search_box", "ریاضی")
+    assert result["current_text"] == "ریاضی"
+    assert len(driver.get_state()["rows"]) == 3
+    driver.search("")
+    assert driver.get_state()["search_text"] == ""
+
+
+def test_select_combo_filters_subject(driver):
+    from darspack.i18n import tr
+
+    result = driver.select_combo("main.subject_combo", "ریاضی")
+    assert result["current_text"] == "ریاضی"
+    rows = driver.get_state()["rows"]
+    assert len(rows) == 3
+    assert all(r["subject"] == "ریاضی" for r in rows)
+    driver.select_combo("main.subject_combo", tr("all_subjects"))
+    assert len(driver.get_state()["rows"]) == 8
+
+
+def test_press_key(driver):
+    result = driver.press_key("main.search_box", "Escape")
+    assert result == {"pressed": "Escape", "selector": "main.search_box"}
+    with pytest.raises(ValueError):
+        driver.press_key("main.search_box", "NotAKey")
+
+
+def test_select_row(driver):
+    first_id = driver.get_state()["rows"][0]["id"]
+    driver.select_row(0)
+    assert driver.get_state()["selected_ids"] == [first_id]
+    driver.window.table.clearSelection()
+    assert driver.get_state()["selected_ids"] == []
+
+
+def test_widget_screenshot(driver, tmp_path):
+    path = driver.screenshot(tmp_path / "search_box.png", "main.search_box")
+    assert path.exists()
+    assert path.stat().st_size > 0
+
