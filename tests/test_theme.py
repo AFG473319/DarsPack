@@ -654,3 +654,48 @@ def test_every_dialog_paints_its_native_title_bar(qapp, monkeypatch):
     dialogs.polish_dialog(dialog, 420)
     assert themed == [dialog]
 
+
+def test_only_real_windows_have_a_native_frame(qapp):
+    """Dialogs and the main window do; popups and menus do not.
+
+    Qt's window types are masks that all carry the Window bit, so a naive
+    `flags & Qt.WindowType.Popup` is true for a QDialog as well (Dialog is
+    0x3, Popup is 0x9) — which silently exempted every dialog from the
+    theme."""
+    from PySide6.QtWidgets import QDialog, QMenu, QWidget
+
+    dialog = QDialog()
+    assert theme._has_native_frame(dialog) is True
+    assert theme._has_native_frame(QMenu()) is False
+    assert theme._has_native_frame(QWidget(dialog)) is False    # a child
+
+
+def test_windows_that_appear_later_are_themed_too(qapp, monkeypatch):
+    """Qt's own windows (QMessageBox, file dialogs) never go through
+    polish_dialog, so the application filter has to catch them."""
+    from PySide6.QtWidgets import QDialog
+
+    themed = []
+    monkeypatch.setattr(theme, "apply_window_frame",
+                        lambda window: themed.append(window) or True)
+    theme.apply_theme(qapp, "light")          # installs the frame styler
+    try:
+        assert isinstance(qapp._dp_frame_styler, theme._WindowFrameStyler)
+        dialog = QDialog()
+        dialog.show()
+        qapp.processEvents()
+        assert dialog in themed
+        dialog.close()
+    finally:
+        theme.apply_theme(qapp, "dark")
+
+
+def test_window_frame_styler_is_installed_once(qapp):
+    theme.apply_theme(qapp, "light")
+    try:
+        styler = qapp._dp_frame_styler
+        theme.apply_theme(qapp, "green")
+        assert qapp._dp_frame_styler is styler
+    finally:
+        theme.apply_theme(qapp, "dark")
+

@@ -31,6 +31,26 @@ def _colorref(hex_color: str) -> int:
     return (blue << 16) | (green << 8) | red
 
 
+def _window_handle(window) -> int:
+    """The window's HWND, or 0 when there is no real window to talk to.
+
+    Offscreen windows (the test suite) carry placeholder handles; DWM
+    calls on those are at best useless and at worst block on a handle
+    that belongs to something else, so they are skipped entirely.
+    """
+    if sys.platform != "win32" or window is None:
+        return 0
+    try:
+        from PySide6.QtGui import QGuiApplication
+
+        app = QGuiApplication.instance()
+        if app is not None and app.platformName() == "offscreen":
+            return 0
+        return int(window.winId())
+    except Exception:
+        return 0
+
+
 def set_titlebar_theme(window, dark: bool = True, background: str | None = None,
                        text: str | None = None, border: str | None = None) -> bool:
     """Paint a window's native title bar in the app's colours.
@@ -47,13 +67,13 @@ def set_titlebar_theme(window, dark: bool = True, background: str | None = None,
     if sys.platform != "win32":
         return False
 
+    hwnd = _window_handle(window)
+    if not hwnd:
+        return False
+
     try:
         import ctypes
         from ctypes import wintypes
-
-        hwnd = int(window.winId())
-        if not hwnd:
-            return False
 
         dwmapi = ctypes.windll.dwmapi
 
@@ -95,13 +115,13 @@ def apply_fluent_window_effects(window, dark: bool = True,
                               text=text, border=border):
         return False
 
+    hwnd = _window_handle(window)
+    if not hwnd:
+        return False
+
     try:
         import ctypes
         from ctypes import wintypes
-
-        hwnd = int(window.winId())
-        if not hwnd:
-            return False
 
         dwmapi = ctypes.windll.dwmapi
 

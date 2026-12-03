@@ -21,7 +21,7 @@ from PySide6.QtCore import (
 from PySide6.QtGui import (
     QColor, QFontDatabase, QFontMetrics, QPainter, QPainterPath, QPalette, QPen,
 )
-from PySide6.QtWidgets import QApplication, QComboBox, QMenu
+from PySide6.QtWidgets import QApplication, QComboBox, QMenu, QWidget
 
 from .. import asset_path
 
@@ -1815,18 +1815,44 @@ def apply_theme(app, name: str) -> None:
     for widget in app.topLevelWidgets():
         if widget.isVisible() and _has_native_frame(widget):
             apply_window_frame(widget)
+    _install_window_frame_styler(app)
+
+
+class _WindowFrameStyler(QObject):
+    """Theme a window's native frame the moment it appears.
+
+    polish_dialog covers the dialogs this app builds; this catches the
+    ones it does not build itself — QMessageBox, QFileDialog, anything Qt
+    creates on its own — so no window can keep the OS frame while the
+    rest of the app is in another theme.
+    """
+
+    def eventFilter(self, obj, event) -> bool:
+        if event.type() == QEvent.Type.Show and isinstance(obj, QWidget):
+            if _has_native_frame(obj):
+                apply_window_frame(obj)
+        return False
+
+
+def _install_window_frame_styler(app) -> None:
+    """Install the frame styler once per application."""
+    if getattr(app, "_dp_frame_styler", None) is not None:
+        return
+    styler = _WindowFrameStyler(app)
+    app.installEventFilter(styler)
+    app._dp_frame_styler = styler      # keep it alive for the whole run
 
 
 def _has_native_frame(widget) -> bool:
     """Whether a top-level widget owns a title bar worth theming."""
     if not widget.isWindow():
         return False
-    flags = widget.windowFlags()
-    for popup_flag in (Qt.WindowType.Popup, Qt.WindowType.ToolTip,
-                       Qt.WindowType.SplashScreen):
-        if flags & popup_flag:
-            return False
-    return True
+    # Compare the type bits only: Qt's window types are masks that all
+    # carry the Window bit, so `flags & Qt.WindowType.Popup` is also true
+    # for a plain QDialog (Dialog is 0x3, Popup is 0x9 — both have 0x1).
+    window_type = widget.windowFlags() & Qt.WindowType.WindowType_Mask
+    return window_type not in (Qt.WindowType.Popup, Qt.WindowType.ToolTip,
+                               Qt.WindowType.SplashScreen)
 
 
 def apply_window_frame(window) -> bool:
