@@ -134,6 +134,7 @@ This saves a PNG of the main window, every dialog, the welcome slides, the help 
 | [`docs/architecture.md`](docs/architecture.md) | Module map, SQLite schema, package format, LAN protocol, test strategy |
 | [`docs/limitations.md`](docs/limitations.md) | Known limitations and measured performance |
 | [`docs/mcp.md`](docs/mcp.md) | Setting up the MCP server for AI agents |
+| [`docs/agent-harness.md`](docs/agent-harness.md) | Driving the desktop UI with an AI agent (widget tree, selectors, JSON-lines protocol) |
 | [`docs/dependencies.md`](docs/dependencies.md) | Every dependency: what it is, why it's used, licence, size |
 | [`docs/ci.md`](docs/ci.md) | CI checks and the tag-based release process |
 | [`docs/feedback-setup.md`](docs/feedback-setup.md) | Optional online feedback endpoint |
