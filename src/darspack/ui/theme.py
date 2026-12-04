@@ -16,12 +16,16 @@ import sys
 from string import Template
 
 from PySide6.QtCore import (
-    QEasingCurve, QEvent, QObject, QPropertyAnimation, QRect, QRectF, Qt,
+    QEasingCurve, QEvent, QObject, QPoint, QPropertyAnimation, QRect, QRectF,
+    QSize, Qt,
 )
 from PySide6.QtGui import (
     QColor, QFontDatabase, QFontMetrics, QPainter, QPainterPath, QPalette, QPen,
 )
-from PySide6.QtWidgets import QApplication, QComboBox, QMenu, QWidget
+from PySide6.QtWidgets import (
+    QApplication, QComboBox, QListView, QMenu, QStyle, QStyledItemDelegate,
+    QWidget,
+)
 
 from .. import asset_path
 
@@ -1236,10 +1240,12 @@ QLineEdit:disabled, QComboBox:disabled, QSpinBox:disabled {
 QComboBox {
     combobox-popup: 0;
 }
-/* The popup window itself paints the panel, not just the list inside it:
-   a translucent container that leaves its own area unpainted shows the
-   desktop (black on a dark desktop) until the item view repaints, which
-   is the black box that used to flash while the dropdown opened. */
+/* The popup window itself must never be unpainted: a translucent
+   container that leaves its own area blank shows the desktop (black on a
+   dark desktop) until the item view repaints — the black box that used to
+   flash while the dropdown opened. _ComboPopupChrome paints the finished
+   panel (10px radius, menu border) over this; this rule is the base
+   surface underneath it, so the first frame is a real surface either way. */
 QComboBoxPrivateContainer {
     background: $surface_2;
     border: 1px solid $border;
@@ -1249,7 +1255,7 @@ QComboBox::drop-down {
     subcontrol-origin: padding;
     subcontrol-position: $combo_dropdown_pos;
     border: 0;
-    width: 24px;
+    width: 28px;
 }
 QComboBox::down-arrow {
     image: url("$chevron_down_icon");
@@ -1258,10 +1264,27 @@ QComboBox::down-arrow {
 }
 QComboBox[emptyList="true"]::down-arrow { image: none; width: 0; height: 0; }
 QComboBox[emptyList="true"]::drop-down { width: 4px; }
+/* The popup panel is painted by _ComboPopupChrome and its rows by
+   _ComboItemDelegate: a QSS ::item background cannot be inset or rounded,
+   which is exactly what made the old popup look like a flat blue slab.
+   Keep the view itself out of the way (transparent, no frame, no padding). */
 QComboBox QAbstractItemView {
-    background: $surface_2; border: none;
-    border-radius: $radius; padding: 4px; outline: 0;
-    selection-background-color: $primary; selection-color: $text_on_primary;
+    background: transparent; border: none; padding: 0px; outline: 0;
+    selection-background-color: transparent; selection-color: $text;
+}
+QComboBox QAbstractItemView::item {
+    border: none; padding: 0px; min-height: 0px;
+}
+/* A slim overlay-style scrollbar: inset from the panel edge so its ends
+   never poke through the rounded corners of the popup. */
+QComboBox QAbstractItemView QScrollBar:vertical {
+    background: transparent; width: 13px; margin: 7px 4px 7px 4px;
+}
+QComboBox QAbstractItemView QScrollBar::handle:vertical {
+    background: $scroll; border-radius: 2px; min-height: 26px;
+}
+QComboBox QAbstractItemView QScrollBar::handle:vertical:hover {
+    background: $scroll_hover;
 }
 QSpinBox::up-button, QSpinBox::down-button {
     width: 18px; border: 0; background: transparent;
@@ -1924,6 +1947,221 @@ class _ComboPopupFader(QObject):
         return False
 
 
+class _ComboItemDelegate(QStyledItemDelegate):
+    """Paint combobox rows as inset pills.
+
+    QSS can tint a row but it cannot inset or round one: the old popup's
+    selection was a square bar welded to the panel edge. Painting the row
+    here gives the popup the same pill language as the custom menus, with
+    room to breathe on every side.
+
+    Two states, deliberately different: the *current value* keeps a filled
+    pill so the open list always shows what is chosen, while the row under
+    the pointer gets a lighter one (Qt moves the view's selection with the
+    mouse, so State_Selected cannot tell the two apart).
+    """
+
+    H_INSET = 4      # pill inset from the panel edge
+    H_PAD = 7        # text inset inside the pill (4 + 7 = the field's 11)
+    V_INSET = 1      # gap above and below each pill
+    RADIUS = 6
+    MIN_ROW = 28
+
+    def __init__(self, view) -> None:
+        super().__init__(view)
+        self._view = view
+        self.hover_row = -1
+
+    def sizeHint(self, option, index) -> QSize:
+        base = super().sizeHint(option, index)
+        return QSize(
+            base.width() + 2 * (self.H_PAD + self.H_INSET) + 6,
+            max(self.MIN_ROW, base.height() + 10),
+        )
+
+    def paint(self, painter, option, index) -> None:
+        painter.save()
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+
+        rect = option.rect.adjusted(
+            self.H_INSET, self.V_INSET, -self.H_INSET, -self.V_INSET)
+        row = index.row()
+        current_row = self._view.current_value_row()
+        enabled = bool(option.state & QStyle.StateFlag.State_Enabled)
+        selected = row == current_row
+        if current_row < 0:      # no combo attached: fall back to the model
+            selected = bool(option.state & QStyle.StateFlag.State_Selected)
+        hovered = enabled and row == self.hover_row and not selected
+
+        if selected:
+            fill = PALETTE["selection"]
+        elif hovered:
+            fill = PALETTE["hover_bg"]
+        else:
+            fill = None
+        if fill:
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor(fill))
+            painter.drawRoundedRect(QRectF(rect), self.RADIUS, self.RADIUS)
+
+        text = str(index.data(Qt.ItemDataRole.DisplayRole) or "")
+        if text:
+            if selected:
+                fg = QColor(PALETTE["selection_text"])
+            elif hovered:
+                fg = QColor(PALETTE["hover_text"])
+            else:
+                fg = QColor(PALETTE["text"] if enabled else PALETTE["faint"])
+            painter.setPen(fg)
+            painter.setFont(option.font)
+
+            inner = rect.adjusted(self.H_PAD, 0, -self.H_PAD, 0)
+            elided = option.fontMetrics.elidedText(
+                text, Qt.TextElideMode.ElideRight, inner.width())
+            align = (
+                Qt.AlignmentFlag.AlignRight
+                if option.direction == Qt.LayoutDirection.RightToLeft
+                else Qt.AlignmentFlag.AlignLeft
+            )
+            painter.drawText(
+                inner,
+                align | Qt.AlignmentFlag.AlignAbsolute
+                | Qt.AlignmentFlag.AlignVCenter,
+                elided,
+            )
+        painter.restore()
+
+
+class _ComboPopupView(QListView):
+    """The list inside a combobox popup.
+
+    Transparent and frameless so the rounded panel painted behind it by
+    _ComboPopupChrome shows through, with the rows inset from that panel.
+    """
+
+    def __init__(self, combo=None) -> None:
+        super().__init__()
+        self._combo = combo
+        self._delegate = _ComboItemDelegate(self)
+        self.setItemDelegate(self._delegate)
+        self.setFrameShape(QListView.Shape.NoFrame)
+        self.setAutoFillBackground(False)
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.viewport().setAutoFillBackground(False)
+        self.viewport().setAttribute(
+            Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.setMouseTracking(True)
+        self.viewport().setMouseTracking(True)
+        self.setUniformItemSizes(True)
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.setVerticalScrollMode(QListView.ScrollMode.ScrollPerPixel)
+        self.setEditTriggers(QListView.EditTrigger.NoEditTriggers)
+        self.setSpacing(0)
+        # Breathing room above the first pill and below the last one.
+        self.setViewportMargins(0, 5, 0, 5)
+
+    # -- sizing -------------------------------------------------------
+    def current_value_row(self) -> int:
+        """Row of the value the combo actually holds (-1 when none)."""
+        combo = self._combo
+        return combo.currentIndex() if combo is not None else -1
+
+    def sizeHint(self) -> QSize:
+        hint = super().sizeHint()
+        if self._combo is not None:
+            hint.setWidth(max(hint.width(), self._combo.width()))
+        return hint
+
+    def minimumSizeHint(self) -> QSize:
+        hint = super().minimumSizeHint()
+        if self._combo is not None:
+            hint.setWidth(max(hint.width(), self._combo.width()))
+        return hint
+
+    def showEvent(self, event) -> None:
+        combo = self._combo
+        if combo is not None:
+            self.setLayoutDirection(combo.layoutDirection())
+            if self.font() != combo.font():
+                self.setFont(combo.font())
+                self.doItemsLayout()
+        super().showEvent(event)
+
+    # -- hover --------------------------------------------------------
+    def mouseMoveEvent(self, event) -> None:
+        index = self.indexAt(event.position().toPoint())
+        row = index.row() if index.isValid() else -1
+        if row != self._delegate.hover_row:
+            self._delegate.hover_row = row
+            self.viewport().update()
+        super().mouseMoveEvent(event)
+
+    def leaveEvent(self, event) -> None:
+        if self._delegate.hover_row != -1:
+            self._delegate.hover_row = -1
+            self.viewport().update()
+        super().leaveEvent(event)
+
+
+def _popup_top(field_top: int, field_bottom: int, popup_top: int,
+               popup_height: int, gap: int) -> int | None:
+    """Where a popup should be moved so it does not weld itself to its field.
+
+    Qt drops the list one pixel onto the field, so the field's bottom
+    border and the panel's top border merge into one thick edge. Returns
+    the y to use, or None when the popup was placed somewhere this does
+    not recognise (an unstyled combo in tests) — never guess in that case.
+    """
+    if field_bottom - 1 <= popup_top <= field_bottom + gap * 2:
+        return field_bottom + gap           # opened below: lift it clear
+    if popup_top + popup_height <= field_top + 1:
+        return popup_top - gap              # opened above: push it clear
+    return None
+
+
+class _ComboPopupChrome(QObject):
+    """Paint the rounded panel that frames a combobox popup.
+
+    The popup is a frameless translucent window, so whatever is painted
+    here is the whole visible surface: one rounded rect with a hairline
+    border, exactly like the custom menus.
+    """
+
+    RADIUS = 10
+    GAP = 3          # air between the field and the panel it opens
+
+    def __init__(self, view) -> None:
+        super().__init__(view)
+        self._view = view
+
+    def eventFilter(self, obj, event) -> bool:
+        if event.type() == QEvent.Type.Show:
+            self._separate_from_field(obj)
+        elif event.type() == QEvent.Type.Paint:
+            painter = QPainter(obj)
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+            rect = QRectF(obj.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
+            path = QPainterPath()
+            path.addRoundedRect(rect, self.RADIUS, self.RADIUS)
+            painter.fillPath(path, QColor(PALETTE["surface_2"]))
+            painter.setPen(QPen(QColor(PALETTE["menu_border"]), 1))
+            painter.drawPath(path)
+            painter.end()
+            return True
+        return False
+
+    def _separate_from_field(self, container) -> None:
+        combo = self._view._combo
+        if combo is None:
+            return
+        field_top = combo.mapToGlobal(QPoint(0, 0)).y()
+        field_bottom = field_top + combo.height()
+        top = _popup_top(field_top, field_bottom, container.y(),
+                         container.height(), self.GAP)
+        if top is not None:
+            container.move(container.x(), top)
+
+
 def _disable_native_combo_animation() -> None:
     """Turn off Qt's own combo reveal, once, for the whole application.
 
@@ -1940,15 +2178,36 @@ def _disable_native_combo_animation() -> None:
 
 
 def setup_combobox(combo: QComboBox) -> None:
-    """Make the dropdown a rounded, translucent panel that opens cleanly.
+    """Give a combobox a rounded, padded popup with pill-shaped rows.
+
+    Called for every combobox (and from the QComboBox patches below), so
+    one place decides how every dropdown in the app looks. Replacing the
+    view is safe for editable combos too: QComboBox re-binds its model.
 
     The container keeps WA_TranslucentBackground so the rounded corners
-    are really cut out (the QSS paints the panel on the container, see
-    QComboBoxPrivateContainer), and a fader replaces Qt's native reveal.
+    are really cut out, and a fader replaces Qt's native row-by-row
+    reveal; the panel itself is painted by _ComboPopupChrome.
     """
-    container = combo.view().parentWidget()
+    if not combo.property("_dp_combo_view"):
+        combo.setProperty("_dp_combo_view", True)
+        combo.setView(_ComboPopupView(combo))
+
+    view = combo.view()
+    if not isinstance(view, _ComboPopupView):
+        return
+    view._combo = combo
+    if not combo.property("_dp_combo_value_hook"):
+        combo.setProperty("_dp_combo_value_hook", True)
+        # The filled "current value" pill must follow the value, not the
+        # pointer: repaint when the value changes from anywhere.
+        combo.currentIndexChanged.connect(
+            lambda *_: view.viewport().update())
+
+    container = view.parentWidget()
     if container is None:
         return
+    # Frameless + translucent: the rounded panel must be the only surface,
+    # otherwise Windows paints an opaque square behind the corners.
     container.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
     container.setWindowFlags(
         Qt.WindowType.Popup
@@ -1959,6 +2218,10 @@ def setup_combobox(combo: QComboBox) -> None:
     if container.property("_dp_faded_popup") is None:
         container.setProperty("_dp_faded_popup", True)
         container.installEventFilter(_ComboPopupFader(container))
+    if not container.property("_dp_combo_chrome"):
+        container.setProperty("_dp_combo_chrome", True)
+        container._dp_chrome = _ComboPopupChrome(view)
+        container.installEventFilter(container._dp_chrome)
 
 
 _orig_combo_init = QComboBox.__init__

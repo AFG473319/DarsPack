@@ -127,6 +127,72 @@ def test_combobox_and_menu_popup_translucent(qapp):
     assert bool(menu_flags & Qt.WindowType.Popup)
 
 
+def test_combobox_popup_rows_are_painted_pills(qapp):
+    """Rows are drawn by _ComboItemDelegate, not tinted by QSS.
+
+    A QSS `::item` background cannot be inset or rounded — that is what
+    made the old popup's selection a square slab welded to the panel edge
+    — so the delegate owns the row, with an inset and a corner radius.
+    """
+    from PySide6.QtWidgets import QComboBox
+
+    combo = QComboBox()
+    combo.addItems(["همه‌ی انواع", "جزوه"])
+    view = combo.view()
+    assert isinstance(view, theme._ComboPopupView)
+    delegate = view.itemDelegate()
+    assert isinstance(delegate, theme._ComboItemDelegate)
+    assert delegate.H_INSET > 0        # pill never touches the panel edge
+    assert delegate.RADIUS > 0         # ...and is rounded, not a slab
+    assert delegate.MIN_ROW >= 26      # rows get breathing room
+    # The popup keeps the combo's items: replacing the view must not
+    # detach the model.
+    assert [combo.itemText(i) for i in range(combo.count())] == [
+        "همه‌ی انواع", "جزوه"]
+
+
+def test_combobox_popup_tracks_the_current_value(qapp):
+    """The popup marks the value the combo holds, not the row under the
+    pointer: Qt moves the view's selection with the mouse, so the two are
+    painted from different sources (navy pill vs hover pill)."""
+    from PySide6.QtWidgets import QComboBox
+
+    combo = QComboBox()
+    combo.addItems(["الف", "ب", "ج"])
+    combo.setCurrentIndex(2)
+    assert combo.view().current_value_row() == 2
+
+
+def test_combobox_popup_opens_clear_of_its_field():
+    """Qt drops the popup one pixel onto the field, welding the two
+    borders into one edge; the chrome lifts it clear — and leaves the
+    geometry alone when it does not recognise it (an unstyled combo in a
+    test must never be moved to a guessed position)."""
+    # Opened just below the field (Qt's one-pixel overlap): lift to gap.
+    assert theme._popup_top(0, 36, 35, 120, 3) == 39
+    # Opened above the field: push it up, never down onto the field.
+    assert theme._popup_top(200, 236, 80, 118, 3) == 77
+    # Unrecognised geometry: hands off.
+    assert theme._popup_top(2, 24, 2, 96, 3) is None
+    assert theme._popup_top(0, 36, 200, 120, 3) is None
+
+
+def test_combobox_popup_stays_at_least_as_wide_as_its_field(qapp):
+    from PySide6.QtWidgets import QComboBox
+
+    combo = QComboBox()
+    combo.addItems(["همه‌ی درس‌ها", "ریاضی"])
+    combo.setFixedWidth(170)
+    combo.show()
+    qapp.processEvents()
+    combo.showPopup()
+    qapp.processEvents()
+    try:
+        assert combo.view().window().width() >= combo.width()
+    finally:
+        combo.hidePopup()
+
+
 def test_menu_fit_width_and_styled_standard_context_menu(qapp):
     """Menus must keep frameless translucent popup flags and fit all Persian
     labels and shortcuts inside the menu width without clipping."""
