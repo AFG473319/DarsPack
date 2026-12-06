@@ -1746,3 +1746,134 @@ def test_click_inside_a_dialog_never_touches_the_selection(window):
         assert len(window.table.selectedItems()) > 0
     finally:
         dlg.deleteLater()
+
+
+# --- worker completion handlers ---------------------------------------------
+# Each handler runs on the UI thread when a background worker finishes.
+# They were entirely untested: a broken branch (a cancelled run popping a
+# dialog, an error swallowed) would only show up as a user-visible glitch.
+
+class _FakeProgress:
+    """The only contract the finish handlers have with the dialog."""
+
+    def __init__(self):
+        self.accepted = 0
+
+    def accept(self):
+        self.accepted += 1
+
+
+def test_stats_finished_opens_the_dialog_only_with_results(window, monkeypatch):
+    import darspack.ui.dialogs as dialogs_module
+
+    opened = []
+
+    class _StatsDialog:
+        def __init__(self, parent, stats):
+            opened.append(stats)
+
+        def exec(self):
+            return 0
+
+    monkeypatch.setattr(dialogs_module, "StatsDialog", _StatsDialog)
+    progress = _FakeProgress()
+    window._stats_progress = progress
+    window._stats_worker = object()
+    window._stats_thread = object()
+
+    window._stats_finished(None)            # cancelled in the progress dialog
+    assert progress.accepted == 1
+    assert opened == []
+    assert window._stats_worker is None and window._stats_thread is None
+    assert window._stats_progress is None
+
+    window._stats_progress = _FakeProgress()
+    stats = {"file_count": 2, "total_bytes": 10, "dedup_bytes": 0,
+             "unclassified": 1, "per_subject": [], "per_kind": []}
+    window._stats_finished(stats)
+    assert opened == [stats]
+
+
+def test_duplicates_finished_maps_the_three_tabs(window, monkeypatch):
+    import darspack.ui.dialogs as dialogs_module
+    from darspack.i18n import tr
+
+    shown = []
+
+    class _DuplicatesDialog:
+        def __init__(self, parent, tabs):
+            shown.append(tabs)
+
+        def exec(self):
+            return 0
+
+    monkeypatch.setattr(dialogs_module, "DuplicatesDialog", _DuplicatesDialog)
+    window._dups_progress = _FakeProgress()
+    window._duplicates_finished(None)       # cancelled
+    assert shown == []
+    assert window._dups_progress is None
+
+    window._dups_progress = _FakeProgress()
+    report = {"groups": ["g"], "conflicts": ["c"], "renames": ["r"]}
+    window._duplicates_finished(report)
+    assert shown == [{tr("dups_tab1"): ["g"], tr("dups_tab2"): ["c"],
+                      tr("dups_tab3"): ["r"]}]
+
+
+def test_package_finished_cancel_error_and_success(window, monkeypatch):
+    import darspack.ui.main_window as mw
+    from darspack.i18n import tr
+
+    window._pkg_progress = _FakeProgress()
+    done = []
+    window._pkg_on_done = done.append
+
+    window._package_finished({"cancelled": True})
+    assert done == []                       # a cancelled run calls nothing
+    assert window.statusBar().currentMessage() == tr("pkg_cancelled")
+    assert window._pkg_worker is None and window._pkg_thread is None
+    assert window._pkg_progress is None and window._pkg_on_done is None
+
+    errors = []
+    monkeypatch.setattr(mw.QMessageBox, "critical",
+                        lambda *a, **kw: errors.append(a[2]))
+    window._pkg_progress = _FakeProgress()
+    window._package_finished({"error": "boom"})
+    assert errors == ["boom"]
+    assert done == []
+
+    window._pkg_progress = _FakeProgress()
+    window._pkg_on_done = done.append
+    result = {"kind": "export", "info": {"count": 1}}
+    window._package_finished(result)
+    assert done == [result]                 # the caller's callback got it
+
+
+def test_detect_setting_reaches_the_import_worker(window, monkeypatch):
+    """The opt-in content detection is a setting; the import worker is
+    what actually reads it."""
+    import darspack.ui.main_window as mw
+
+    captured = []
+
+    class _Signal:
+        def connect(self, slot):
+            pass
+
+    class _FakeWorker:
+        def __init__(self, root, paths, keep, **kwargs):
+            captured.append(kwargs)
+            self.progress = _Signal()
+            self.done = _Signal()
+
+    monkeypatch.setattr(mw, "ImportWorker", _FakeWorker)
+    monkeypatch.setattr(mw, "start_worker", lambda worker, parent=None: None)
+
+    window.settings.pop("detect_from_content", None)
+    window.run_import_worker(["x.pdf"])
+    assert captured[-1]["detect"] is False
+
+    window._import_busy = False
+    window.settings["detect_from_content"] = True
+    window.run_import_worker(["y.pdf"])
+    assert captured[-1]["detect"] is True

@@ -75,6 +75,11 @@ def test_file_type_icons(tmp_path, qapp):
         assert not icon_txt.isNull()
     finally:
         win.lib.close()
+        # destroy the window now: its application-wide event filter lives
+        # until the window is gone and slows every later test
+        win.close()
+        win.deleteLater()
+        QApplication.processEvents()
 
 
 def test_copy_selected_names_and_paths(tmp_path, qapp):
@@ -102,3 +107,6 @@ def test_copy_selected_names_and_paths(tmp_path, qapp):
         assert "files" in path_text
     finally:
         win.lib.close()
+        win.close()
+        win.deleteLater()
+        QApplication.processEvents()

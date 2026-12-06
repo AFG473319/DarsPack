@@ -88,3 +88,23 @@ def test_lucide_icons_are_bundled():
         assert path.stat().st_size < 5000
     assert "ISC License" in asset_path("icons/LICENSE").read_text(
         encoding="utf-8")
+
+
+def test_every_icon_the_source_asks_for_is_bundled():
+    """The list above is hand-kept; this derives the names from the code.
+
+    A regeneration that drops an SVG nobody listed would otherwise ship
+    a blank icon and only fail visually at runtime.
+    """
+    import re
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parent.parent / "src" / "darspack"
+    pattern = re.compile(r'icons\.(?:icon|tinted_pixmap)\(\s*["\']([\w-]+)["\']')
+    used = set()
+    for py in root.rglob("*.py"):
+        used |= set(pattern.findall(py.read_text(encoding="utf-8")))
+    assert used, "no icon call sites found - the pattern went stale"
+    missing = sorted(n for n in used
+                     if not asset_path(f"icons/{n}.svg").is_file())
+    assert not missing, f"icons referenced but not bundled: {missing}"

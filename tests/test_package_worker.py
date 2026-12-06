@@ -15,37 +15,48 @@ from darspack.ui.workers import PackageWorker
 
 
 def _run_worker(worker, timeout=30):
-    """Start the worker on its own thread and wait for `done` — the
-    spy records the payload; the nested loop wakes on the signal.
+    """Start the worker on its own thread and wait for `done`; return the
+    payload the signal carried.
 
     Uses the session-scoped `qapp` fixture: creating a throwaway
     QCoreApplication here and destroying it before a QApplication
     exists in the same process corrupts the heap on Python 3.14. One
     shared QApplication for the whole run, as conftest.py prescribes.
-    Returns the `done` dict; the thread is joined before returning,
-    so nothing outlives the test.
+
+    QSignalSpy.wait() times out on signals emitted from another thread
+    in this PySide6 build, and the spy's counter is not a reliable wake
+    source either. A plain Python callback on the signal runs directly in
+    the worker thread (PySide6 routes bare callables there), so it appends
+    the payload; a short poll timer in the main loop sees the payload and
+    quits the loop. No cross-thread call into the loop, no race with a
+    worker that finishes before exec() starts. The thread is joined
+    before returning, so nothing outlives the test.
     """
     from PySide6.QtCore import QEventLoop, QTimer
-    from PySide6.QtTest import QSignalSpy
 
     from darspack.ui.workers import start_worker
 
-    # the spy and the quit connection exist BEFORE the thread starts,
-    # so even an instantly-finishing worker is observed
-    spy = QSignalSpy(worker.done)
-    loop = QEventLoop()
-    timer = QTimer()
-    timer.setSingleShot(True)
-    timer.timeout.connect(loop.quit)
-    worker.done.connect(loop.quit)
-    timer.start(timeout * 1000)
+    payloads = []
+    worker.done.connect(lambda *args: payloads.append(args[0] if args else None))
     thread = start_worker(worker)
+    loop = QEventLoop()
+    deadline = QTimer()
+    deadline.setSingleShot(True)
+    deadline.timeout.connect(loop.quit)
+    poll = QTimer()
+    poll.setInterval(10)
+    poll.timeout.connect(lambda: loop.quit() if payloads else None)
+    deadline.start(timeout * 1000)
+    poll.start()
     loop.exec()
-    timer.stop()
-    assert spy.count() > 0, "PackageWorker done never emitted"
-    thread.quit()                   # done's queued quit needs an event loop
-    assert thread.wait(5000), "the worker thread outlived its done signal"
-    return spy.at(0)[0]
+    poll.stop()
+    deadline.stop()
+    assert payloads, "PackageWorker done never emitted"
+    import shiboken6
+    if shiboken6.isValid(thread):
+        thread.quit()               # done's queued quit needs an event loop
+        assert thread.wait(5000), "the worker thread outlived its done signal"
+    return payloads[0]
 
 
 def _corrupt_member(zip_path, tmp_path):
@@ -76,7 +87,7 @@ def _lib_with_file(tmp_path, name="نمونه سوال ریاضی فصل 3.pdf")
     return lib, file_id
 
 
-def test_verify_worker_reports_ok(tmp_path):
+def test_verify_worker_reports_ok(tmp_path, qapp):
     lib, file_id = _lib_with_file(tmp_path)
     try:
         out = tmp_path / "pkg.zip"
@@ -89,7 +100,7 @@ def test_verify_worker_reports_ok(tmp_path):
         lib.close()
 
 
-def test_verify_worker_reports_corrupted_package(tmp_path):
+def test_verify_worker_reports_corrupted_package(tmp_path, qapp):
     lib, file_id = _lib_with_file(tmp_path)
     try:
         out = tmp_path / "pkg.zip"
@@ -104,7 +115,7 @@ def test_verify_worker_reports_corrupted_package(tmp_path):
         lib.close()
 
 
-def test_export_worker_writes_a_valid_package(tmp_path):
+def test_export_worker_writes_a_valid_package(tmp_path, qapp):
     lib, file_id = _lib_with_file(tmp_path)
     try:
         out = tmp_path / "exported.zip"
@@ -118,7 +129,7 @@ def test_export_worker_writes_a_valid_package(tmp_path):
         lib.close()
 
 
-def test_export_worker_error_reports_and_leaves_no_partial_zip(tmp_path):
+def test_export_worker_error_reports_and_leaves_no_partial_zip(tmp_path, qapp):
     lib, _file_id = _lib_with_file(tmp_path)
     try:
         out = tmp_path / "exported.zip"
@@ -130,7 +141,7 @@ def test_export_worker_error_reports_and_leaves_no_partial_zip(tmp_path):
         lib.close()
 
 
-def test_export_worker_cancel_deletes_partial_zip(tmp_path, monkeypatch):
+def test_export_worker_cancel_deletes_partial_zip(tmp_path, qapp, monkeypatch):
     lib, _file_id = _lib_with_file(tmp_path)
     try:
         for i in range(4):
@@ -173,7 +184,33 @@ def test_package_progress_dialog_updates_bar_and_label(qapp):
     assert dlg._label.text() == "Step 2" and dlg._bar.value() == 1
 
 
-def test_export_worker_error_preserves_preexisting_destination(tmp_path):
+def test_package_progress_dialog_cancel_and_reject_stop_the_worker(qapp):
+    """The dialog exists to make a long verify/export cancellable: the
+    cancel button AND Esc/X (reject) must both flag the running worker."""
+    from darspack.ui.dialogs import PackageProgressDialog
+    from PySide6.QtWidgets import QWidget
+
+    parent = QWidget()
+    parent._pkg_worker = None
+    dlg = PackageProgressDialog(parent, "Title", "Start")
+
+    dlg._cancel()
+    assert parent._pkg_worker is None      # no worker: nothing to cancel
+
+    class _Worker:
+        def __init__(self):
+            self.cancelled = 0
+
+        def cancel(self):
+            self.cancelled += 1
+
+    parent._pkg_worker = _Worker()
+    dlg.reject()                          # Esc / window X
+    assert parent._pkg_worker.cancelled == 1
+    parent.deleteLater()
+
+
+def test_export_worker_error_preserves_preexisting_destination(tmp_path, qapp):
     lib, _file_id = _lib_with_file(tmp_path)
     try:
         out = tmp_path / "existing.zip"

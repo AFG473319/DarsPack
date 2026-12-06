@@ -28,3 +28,50 @@ def test_lock_is_reacquirable_after_release(tmp_path):
     second = acquire_instance_lock(lib_dir)
     assert second is not None
     second.unlock()
+
+
+def test_stale_lock_from_a_dead_process_is_reacquired(tmp_path):
+    """A crashed run leaves .darspack.lock behind; QLockFile must see the
+    owning pid is gone and let the next start take the lock instead of
+    refusing forever."""
+    import socket
+
+    from darspack.ui.app import acquire_instance_lock
+
+    lib_dir = tmp_path / "lib"
+    lib_dir.mkdir()
+    # QLockFile's on-disk format: pid, hostname, app name, one per line;
+    # the old mtime is what a crashed run of yesterday looks like
+    lock_path = lib_dir / ".darspack.lock"
+    lock_path.write_text(
+        f"999999\n{socket.gethostname()}\ndarspack\n", encoding="utf-8")
+    import os
+    import time
+    old = time.time() - 3600
+    os.utime(lock_path, (old, old))
+    lock = acquire_instance_lock(lib_dir)
+    assert lock is not None
+    lock.unlock()
+
+
+def test_uncreatable_library_reports_permission_error(tmp_path, monkeypatch):
+    """The lock helper's error branch: a library folder that cannot be
+    created (ACL, read-only drive) is a PermissionError, not a crash and
+    not a silent None."""
+    from pathlib import Path
+
+    from PySide6.QtCore import QLockFile
+
+    from darspack.ui import app as app_module
+
+    real_mkdir = Path.mkdir
+
+    def denied(self, *args, **kwargs):
+        if self == tmp_path / "no-access":
+            raise PermissionError("denied")
+        return real_mkdir(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "mkdir", denied)
+    lock, error = app_module._try_acquire_instance_lock(tmp_path / "no-access")
+    assert lock is None
+    assert error == QLockFile.PermissionError
