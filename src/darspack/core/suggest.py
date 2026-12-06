@@ -55,6 +55,9 @@ _GRADES = ("نهم", "هشتم", "هفتم")
 # these are constants, so normalize once at import instead of once per
 # filename per hint. Insertion order is kept — the first match wins.
 _KIND_HINT_KEYS = [(match_key(hint), kind) for hint, kind in _KIND_HINTS.items()]
+# Read-only alias for content detection (core/detect.py): both use the
+# same kind vocabulary, so the two can never drift apart.
+KIND_HINT_KEYS = _KIND_HINT_KEYS
 _DEFAULT_SUBJECT_KEYS = sorted(
     ((match_key(name), name) for name in DEFAULT_SUBJECTS),
     key=lambda pair: len(pair[0]), reverse=True)
