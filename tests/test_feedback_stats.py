@@ -63,6 +63,27 @@ def _wait_signal(signal, timeout=30):
     loop.exec()
 
 
+def _wait_until(predicate, timeout=15):
+    """Process events (bounded) until predicate() holds.
+
+    For flows whose completion is only visible through side effects
+    (server hits, queue files, prompts) rather than a signal that can be
+    spied on before the work starts. Deliberately not QTest.qWait: its
+    nested event loop deadlocks once the poster and HTTP-server threads
+    are running (observed), while plain processEvents keeps draining the
+    same events without re-entering a loop.
+    """
+    import time as _time
+
+    from PySide6.QtWidgets import QApplication
+
+    deadline = _time.monotonic() + timeout
+    while not predicate() and _time.monotonic() < deadline:
+        QApplication.processEvents()
+        _time.sleep(0.01)
+    assert predicate(), "condition never became true"
+
+
 def test_poster_success_against_local_server(qapp):
     """The poster must deliver the JSON body to a real HTTP endpoint."""
     from PySide6.QtTest import QSignalSpy
@@ -93,6 +114,7 @@ def test_poster_success_against_local_server(qapp):
         thread = start_worker(poster)
         _wait_signal(poster.done, 10)
         assert spy.count() > 0, "poster done never emitted"
+        thread.quit()                  # the queued quit needs the event loop
         thread.wait(5000)
         assert spy.at(0) == [True]
         assert received == [payload]          # exact JSON reached the server
@@ -133,6 +155,7 @@ def test_stats_worker_matches_library_stats(tmp_path, qapp):
         thread = start_worker(worker)
         _wait_signal(worker.done, 15)
         assert spy.count() > 0, "stats done never emitted"
+        thread.quit()                  # the queued quit needs the event loop
         thread.wait(5000)
         assert spy.at(0)[0] is not None
         assert spy.at(0)[0] == library_stats(lib.conn)
@@ -154,6 +177,7 @@ def test_stats_worker_cancel_returns_none(tmp_path, qapp):
         thread = start_worker(worker)
         _wait_signal(worker.done, 15)
         assert spy.count() > 0, "stats done never emitted"
+        thread.quit()                  # the queued quit needs the event loop
         thread.wait(5000)
         assert spy.at(0) == [None]            # no results dialog on cancel
 
@@ -190,6 +214,7 @@ def test_duplicates_worker_matches_the_direct_scan(tmp_path, qapp):
         thread = start_worker(worker)
         _wait_signal(worker.done, 15)
         assert spy.count() > 0, "duplicates done never emitted"
+        thread.quit()                  # the queued quit needs the event loop
         thread.wait(5000)
         assert shape(spy.at(0)[0]) == shape(expected)
 
@@ -206,6 +231,7 @@ def test_duplicates_worker_cancel_returns_none(tmp_path, qapp):
         thread = start_worker(worker)
         _wait_signal(worker.done, 15)
         assert spy.count() > 0, "duplicates done never emitted"
+        thread.quit()                  # the queued quit needs the event loop
         thread.wait(5000)
         assert spy.at(0) == [None]
 
@@ -240,6 +266,7 @@ def _wait_poster_threads(dlg):
     for thread in list(getattr(dlg, "_poster_threads", [])):
         try:
             if shiboken6.isValid(thread) and thread.isRunning():
+                thread.quit()              # the queued quit needs the event loop
                 thread.wait(5000)
         except RuntimeError:
             pass
@@ -488,8 +515,6 @@ def test_real_network_failure_then_retry_success(tmp_path, qapp, fake_boxes):
     server = http.server.HTTPServer(("127.0.0.1", 0), FlakyHandler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     try:
-        from PySide6.QtTest import QSignalSpy
-
         parent = _dialog_parent(tmp_path, qapp)
         fake_boxes.next_answer = fake_boxes.Retry          # send again
         dlg = FeedbackDialog(parent, {
@@ -498,13 +523,12 @@ def test_real_network_failure_then_retry_success(tmp_path, qapp, fake_boxes):
         dlg._submit()
         # The first POST 500s (done(False) → retry prompt → a second
         # poster is started); the second POST 200s (done(True)).
-        spy1 = QSignalSpy(dlg._poster.done)
-        _wait_signal(dlg._poster.done, 15)
-        assert spy1.count() > 0, "first post never finished"
-        assert len(hits) == 1
-        spy2 = QSignalSpy(dlg._poster.done)
-        _wait_signal(dlg._poster.done, 15)
-        assert spy2.count() > 0, "retry post never finished"
+        # Waiting on the OUTCOME (queue emptied, thanks shown) instead of
+        # a spy on dlg._poster.done: the poster object is replaced between
+        # the two posts, and a fast localhost answer can beat any spy
+        # attached after _submit.
+        _wait_until(lambda: len(hits) == 2 and load_pending(parent) == []
+                    and fake_boxes.popped[-1][0] == "info")
         _wait_poster_threads(dlg)           # both posters (the 500 one
         assert len(hits) == 2                    # too) before teardown
         assert [p for p in fake_boxes.popped if p[0] == "question"], \
@@ -598,3 +622,103 @@ def test_duplicates_worker_exception_yields_none(tmp_path, qapp, monkeypatch):
     thread.wait(5000)
     assert spy.count() > 0
     assert spy.at(0)[0] is None
+
+
+# ---- feedback fallbacks: no endpoint, no disk, broken mirror --------------
+
+def test_submit_without_endpoint_offers_the_form_button(tmp_path, qapp,
+                                                        monkeypatch):
+    """No POST endpoint but a web-form URL: the feedback is saved locally,
+    the send button is replaced by «open the form» and the dialog stays
+    open instead of pretending the feedback went anywhere."""
+    from PySide6.QtWidgets import QPushButton
+
+    import darspack.ui.dialogs as dialogs_module
+    from darspack import feedback_config
+    from darspack.i18n import tr
+    from darspack.ui.dialogs import FeedbackDialog
+
+    # the baked-in endpoint would otherwise mask the empty setting
+    monkeypatch.setattr(feedback_config, "FEEDBACK_ENDPOINT", "")
+    monkeypatch.setattr(feedback_config, "FEEDBACK_FORM_URL", "")
+    opened = []
+    monkeypatch.setattr(dialogs_module.QDesktopServices, "openUrl",
+                        staticmethod(lambda url: opened.append(url.toString())))
+    infos = []
+    monkeypatch.setattr(dialogs_module.QMessageBox, "information",
+                        staticmethod(lambda *a, **kw: infos.append(a[2])))
+
+    parent = _dialog_parent(tmp_path, qapp)
+    dlg = FeedbackDialog(parent, {
+        "feedback_endpoint": "",
+        "feedback_form_url": "https://example.test/form"})
+    dlg.message.setPlainText("پیشنهاد من")
+    dlg._submit()
+
+    assert infos == [tr("fb_saved_local")]
+    assert dlg.submit.isHidden()
+    assert not dlg._posting                  # nothing was posted
+    form_button, = [b for b in dlg.findChildren(QPushButton)
+                    if b.text() == tr("fb_open_form")]
+    form_button.click()
+    assert opened == ["https://example.test/form"]
+    jsonl = tmp_path / "lib" / "feedback.jsonl"
+    assert len(jsonl.read_text(encoding="utf-8").strip().splitlines()) == 1
+    _flush_dialog(dlg)
+
+
+def test_submit_keeps_the_dialog_when_both_writes_fail(tmp_path, qapp,
+                                                       monkeypatch):
+    """Disk full AND queue unwritable: the entry would live nowhere, so
+    the dialog stays open with the text intact and says why."""
+    import darspack.ui.dialogs as dialogs_module
+    from darspack.i18n import tr
+    from darspack.ui.dialogs import FeedbackDialog
+
+    parent = _dialog_parent(tmp_path, qapp)
+    critical = []
+    monkeypatch.setattr(dialogs_module.QMessageBox, "critical",
+                        staticmethod(lambda *a, **kw: critical.append(a[2])))
+
+    def failing_save(parent, payload):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(dialogs_module, "save_feedback", failing_save)
+    monkeypatch.setattr(dialogs_module, "queue_pending",
+                        lambda parent, payload, mirrored=True: False)
+
+    dlg = FeedbackDialog(parent, {"feedback_endpoint": "https://example.test/fb"})
+    dlg.message.setPlainText("متن حفظ‌شده در پنجره")
+    dlg._submit()
+    assert critical == [tr("fb_buffer_failed")]
+    assert dlg.message.toPlainText() == "متن حفظ‌شده در پنجره"
+    assert not dlg._submitted and not dlg._posting
+    _flush_dialog(dlg)
+
+
+def test_successful_post_repairs_a_missing_jsonl_mirror(tmp_path, qapp,
+                                                        monkeypatch):
+    """A queued entry whose jsonl mirror failed at submit time is written to
+    feedback.jsonl exactly once when the send finally succeeds."""
+    import darspack.ui.dialogs as dialogs_module
+    from darspack.ui.dialogs import (
+        FeedbackDialog, build_feedback_payload, load_pending, queue_pending,
+    )
+
+    parent = _dialog_parent(tmp_path, qapp)
+    payload = build_feedback_payload(3, "fb_cat_bug", "عکس ذخیره نشده بود", "")
+    assert queue_pending(parent, payload, mirrored=False)
+    assert load_pending(parent)[0]["mirrored"] is False
+    assert not (tmp_path / "lib" / "feedback.jsonl").exists()
+
+    monkeypatch.setattr(dialogs_module.QMessageBox, "information",
+                        staticmethod(lambda *a, **kw: None))
+    dlg = FeedbackDialog(parent, {"feedback_endpoint": "https://example.test/fb"})
+    dlg._active_payload = payload
+    dlg._post_done(True)                    # the network send succeeded
+
+    assert load_pending(parent) == []
+    lines = (tmp_path / "lib" / "feedback.jsonl").read_text(
+        encoding="utf-8").strip().splitlines()
+    assert [json.loads(line) for line in lines] == [payload]
+    _flush_dialog(dlg)
