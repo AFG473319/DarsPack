@@ -95,6 +95,12 @@ def sanitize_settings(settings: dict) -> tuple[dict, bool]:
     if "follow_system" in settings and not isinstance(settings["follow_system"], bool):
         settings["follow_system"] = False
         damaged = True
+    # Opt-in content detection: only a real bool counts, and a damaged
+    # value must fall back to OFF — never silently switch it on.
+    if ("detect_from_content" in settings
+            and not isinstance(settings["detect_from_content"], bool)):
+        settings["detect_from_content"] = False
+        damaged = True
     raw_size = settings.get("font_size", 10)
     if isinstance(raw_size, bool) or not isinstance(raw_size, (int, float, str)):
         settings["font_size"] = 10
@@ -228,6 +234,9 @@ def load_settings() -> tuple[dict, Path, bool]:
     settings.setdefault("theme_family", "classic")
     settings.setdefault("theme_mode", "dark")
     settings.setdefault("follow_system", False)
+    # Off by default: reading file contents during import is the user's
+    # call, so an existing settings.json without the key stays off.
+    settings.setdefault("detect_from_content", False)
     path = library / "settings.json"
     try:
         path.write_text(json.dumps(settings, ensure_ascii=False, indent=2),

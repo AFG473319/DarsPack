@@ -87,13 +87,18 @@ class ImportWorker(QObject):
     `cleanup_dir` (the extracted package's temp folder) is removed by
     the worker after `done` — the dialog that extracted it returns
     immediately, so someone who outlives it must own the cleanup.
+
+    `detect` (opt-in setting, default off): let the importer read the
+    first pages of each new file and add its guesses to the same
+    pre-fill. Off unless settings.json says otherwise.
     """
 
     progress = Signal(int, int, str)          # done, total, current name
     done = Signal(int, int, int, list, list)  # imported, dups, errors, messages, new ids
 
     def __init__(self, library_root, paths, keep_duplicates=False,
-                 metas=None, meta_base=None, cleanup_dir=None):
+                 metas=None, meta_base=None, cleanup_dir=None,
+                 detect=False):
         super().__init__()
         self.library_root = library_root
         self.paths = list(paths)
@@ -101,7 +106,8 @@ class ImportWorker(QObject):
         self.metas = metas
         self.meta_base = Path(meta_base) if meta_base else None
         self.cleanup_dir = Path(cleanup_dir) if cleanup_dir else None
-        self.result_prefills: dict = {}      # file_id → {"subject", "tags"}
+        self.detect = bool(detect)
+        self.result_prefills: dict = {}      # file_id → {"subject", "tags", …}
         self._cancelled = False
 
     def cancel(self) -> None:
@@ -129,7 +135,8 @@ class ImportWorker(QObject):
                 try:
                     result = import_file(lib, path,
                                          meta=self._meta_for(path),
-                                         keep_duplicate=self.keep_duplicates)
+                                         keep_duplicate=self.keep_duplicates,
+                                         detect=self.detect)
                 except Exception as exc:      # one bad file ≠ a dead batch
                     errors += 1
                     messages.append(f"{path.name}: {exc.__class__.__name__}")
