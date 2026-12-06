@@ -33,6 +33,7 @@ from PySide6.QtWidgets import (
 
 from .. import asset_path, i18n
 from ..core import db, manifest as manifest_core
+from ..core.detect import confidence_band
 from ..core.normalize import latin_digits, match_key, persian_digits
 from ..core.stats import library_stats as library_stats   # re-exported for callers
 from ..core.suggest import learn_hint, load_hints, suggest
@@ -1117,7 +1118,9 @@ class ClassifyDialog(QDialog):
     def __init__(self, parent, lib, file_ids: list, prefills: dict | None = None):
         """prefills (A5): {file_id: {"subject": str, "tags": [str]}} from a
         درس‌پک manifest — overrides the filename heuristic for those ids.
-        Pre-fill only: saving still goes through the user's review."""
+        Content detection (opt-in) adds chapter/lesson/kind and a
+        `confidence` map to the same dict; every value stays a
+        suggestion, and saving still goes through the user's review."""
         super().__init__(parent)
         self.lib = lib
         self.setWindowTitle(tr("classify_title"))
@@ -1192,22 +1195,51 @@ class ClassifyDialog(QDialog):
             subject.setCurrentText(
                 file_row["subject_name"] or prefill.get("subject")
                 or suggested["subject"] or "")
-            self.table.setCellWidget(r, 1, _wrap_table_widget(subject))
+            subject_wrap = _wrap_table_widget(subject)
+            self.table.setCellWidget(r, 1, subject_wrap)
 
+            # Detection values (opt-in) are suggestions too: they win
+            # over the row only because the row holds the *filename*
+            # guess, which the first pages can correct.
             chapter = make_spinbox()
-            chapter.setValue(file_row["chapter"] or 0)
-            self.table.setCellWidget(r, 2, _wrap_table_widget(chapter))
+            chapter.setValue(prefill.get("chapter") or file_row["chapter"] or 0)
+            chapter_wrap = _wrap_table_widget(chapter)
+            self.table.setCellWidget(r, 2, chapter_wrap)
 
             kind = QComboBox()
             kind.addItems(("جزوه", "نمونه‌سوال", "کاربرگ", "تکلیف", "سایر"))
-            kind.setCurrentText(file_row["kind"] or "سایر")
-            self.table.setCellWidget(r, 3, _wrap_table_widget(kind))
+            kind.setCurrentText(prefill.get("kind") or file_row["kind"] or "سایر")
+            kind_wrap = _wrap_table_widget(kind)
+            self.table.setCellWidget(r, 3, kind_wrap)
 
             # A3b: درس (lesson) is a separate number from فصل (chapter) —
             # either, both, or neither may be set (design decision).
             lesson = make_spinbox()
-            lesson.setValue(file_row["lesson"] or 0)
-            self.table.setCellWidget(r, 4, _wrap_table_widget(lesson))
+            lesson.setValue(prefill.get("lesson") or file_row["lesson"] or 0)
+            lesson_wrap = _wrap_table_widget(lesson)
+            self.table.setCellWidget(r, 4, lesson_wrap)
+
+            # Where a value really came from the file's text, say so on
+            # hover — and only then. A value the manifest or the stored
+            # row supplied must not claim to be content-detected.
+            if prefill.get("source") == "content":
+                confidence = prefill.get("confidence") or {}
+                for field, widget, holder, shown in (
+                        ("subject", subject, subject_wrap,
+                         prefill.get("subject") == subject.currentText().strip()),
+                        ("chapter", chapter, chapter_wrap,
+                         prefill.get("chapter") == chapter.value()),
+                        ("kind", kind, kind_wrap,
+                         prefill.get("kind") == kind.currentText()),
+                        ("lesson", lesson, lesson_wrap,
+                         prefill.get("lesson") == lesson.value())):
+                    score = confidence.get(field)
+                    if not (shown and score):
+                        continue
+                    tip = tr("detect_tooltip").format(
+                        tr(f"detect_conf_{confidence_band(score)}"))
+                    widget.setToolTip(tip)
+                    holder.setToolTip(tip)
 
             year = make_year_combo(file_row["school_year"])
             self.table.setCellWidget(r, 5, _wrap_table_widget(year))
@@ -1233,7 +1265,14 @@ class ClassifyDialog(QDialog):
         banner_layout.setSpacing(4)
         title_lbl = QLabel(tr("classify_title"))
         title_lbl.setObjectName("DialogTitle")
-        hint_lbl = QLabel(tr("classify_hint"))
+        # When any row was guessed from the file's own text, say it in
+        # the banner: the user should know why a value appeared without
+        # them typing it.
+        detected_any = any(
+            isinstance(p, dict) and p.get("source") == "content"
+            for p in (prefills or {}).values())
+        hint_lbl = QLabel(tr("classify_detect_hint") if detected_any
+                          else tr("classify_hint"))
         hint_lbl.setObjectName("DialogHint")
         hint_lbl.setWordWrap(True)
         banner_layout.addWidget(title_lbl)
@@ -1943,6 +1982,12 @@ class SettingsDialog(QDialog):
         self.library = QLineEdit(str(settings.get("library", "")))
         self.library.setPlaceholderText(tr("settings_lib_placeholder"))
 
+        # Opt-in content detection (off by default). A plain checkbox:
+        # the user must be able to find it and understand the cost —
+        # import reads the first pages of each new file.
+        self.detect = QCheckBox(tr("settings_detect"))
+        self.detect.setChecked(bool(settings.get("detect_from_content", False)))
+
         browse = QPushButton()
         browse.setObjectName("Secondary")
         browse.setIcon(icons.icon("folder-open", theme.PALETTE["text"], 16))
@@ -2010,6 +2055,15 @@ class SettingsDialog(QDialog):
         form.addLayout(library_row)
         _equalize_label_widths(row_labels)
 
+        detect_row = QHBoxLayout()
+        detect_row.addWidget(self.detect)
+        detect_row.addStretch(1)
+        form.addLayout(detect_row)
+        detect_hint = QLabel(tr("settings_detect_hint"))
+        detect_hint.setObjectName("DialogHint")
+        detect_hint.setWordWrap(True)
+        form.addWidget(detect_hint)
+
         restart = QLabel(tr("settings_restart"))
         restart.setObjectName("DialogHint")
         restart.setWordWrap(True)
@@ -2061,6 +2115,7 @@ class SettingsDialog(QDialog):
         self.theme_family.setCurrentIndex(0)
         self.follow_system.setChecked(False)
         self.dark_mode.setChecked(True)
+        self.detect.setChecked(False)
         self.fb_endpoint.setText(feedback_config.FEEDBACK_ENDPOINT)
         self.fb_form_url.setText(feedback_config.FEEDBACK_FORM_URL)
 
@@ -2102,6 +2157,7 @@ class SettingsDialog(QDialog):
         self.settings["theme_mode"] = (
             "dark" if self.dark_mode.isChecked() else "light")
         self.settings["follow_system"] = self.follow_system.isChecked()
+        self.settings["detect_from_content"] = self.detect.isChecked()
         self.settings.pop("theme", None)   # migrated: family + mode win now
         self.settings["library"] = library_text
         self.settings["feedback_endpoint"] = self.fb_endpoint.text().strip()

@@ -562,6 +562,39 @@ def test_settings_dialog_reset_restores_dark(tmp_path, qapp):
     assert dlg.follow_system.isChecked() is False
 
 
+# --- opt-in content detection (off by default) ------------------------------
+
+def test_load_settings_detection_is_off_by_default(app_default):
+    settings, _, _ = load_settings()
+    assert settings["detect_from_content"] is False
+
+
+def test_load_settings_bad_detection_value_turns_off(app_default):
+    _write_settings(app_default / "settings.json",
+                    json.dumps({"detect_from_content": "yes"}))
+    settings, _, damaged = load_settings()
+    assert damaged is True
+    assert settings["detect_from_content"] is False
+
+
+def test_settings_dialog_saves_and_resets_detection(tmp_path, qapp):
+    lib = tmp_path / "lib"
+    lib.mkdir()
+    settings = {"language": "fa", "font_size": 10, "library": str(lib)}
+    dlg = SettingsDialog(None, settings, tmp_path / "settings.json")
+    assert dlg.detect.isChecked() is False        # off until opted in
+    dlg.detect.setChecked(True)
+    dlg._save()
+    assert settings["detect_from_content"] is True
+    saved = json.loads((tmp_path / "settings.json").read_text(encoding="utf-8"))
+    assert saved["detect_from_content"] is True
+
+    dlg2 = SettingsDialog(None, settings, tmp_path / "settings.json")
+    assert dlg2.detect.isChecked() is True        # remembered
+    dlg2._reset_defaults()
+    assert dlg2.detect.isChecked() is False
+
+
 # --- crash-audit regressions (2026-11-28) -----------------------------------
 
 def test_sanitize_settings_repairs_infinite_font_size():

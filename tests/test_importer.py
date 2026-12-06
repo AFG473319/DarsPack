@@ -573,3 +573,53 @@ def test_blank_string_in_batch_is_skipped(lib, monkeypatch):
     results = import_paths(lib, ["", "   ", None])
     assert results == []                     # nothing imported, nothing walked
     assert seen == []
+# --- opt-in content detection (off by default) -----------------------------
+
+def test_detection_prefills_but_never_stores(lib, tmp_path):
+    src = tmp_path / "IMG_0042.txt"
+    src.write_text("جزوه ریاضی نهم فصل ۳", encoding="utf-8")
+    result = import_file(lib, src, detect=True)
+    assert result.status == "imported"
+    assert result.prefill["subject"] == "ریاضی"
+    assert result.prefill["chapter"] == 3
+    assert result.prefill["source"] == "content"
+    row = lib.conn.execute("SELECT * FROM files").fetchone()
+    assert row["subject_id"] is None      # pre-fill only — the core rule
+    assert row["chapter"] is None         # the filename had no chapter
+
+
+def test_detection_is_off_unless_asked(lib, tmp_path):
+    src = tmp_path / "IMG_0043.txt"
+    src.write_text("جزوه ریاضی نهم فصل ۳", encoding="utf-8")
+    result = import_file(lib, src)
+    assert result.prefill is None
+
+
+def test_detection_with_no_match_leaves_no_prefill(lib, tmp_path):
+    src = tmp_path / "IMG_0044.txt"
+    src.write_text("این یک یادداشت کوتاه است", encoding="utf-8")
+    result = import_file(lib, src, detect=True)
+    assert result.prefill is None
+
+
+def test_manifest_subject_beats_detection(lib, tmp_path):
+    """Authored package data wins; detection only fills the gaps."""
+    src = tmp_path / "IMG_0045.txt"
+    src.write_text("جزوه ریاضی نهم فصل ۳", encoding="utf-8")
+    result = import_file(lib, src, meta={"subject": "فیزیک"}, detect=True)
+    assert result.prefill["subject"] == "فیزیک"
+    assert result.prefill["chapter"] == 3
+
+
+def test_detection_failure_never_fails_the_import(lib, tmp_path, monkeypatch):
+    from darspack.core import detect as detect_mod
+
+    def boom(_path):
+        raise RuntimeError("parser exploded")
+
+    monkeypatch.setattr(detect_mod, "sample_text", boom)
+    src = tmp_path / "safe.txt"
+    src.write_text("جزوه ریاضی", encoding="utf-8")
+    result = import_file(lib, src, detect=True)
+    assert result.status == "imported"
+    assert result.prefill is None

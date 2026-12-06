@@ -303,6 +303,7 @@ def test_settings_dialog_writes_json(tmp_path, qapp):
     assert saved == {"language": "en", "font_size": 14,
                      "theme_family": "classic", "theme_mode": "dark",
                      "follow_system": False,
+                     "detect_from_content": False,
                      "library": str(tmp_path),
                      "feedback_endpoint": "https://example.test/fb",
                      "feedback_form_url": ""}

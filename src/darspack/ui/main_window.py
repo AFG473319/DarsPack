@@ -1702,7 +1702,9 @@ class MainWindow(QMainWindow):
         self._import_busy = True
         # kwargs (A5): metas/meta_base/cleanup_dir for a ?????? import
         self._worker = ImportWorker(
-            str(self.lib.root), paths, keep_duplicates, **kwargs)
+            str(self.lib.root), paths, keep_duplicates,
+            detect=bool(self.settings.get("detect_from_content", False)),
+            **kwargs)
         # Bound methods, not lambdas: a lambda connected to a worker
         # signal runs in the WORKER's thread (PySide6 routes a bare
         # callable to the sender object's thread), so a lambda would

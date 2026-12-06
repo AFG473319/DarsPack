@@ -22,6 +22,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from . import db
+from . import detect as detect_mod
 from .hashing import sha256_file
 from .normalize import match_key
 from .suggest import suggest
@@ -115,9 +116,47 @@ def _clean_meta(meta: dict) -> dict:
     return clean
 
 
+def _build_prefill(meta: dict, clean: dict, detected: dict | None) -> dict | None:
+    """The classify dialog's pre-fill: manifest values, then detection.
+
+    Nothing here is stored. A package manifest is authored data and
+    wins; content detection only fills what the manifest left empty.
+    `confidence` / `source` let the dialog say where a value came from
+    and how sure the detector was.
+    """
+    subject = meta.get("subject")
+    tags = [str(t) for t in clean.get("tags", [])]
+    # A detection that found nothing ("none") is not evidence: keep the
+    # manifest-only prefill (or None) instead of an empty shell.
+    found = detected if detected and detected.get("source") != "none" else None
+    if not (subject or tags or found):
+        return None
+    prefill: dict = {"subject": subject, "tags": tags}
+    if found:
+        for field in ("chapter", "lesson", "kind"):
+            if found.get(field) is not None:
+                prefill[field] = found[field]
+        if not subject and found.get("subject"):
+            prefill["subject"] = found["subject"]
+        prefill["confidence"] = found.get("field_confidence") or {}
+        prefill["source"] = found.get("source", "none")
+    return prefill
+
+
+def _subject_names(conn) -> list[str] | None:
+    """The library's own subject vocabulary, or None for the defaults.
+
+    A fresh library has no subjects yet; detect() then falls back to
+    the junior-high default list, exactly like the filename heuristic.
+    """
+    rows = conn.execute("SELECT name FROM subjects ORDER BY name").fetchall()
+    return [row["name"] for row in rows] or None
+
+
 def import_file(lib, src, meta: dict | None = None,
                 keep_duplicate: bool = False, progress=None,
-                display_name: str | None = None) -> ImportResult:
+                display_name: str | None = None,
+                detect: bool = False) -> ImportResult:
     """Import one file into the library. See the module docstring.
 
     display_name: what the file should be called in the catalog. It
@@ -129,6 +168,11 @@ def import_file(lib, src, meta: dict | None = None,
     from a درس‌پک manifest. Those two are NEVER stored (the subject is
     never auto-applied); they travel back on the result as `prefill`
     so the classify dialog can offer them for review.
+
+    detect: opt-in content detection (off by default, enabled by the
+    «تشخیص خودکار از متن فایل» setting). It reads the first pages of
+    the source and adds the guessed subject/chapter/lesson/kind to
+    `prefill`. Nothing detected is ever written to the catalog.
     """
     if src is None or (isinstance(src, str) and not src.strip()):
         return ImportResult("error", "فایل پیدا نشد: —")
@@ -165,10 +209,7 @@ def import_file(lib, src, meta: dict | None = None,
     # the classification dialog; until then the file counts as
     # unclassified («بدون درس») so the app keeps asking.
     subject_id = None
-    prefill = None
-    if meta.get("subject") or clean.get("tags"):
-        prefill = {"subject": meta.get("subject"),
-                   "tags": [str(t) for t in clean.get("tags", [])]}
+    prefill = _build_prefill(meta, clean, None)
 
     # H1: the copy used to run INSIDE the write transaction, so a big
     # file held the lock for the whole copy and a concurrent phone
@@ -184,6 +225,20 @@ def import_file(lib, src, meta: dict | None = None,
                 conn, sha, size, shown_name, prefill, src)
             if dup_result is not None:
                 return dup_result
+
+    # Content detection runs only for files that are really new (the
+    # duplicate pre-check above already returned), and only when the
+    # user opted in. A parser bug must never block an import, so any
+    # failure just leaves the filename suggestion in charge.
+    if detect:
+        try:
+            detected = detect_mod.detect(
+                detect_mod.sample_text(src), Path(shown_name).stem,
+                subjects=_subject_names(conn))
+        except Exception:
+            detected = None
+        else:
+            prefill = _build_prefill(meta, clean, detected)
 
     # Copy outside any transaction. The name is random — the file id
     # only exists after the INSERT — and a crash leaves a tmp_* file
@@ -286,7 +341,8 @@ def iter_files(paths):
             yield p
 
 
-def import_paths(lib, paths, keep_duplicates=False, progress=None) -> list[ImportResult]:
+def import_paths(lib, paths, keep_duplicates=False, progress=None,
+                 detect: bool = False) -> list[ImportResult]:
     """Import many files/folders; one ImportResult per file.
 
     A file that raises (locked by another program, unreadable) becomes
@@ -296,7 +352,7 @@ def import_paths(lib, paths, keep_duplicates=False, progress=None) -> list[Impor
     for p in iter_files(paths):
         try:
             results.append(import_file(lib, p, keep_duplicate=keep_duplicates,
-                                       progress=progress))
+                                       progress=progress, detect=detect))
         except Exception as exc:   # report and keep going — never crash the batch
             results.append(ImportResult(
                 "error", f"{p.name}: {exc.__class__.__name__}", path=p))

@@ -66,6 +66,32 @@ def test_classify_dialog_prefills_suggestions(lib, qapp):
     assert row["subject_name"] == "ریاضی" and row["chapter"] == 3
 
 
+def test_classify_dialog_shows_detected_values_with_confidence(lib, qapp):
+    """Opt-in detection: the dialog shows the guessed chapter/kind and
+    says on hover where they came from. Saving still stores them only
+    because the user pressed Save."""
+    from darspack.ui.dialogs import ClassifyDialog
+
+    src = lib.root.parent / "IMG_7777.txt"
+    src.write_text("جزوه ریاضی نهم فصل ۳", encoding="utf-8")
+    result = import_file(lib, src, detect=True)
+    dlg = ClassifyDialog(None, lib, [result.file_id],
+                         prefills={result.file_id: result.prefill})
+    _fid, subject, chapter, kind, lesson = dlg.rows[0][:5]
+    assert subject.currentText() == "ریاضی"
+    assert chapter.value() == 3
+    assert kind.currentText() == "جزوه"
+    assert lesson.value() == 0
+    assert "زیاد" in subject.toolTip()       # confidence is explained
+    dlg._save_all()
+    saved = lib.conn.execute(
+        """SELECT s.name AS subject_name, f.chapter, f.kind FROM files f
+           LEFT JOIN subjects s ON s.id=f.subject_id WHERE f.id=?""",
+        (result.file_id,)).fetchone()
+    assert saved["subject_name"] == "ریاضی"
+    assert saved["chapter"] == 3 and saved["kind"] == "جزوه"
+
+
 def test_classify_dialog_can_leave_blank(lib, qapp):
     from darspack.ui.dialogs import ClassifyDialog
     file_id = lib.conn.execute("SELECT id FROM files LIMIT 1").fetchone()["id"]
