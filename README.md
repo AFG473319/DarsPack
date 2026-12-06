@@ -40,6 +40,7 @@ Versions marked **Latest** are stable. Versions marked **Pre-release** (`vX.Y.Z-
 **Organize**
 - Add files by drag-and-drop or with the file/folder picker. Files are copied into a library the app manages, with a SHA-256 hash, and the copy survives a crash part-way through.
 - After every import, a review dialog asks for each file's subject, chapter and kind. The app pre-fills a suggestion but never sets the subject without you.
+- **Optional content detection** (off by default): import reads the first page or two of each new file and pre-fills subject, chapter and kind from the text itself, with a confidence hint on every guessed value. It only fills the review dialog — nothing is applied without your save.
 - Tags, notes, school year (Jalali calendar), bulk editing, and a sortable table with keyboard shortcuts.
 
 **Find**
@@ -170,6 +171,7 @@ The bundled assets have their own licences: the [Vazirmatn](src/darspack/assets/
 
 - **کاملاً آفلاین:** اینترنت لازم نیست و کتابخانه روی کامپیوتر خودتان است.
 - **دستهبندی با تأیید شما:** بعد از هر بار افزودن فایل، درس و فصل و نوع هر فایل را بررسی و تأیید میکنید. برنامه فقط پیشنهاد میدهد.
+- **تشخیص از متن (اختیاری):** اگر روشنش کنید، هنگام افزودن فایل صفحه‌ی اول و دوم آن خوانده می‌شود و درس و فصل و نوع حدس زده می‌شود — با نمایش میزان اطمینان. پیش‌فرض خاموش است و چیزی بدون ذخیره‌ی شما اعمال نمی‌شود.
 - **جستوجوی فارسی واقعی:** «فصل ۳» و «فصل 3» یک نتیجه میدهند و حروف عربی و فارسی (ی/ي، ک/ك) و نیمفاصله درست شناخته میشوند.
 - **بدون حذف خودکار:** فایلهای تکراری و نسخههای متفاوت فقط علامت میخورند و تصمیم با شماست. فایلهای حذفشده به سطل زباله میروند و برمیگردند.
 - **بستهی قابلحمل:** از کتابخانه یک بستهی «درسپک» (ZIP) بسازید. روی هر کامپیوتری، حتی بدون نصب درسپک، میشود بررسی کرد که بسته کامل و سالم است.
