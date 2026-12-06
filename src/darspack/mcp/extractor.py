@@ -2,14 +2,17 @@
 
 Supports:
 - Plain text / markdown (.txt, .md, .csv)
-- PDF (.pdf) - Extracts text streams from PDF objects without requiring PyPDF/fitz
+- PDF (.pdf) - reads text streams via `core/pdftext.py`, no PyPDF/fitz
 - Fallback binary/preview info
+
+The PDF stream scanner is shared with the opt-in content detection
+(`core/detect.py`) so the app has exactly one PDF text reader.
 """
 from __future__ import annotations
 
-import re
-import zlib
 from pathlib import Path
+
+from ..core.pdftext import stream_text
 
 
 #: Never read more than this of a PDF into memory for a preview.  The
@@ -20,10 +23,6 @@ MAX_PDF_BYTES = 8 * 1024 * 1024
 
 #: Cap plain-text reads for the same reason — a huge .log/.csv never loads whole.
 MAX_TEXT_BYTES = 1024 * 1024
-
-# PDF content streams: `stream` … `endstream`. Compiled once at import —
-# this pattern is re-used for every PDF that gets previewed.
-_STREAM_RE = re.compile(rb"stream[\r\n]+(.*?)[\r\n]+endstream", re.DOTALL)
 
 
 def extract_preview(file_path: Path | str, max_chars: int = 2000) -> str:
@@ -79,59 +78,15 @@ def _extract_plain_text(path: Path, max_chars: int) -> str:
 
 
 def _extract_pdf_text(path: Path, max_chars: int) -> str:
-    """Extract plain text from PDF streams using standard library."""
+    """Extract plain text from PDF streams using the shared scanner."""
     try:
         with path.open("rb") as fh:
             data = fh.read(MAX_PDF_BYTES)
     except Exception as e:
         return f"[Error reading PDF: {e}]"
 
-    # Search for all FlateDecode streams
-    extracted_chunks = []
-    total_len = 0
-
-    for match in _STREAM_RE.finditer(data):
-        raw_stream = match.group(1)
-        try:
-            decompressed = zlib.decompress(raw_stream)
-        except Exception:
-            # Might be uncompressed or use different filter
-            decompressed = raw_stream
-
-        # Extract text in parentheses (Tj / TJ operators in PDF syntax)
-        # e.g. (Hello) Tj or [(Hello) 10 (World)] TJ
-        tj_matches = re.findall(rb"\((.*?)\)\s*Tj", decompressed)
-        tj_array_matches = re.findall(rb"\[(.*?)\]\s*TJ", decompressed)
-
-        for item in tj_matches:
-            try:
-                # Basic PDF string decoding
-                text_part = item.decode("utf-8", errors="ignore")
-                text_part = text_part.strip()
-                if text_part:
-                    extracted_chunks.append(text_part)
-                    total_len += len(text_part)
-            except Exception:
-                pass
-
-        for array_item in tj_array_matches:
-            nested = re.findall(rb"\((.*?)\)", array_item)
-            for part in nested:
-                try:
-                    text_part = part.decode("utf-8", errors="ignore").strip()
-                    if text_part:
-                        extracted_chunks.append(text_part)
-                        total_len += len(text_part)
-                except Exception:
-                    pass
-
-        if total_len >= max_chars * 2:
-            break
-
-    if extracted_chunks:
-        full_text = " ".join(extracted_chunks)
-        # Clean extra whitespace
-        full_text = re.sub(r"\s+", " ", full_text).strip()
+    full_text = stream_text(data, max_chars)
+    if full_text:
         if len(full_text) > max_chars:
             return full_text[:max_chars] + "\n... [truncated]"
         return full_text
