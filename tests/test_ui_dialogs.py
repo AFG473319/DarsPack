@@ -339,17 +339,20 @@ def test_verify_report_dialog_button_only_when_ok(lib_with_file, qapp):
 
     from PySide6.QtWidgets import QPushButton
 
+    from darspack.i18n import tr
     from darspack.ui.dialogs import VerifyReportDialog
     lib, _, _ = lib_with_file
     ok_dlg = VerifyReportDialog(None, "x.zip",
                                 SimpleNamespace(ok=True, problems=[]),
                                 library=lib, offer_import=True)
-    assert ok_dlg.findChildren(QPushButton)   # the import button
+    ok_texts = [b.text() for b in ok_dlg.findChildren(QPushButton)]
+    assert tr("pkg_import_btn") in ok_texts       # the import button
     bad_dlg = VerifyReportDialog(None, "x.zip",
                                  SimpleNamespace(ok=False,
                                                  problems=["گم‌شده: a.pdf"]),
                                  library=lib, offer_import=True)
-    assert not bad_dlg.findChildren(QPushButton)
+    bad_texts = [b.text() for b in bad_dlg.findChildren(QPushButton)]
+    assert tr("pkg_import_btn") not in bad_texts   # nothing to import
     actions = [r["action"] for r in lib.conn.execute(
         "SELECT action FROM activity_log ORDER BY id")]
     assert actions.count("verify") == 2       # both dialogs logged
@@ -654,6 +657,11 @@ def test_text_dialog_shows_message_and_confirm_button(qapp, monkeypatch):
     dialogs.text_dialog(None, "about-title", "about-body")
     assert created[0].windowTitle() == "about-title"
     assert created[0].text() == "about-body"
+    # the OK button is relabelled to the app's confirm wording
+    from PySide6.QtWidgets import QMessageBox
+    from darspack.i18n import tr
+    ok = created[0].button(QMessageBox.Ok)
+    assert ok is not None and ok.text() == tr("btn_confirm")
 
 
 def test_share_dialog_rotate_pin_keeps_latin_digits(lib_with_file, qapp):
@@ -775,8 +783,8 @@ def test_share_dialog_survives_qr_failure(qapp, monkeypatch):
 
 def test_feedback_dialog_rating_draft_survives_garbage(tmp_path, qapp,
                                                        monkeypatch):
-    """A corrupt feedback_draft.json (rating: "۵"/list) must not crash
-    the dialog on open — stars start at zero."""
+    """A corrupt feedback_draft.json (rating: list) must not crash
+    the dialog on open; a valid rating is restored onto the stars."""
     import json as _json
 
     import darspack.ui.dialogs as dialogs_module
@@ -784,10 +792,21 @@ def test_feedback_dialog_rating_draft_survives_garbage(tmp_path, qapp,
 
     monkeypatch.setattr(dialogs_module, "_lib_root", lambda parent: tmp_path)
     (tmp_path / "feedback_draft.json").write_text(
-        _json.dumps({"rating": "۵", "message": "hi", "contact": "me"}),
+        _json.dumps({"rating": [1, 2], "message": "hi", "contact": "me"}),
         encoding="utf-8")
     dlg = FeedbackDialog(None, {})
-    assert dlg.stars[0].count if hasattr(dlg, "stars") else True
+    # a rating int() cannot read falls back to zero: no star selected
+    assert dlg.rating == 0
+    assert not any(star.isChecked() for star in dlg.star_buttons)
+    dlg.deleteLater()
+
+    # a valid rating is restored: three stars, and only three
+    (tmp_path / "feedback_draft.json").write_text(
+        _json.dumps({"rating": 3}), encoding="utf-8")
+    dlg = FeedbackDialog(None, {})
+    assert dlg.rating == 3
+    assert [star.isChecked() for star in dlg.star_buttons] == \
+        [True, True, True, False, False]
     dlg.deleteLater()
 
 
@@ -832,7 +851,8 @@ def test_empty_trash_reports_busy_database_instead_of_crashing(
                             lambda *a, **kw: shown.append(a[2] if len(a) > 2 else "")))
     dlg = TrashDialog(None, lib)
     dlg._empty_trash()
-    assert shown and "busy" in str(shown[0]) or shown
+    from darspack.i18n import tr
+    assert shown == [tr("trash_empty_failed")]
     dlg.deleteLater()
 
 

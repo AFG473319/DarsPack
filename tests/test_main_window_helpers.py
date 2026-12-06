@@ -1308,7 +1308,8 @@ def test_stop_background_workers_parks_a_timed_out_thread(window, monkeypatch):
     finally:
         release.set()
         thread.quit()
-        thread.wait(5000)
+        monkeypatch.undo()                 # the real wait() back for the join
+        assert thread.wait(5000)
 
 
 def test_stop_pkg_thread_parks_instead_of_freezing_forever(qapp, monkeypatch):
@@ -1353,7 +1354,8 @@ def test_stop_pkg_thread_parks_instead_of_freezing_forever(qapp, monkeypatch):
     finally:
         release.set()
         thread.quit()
-        thread.wait(5000)
+        monkeypatch.undo()                 # the real wait() back for the join
+        assert thread.wait(5000)
 
 
 # --- theme mode following --------------------------------------
@@ -1391,16 +1393,21 @@ def test_human_size_and_jalali_date_corrupt_values():
 
 
 def test_table_sort_item_mixed_keys_fall_back_to_text(qapp):
-    from PySide6.QtCore import Qt
-    from PySide6.QtWidgets import QTableWidgetItem
+    role = TableSortItem.SORT_KEY_ROLE
+    # matching-key types: the logical key wins over the text
+    by_key = TableSortItem("zzz")
+    by_key.setData(role, 1)
+    other_key = TableSortItem("aaa")
+    other_key.setData(role, 2)
+    assert (by_key < other_key) is True
     # a tuple key meeting an int key: TypeError → text comparison, no crash
-    numeric = QTableWidgetItem("5")
-    numeric.setData(Qt.UserRole, (1, 2))
-    a = TableSortItem("alpha")
-    b = TableSortItem("beta")
-    assert (a < b) is True
+    mixed = TableSortItem("alpha")
+    mixed.setData(role, (1, 2))
+    numeric = TableSortItem("beta")
+    numeric.setData(role, 5)
+    assert (mixed < numeric) is True            # "alpha" < "beta", not (1,2) < 5
     # and comparing against something that is not an item is just False
-    assert (a < "beta") is False
+    assert (mixed < "beta") is False
 
 
 def test_clear_all_filters_resets_every_control(window):
@@ -1418,8 +1425,10 @@ def test_clear_all_filters_resets_every_control(window):
     assert window.kind_combo.currentIndex() == 0
     assert window.year_combo.currentIndex() == 0
     assert not window.empty_clear_button.isVisible()
-    # the nav rail is back on «همه»
-    assert window._select_nav_filter is not None
+    # the nav rail is back on «همه» (the active property drives the style)
+    assert window.nav_all.property("active") is True
+    assert not any(btn.property("active")
+                   for key, btn in window._nav_items.items() if key != "all")
 
 
 def test_filtered_status_line_shows_x_of_y(window):

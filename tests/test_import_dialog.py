@@ -61,11 +61,21 @@ def test_start_passes_paths_and_keep_flag_to_worker(dialog):
 def test_pick_files_starts_import_on_selection(dialog, monkeypatch, tmp_path):
     dlg, recorder = dialog
     f = tmp_path / "ریاضی.pdf"
+    seen = {}
+
+    def fake_dialog(parent, caption, start, *args, **kwargs):
+        seen["start"] = start
+        return [str(f)], ""
+
     monkeypatch.setattr(
-        QFileDialog, "getOpenFileNames",
-        staticmethod(lambda *a, **k: ([str(f)], "")))
+        QFileDialog, "getOpenFileNames", staticmethod(fake_dialog))
+    # the picker must open where students actually find their downloads
+    import darspack.ui.dialogs as dialogs_module
+    monkeypatch.setattr(dialogs_module, "downloads_dir",
+                        lambda: "D:/fixed-downloads")
     dlg._pick_files()
     assert recorder.calls == [([str(f)], False)]
+    assert seen["start"] == "D:/fixed-downloads"
 
 
 def test_pick_files_does_nothing_when_cancelled(dialog, monkeypatch):

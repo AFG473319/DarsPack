@@ -601,12 +601,13 @@ def test_apply_theme_keeps_palette_intact_when_qss_fails(qapp, monkeypatch):
     try:
         with _pytest.raises(RuntimeError):
             theme.apply_theme(qapp, "light")
+        # the failed call must NOT have emptied the live palette
+        assert dict(theme.PALETTE) == before
     finally:
         # _active_theme was already flipped when the builder raised —
         # restore the dark palette for the tests that follow
         monkeypatch.undo()
         theme.apply_theme(qapp, "dark")
-    assert dict(theme.PALETTE) == before
 
 
 # --- theme edges: language branch, out-of-range fonts, scaled_px, disabled ---

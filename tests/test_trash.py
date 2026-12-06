@@ -253,9 +253,9 @@ def test_move_to_trash_keeps_row_when_move_fails(tmp_path, monkeypatch):
         src = tmp_path / "locked.pdf"
         src.write_bytes(b"locked-content")
         r = import_file(lib, src)
-        stored = lib.stored_path({"stored_name": None} if False else
-                                 lib.conn.execute(
-            "SELECT * FROM files WHERE id=?", (r.file_id,)).fetchone())
+        stored = lib.stored_path(
+            lib.conn.execute(
+                "SELECT * FROM files WHERE id=?", (r.file_id,)).fetchone())
 
         real_replace = os.replace
 

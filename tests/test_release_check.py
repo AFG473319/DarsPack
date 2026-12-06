@@ -86,6 +86,13 @@ def test_read_app_version_missing_line_is_caught():
         rc.read_app_version("import something\n")
 
 
+def test_read_iss_app_version_missing_line_is_caught():
+    # a text without any AppVersion= line (half-written iss) must fail
+    # loudly instead of returning an empty version that trivially matches
+    with pytest.raises(ValueError, match="AppVersion"):
+        rc.read_iss_app_version('#define MyAppVersion "0.2.1"\n')
+
+
 # --- main(): exit codes end to end --------------------------------------------
 
 @pytest.fixture()
@@ -133,6 +140,7 @@ def test_main_wrong_argc_prints_usage_and_is_exit_two(capsys):
     assert rc.main(["prog"]) == 2
     assert "usage:" in capsys.readouterr().err
     assert rc.main(["prog", "v0.2.1", "extra"]) == 2
+    assert "usage:" in capsys.readouterr().err
 
 
 def test_consistent_stable_release_passes():

@@ -14,29 +14,6 @@ from darspack.core.manifest import export_package, verify_package
 from darspack.ui.workers import PackageWorker
 
 
-def _wait_signal(signal, timeout=30):
-    """Run a nested event loop until `signal` fires or the timeout hits.
-
-    This is what QSignalSpy.wait() does internally — but wait() itself
-    times out on signals emitted from another thread in this PySide6
-    build (verified on 3.12 and 3.14: it returns False even though the
-    signal arrives, and the emitting thread stalls until wait returns),
-    so wait on a plain loop that quits on the signal instead. The
-    caller checks the spy's count to tell a real emission from a
-    timeout. Never a processEvents/sleep poll: the loop wakes only
-    when the signal (or the timer) fires.
-    """
-    from PySide6.QtCore import QEventLoop, QTimer
-
-    loop = QEventLoop()
-    timer = QTimer()
-    timer.setSingleShot(True)
-    timer.timeout.connect(loop.quit)
-    signal.connect(loop.quit)
-    timer.start(timeout * 1000)
-    loop.exec()
-
-
 def _run_worker(worker, timeout=30):
     """Start the worker on its own thread and wait for `done` — the
     spy records the payload; the nested loop wakes on the signal.
@@ -48,27 +25,43 @@ def _run_worker(worker, timeout=30):
     Returns the `done` dict; the thread is joined before returning,
     so nothing outlives the test.
     """
+    from PySide6.QtCore import QEventLoop, QTimer
     from PySide6.QtTest import QSignalSpy
 
     from darspack.ui.workers import start_worker
 
+    # the spy and the quit connection exist BEFORE the thread starts,
+    # so even an instantly-finishing worker is observed
     spy = QSignalSpy(worker.done)
+    loop = QEventLoop()
+    timer = QTimer()
+    timer.setSingleShot(True)
+    timer.timeout.connect(loop.quit)
+    worker.done.connect(loop.quit)
+    timer.start(timeout * 1000)
     thread = start_worker(worker)
-    _wait_signal(worker.done, timeout)
+    loop.exec()
+    timer.stop()
     assert spy.count() > 0, "PackageWorker done never emitted"
-    thread.wait(5000)
+    thread.quit()                   # done's queued quit needs an event loop
+    assert thread.wait(5000), "the worker thread outlived its done signal"
     return spy.at(0)[0]
 
 
 def _corrupt_member(zip_path, tmp_path):
-    """Rewrite the ZIP with one member's bytes changed (bad sha256)."""
+    """Rewrite the ZIP with one member's bytes changed (bad sha256).
+
+    The length is kept on purpose: the verify path checks size before
+    hashing, so an appended byte would report «اندازه» and never reach
+    the SHA-256 branch this fixture is for.
+    """
     broken = tmp_path / "broken.zip"
     with zipfile.ZipFile(zip_path) as src, zipfile.ZipFile(
             broken, "w", zipfile.ZIP_DEFLATED) as dst:
         for item in src.infolist():
             data = src.read(item.filename)
-            if item.filename.startswith("files/"):
-                data = data + b"tampered"
+            if item.filename.startswith("files/") and data:
+                data = bytes([data[0] ^ 0xFF]) + data[1:]
             dst.writestr(item, data)
     return broken
 
@@ -105,7 +98,8 @@ def test_verify_worker_reports_corrupted_package(tmp_path):
         result = _run_worker(
             PackageWorker(str(lib.root), "verify", str(broken)))
         assert result["report"].ok is False
-        assert result["report"].problems, "expected an issue for tampered bytes"
+        assert any("خراب یا تغییرکرده" in p
+                   for p in result["report"].problems), result["report"].problems
     finally:
         lib.close()
 

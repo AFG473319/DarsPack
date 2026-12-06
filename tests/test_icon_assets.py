@@ -25,12 +25,18 @@ def test_ico_png_frames_only_at_256():
     though Qt and Explorer can still render the file."""
     data = asset_path("icon/darspack.ico").read_bytes()
     count = struct.unpack_from("<HHH", data, 0)[2]
+    png_frames = 0
     for i in range(count):
         w, h, _, _, _, _, size, offset = struct.unpack_from(
             "<BBBBHHII", data, 6 + i * 16)
         frame = data[offset:offset + size]
         if frame.startswith(b"\x89PNG\r\n\x1a\n"):
+            png_frames += 1
             assert (w or 256) == 256, f"PNG frame at {w or 256} px"
+    # the rule above is only meaningful while a PNG frame exists at all:
+    # if the generator ever stops emitting one, this test must fail, not
+    # pass vacuously
+    assert png_frames >= 1
 
 
 
