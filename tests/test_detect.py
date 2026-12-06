@@ -1,0 +1,123 @@
+"""Tests for opt-in content detection (تشخیص فراداده از متن فایل)."""
+import zlib
+
+from darspack.core.detect import confidence_band, detect, sample_text
+
+
+def _pdf(tmp_path, *lines: str):
+    """A minimal PDF-shaped file: one Flate stream with (text) Tj lines.
+
+    The scanner reads operators, not the page tree, so this is enough
+    to exercise the real path without shipping a binary fixture.
+    """
+    body = b"BT " + b" ".join(
+        b"(" + line.encode("utf-8") + b") Tj" for line in lines) + b" ET"
+    data = (b"%PDF-1.4\nstream\n" + zlib.compress(body)
+            + b"\nendstream\n%%EOF")
+    path = tmp_path / "sample.pdf"
+    path.write_bytes(data)
+    return path
+
+
+# --- sampling --------------------------------------------------------------
+
+def test_sample_text_reads_plain_text(tmp_path):
+    p = tmp_path / "note.txt"
+    p.write_text("جزوه ریاضی فصل ۳", encoding="utf-8")
+    assert "ریاضی" in sample_text(p)
+
+
+def test_sample_text_reads_pdf_stream(tmp_path):
+    assert "ریاضی" in sample_text(_pdf(tmp_path, "جزوه ریاضی نهم"))
+
+
+def test_sample_text_ignores_unsupported_and_missing_files(tmp_path):
+    png = tmp_path / "scan.png"
+    png.write_bytes(b"\x89PNG\r\n\x1a\n" + b"0" * 100)
+    assert sample_text(png) == ""
+    assert sample_text(tmp_path / "gone.pdf") == ""
+
+
+# --- scoring ---------------------------------------------------------------
+
+def test_detects_subject_chapter_and_kind_from_text():
+    out = detect("جزوه ریاضی نهم فصل ۳ تمرین‌های پایان فصل", "IMG_0042")
+    assert out["subject"] == "ریاضی"
+    assert out["chapter"] == 3
+    assert out["kind"] == "جزوه"
+    assert out["source"] == "content"
+    assert out["confidence"] >= 0.75
+
+
+def test_title_zone_raises_confidence():
+    """A subject on the first line is stronger than one buried later."""
+    title = detect("ریاضی نهم — فصل ۳", "x")
+    buried = detect("ا" * 320 + " ریاضی", "x")
+    assert (title["field_confidence"]["subject"]
+            > buried["field_confidence"]["subject"])
+    assert confidence_band(title["confidence"]) == "high"
+    assert confidence_band(buried["confidence"]) == "medium"
+
+
+def test_filename_alone_never_invents_a_subject():
+    """0.35 is below the floor: the dialog keeps its own suggestion."""
+    out = detect("", "جزوه ریاضی فصل ۲")
+    assert out["subject"] is None
+    assert out["chapter"] == 2
+    assert out["kind"] == "جزوه"
+    assert out["source"] == "filename"
+
+
+def test_two_equally_strong_subjects_are_reported_ambiguous():
+    out = detect("ریاضی فیزیک آزمایشگاه علوم", "x",
+                 subjects=["ریاضی", "فیزیک"])
+    assert out["subject"] is None
+    assert out["ambiguous"] == ["subject"]
+
+
+def test_custom_subject_list_is_the_whole_vocabulary():
+    out = detect("ریاضی فصل یک", "x", subjects=["فیزیک"])
+    assert out["subject"] is None
+
+
+def test_short_form_alias_maps_to_the_canonical_subject():
+    out = detect("آزمون علوم تجربی پایه نهم", "x")
+    assert out["subject"] == "علوم تجربی"
+
+
+def test_subject_never_matches_inside_a_longer_word():
+    out = detect("هنرمند خوب نقاشی می‌کشد", "x")
+    assert out["subject"] is None
+
+
+def test_word_number_lesson_and_filename_chapter():
+    out = detect("درس دو ریاضی", "جزوه فصل ۵")
+    assert out["lesson"] == 2
+    assert out["chapter"] == 5
+
+
+def test_text_wins_over_a_conflicting_filename():
+    out = detect("جزوه ریاضی فصل ۳", "جزوه ریاضی فصل ۵")
+    assert out["chapter"] == 3
+
+
+def test_unreadable_sample_falls_back_to_the_filename():
+    out = detect("۱۲۳۴۵", "کاربرگ ریاضی فصل ۴")
+    assert out["subject"] is None          # no text evidence, name is weak
+    assert out["chapter"] == 4
+    assert out["kind"] == "کاربرگ"
+    assert out["source"] == "filename"
+
+
+def test_empty_everything_reports_none():
+    out = detect("", "IMG_20260101_1234")
+    assert out["source"] == "none"
+    assert out["confidence"] == 0.0
+    assert out["ambiguous"] == []
+
+
+def test_confidence_bands():
+    assert confidence_band(0.80) == "high"
+    assert confidence_band(0.60) == "medium"
+    assert confidence_band(0.45) == "low"
+    assert confidence_band(0.10) == "none"
