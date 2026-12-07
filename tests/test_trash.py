@@ -1,4 +1,4 @@
-from PySide6.QtWidgets import QMessageBox, QTableWidget
+from PySide6.QtWidgets import QApplication, QMessageBox, QTableWidget
 from darspack.core.library import Library
 from darspack.core.importer import import_file
 from darspack.core import db
@@ -78,6 +78,9 @@ def test_trash_restore_and_empty(tmp_path, qapp, monkeypatch):
         assert len(win.lib.list_trash()) == 0
     finally:
         win.lib.close()
+        win.close()
+        win.deleteLater()
+        QApplication.processEvents()
 
 
 def test_trash_restore_name_collision(tmp_path, qapp, monkeypatch):
@@ -110,6 +113,9 @@ def test_trash_restore_name_collision(tmp_path, qapp, monkeypatch):
         assert collision_file.exists()  # existing file was preserved!
     finally:
         win.lib.close()
+        win.close()
+        win.deleteLater()
+        QApplication.processEvents()
 
 
 def test_trash_dialog_ui(tmp_path, qapp, monkeypatch):
@@ -155,6 +161,9 @@ def test_trash_dialog_ui(tmp_path, qapp, monkeypatch):
         assert win.lib.conn.execute("SELECT COUNT(*) c FROM files").fetchone()["c"] == 1
     finally:
         win.lib.close()
+        win.close()
+        win.deleteLater()
+        QApplication.processEvents()
 
 
 def test_empty_trash_commits_log_and_allows_immediate_backup(tmp_path):
@@ -253,9 +262,9 @@ def test_move_to_trash_keeps_row_when_move_fails(tmp_path, monkeypatch):
         src = tmp_path / "locked.pdf"
         src.write_bytes(b"locked-content")
         r = import_file(lib, src)
-        stored = lib.stored_path({"stored_name": None} if False else
-                                 lib.conn.execute(
-            "SELECT * FROM files WHERE id=?", (r.file_id,)).fetchone())
+        stored = lib.stored_path(
+            lib.conn.execute(
+                "SELECT * FROM files WHERE id=?", (r.file_id,)).fetchone())
 
         real_replace = os.replace
 

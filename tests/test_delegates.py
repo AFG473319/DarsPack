@@ -178,7 +178,12 @@ def test_file_name_delegate_filename_role_branches(qapp):
 
     # no role data → plain text paint (falls back to super), no crash
     table.setItem(0, 0, QTableWidgetItem("plain.pdf"))
-    assert _alpha_pixels(render()) > 0
-    # role data present → badge paint of the role text
+    plain = render()
+    assert _alpha_pixels(plain) > 0
+    # role data present → badge paint of the role text: the pixels must
+    # actually change, otherwise the role was ignored and both branches
+    # would be indistinguishable
     table.item(0, 0).setData(Qt.UserRole + 77, "نمونه سوال.pdf")
-    assert _alpha_pixels(render()) > 0
+    badge = render()
+    assert _alpha_pixels(badge) > 0
+    assert badge != plain

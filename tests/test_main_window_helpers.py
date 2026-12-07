@@ -1308,7 +1308,8 @@ def test_stop_background_workers_parks_a_timed_out_thread(window, monkeypatch):
     finally:
         release.set()
         thread.quit()
-        thread.wait(5000)
+        monkeypatch.undo()                 # the real wait() back for the join
+        assert thread.wait(5000)
 
 
 def test_stop_pkg_thread_parks_instead_of_freezing_forever(qapp, monkeypatch):
@@ -1353,7 +1354,8 @@ def test_stop_pkg_thread_parks_instead_of_freezing_forever(qapp, monkeypatch):
     finally:
         release.set()
         thread.quit()
-        thread.wait(5000)
+        monkeypatch.undo()                 # the real wait() back for the join
+        assert thread.wait(5000)
 
 
 # --- theme mode following --------------------------------------
@@ -1391,16 +1393,21 @@ def test_human_size_and_jalali_date_corrupt_values():
 
 
 def test_table_sort_item_mixed_keys_fall_back_to_text(qapp):
-    from PySide6.QtCore import Qt
-    from PySide6.QtWidgets import QTableWidgetItem
+    role = TableSortItem.SORT_KEY_ROLE
+    # matching-key types: the logical key wins over the text
+    by_key = TableSortItem("zzz")
+    by_key.setData(role, 1)
+    other_key = TableSortItem("aaa")
+    other_key.setData(role, 2)
+    assert (by_key < other_key) is True
     # a tuple key meeting an int key: TypeError → text comparison, no crash
-    numeric = QTableWidgetItem("5")
-    numeric.setData(Qt.UserRole, (1, 2))
-    a = TableSortItem("alpha")
-    b = TableSortItem("beta")
-    assert (a < b) is True
+    mixed = TableSortItem("alpha")
+    mixed.setData(role, (1, 2))
+    numeric = TableSortItem("beta")
+    numeric.setData(role, 5)
+    assert (mixed < numeric) is True            # "alpha" < "beta", not (1,2) < 5
     # and comparing against something that is not an item is just False
-    assert (a < "beta") is False
+    assert (mixed < "beta") is False
 
 
 def test_clear_all_filters_resets_every_control(window):
@@ -1418,8 +1425,10 @@ def test_clear_all_filters_resets_every_control(window):
     assert window.kind_combo.currentIndex() == 0
     assert window.year_combo.currentIndex() == 0
     assert not window.empty_clear_button.isVisible()
-    # the nav rail is back on «همه»
-    assert window._select_nav_filter is not None
+    # the nav rail is back on «همه» (the active property drives the style)
+    assert window.nav_all.property("active") is True
+    assert not any(btn.property("active")
+                   for key, btn in window._nav_items.items() if key != "all")
 
 
 def test_filtered_status_line_shows_x_of_y(window):
@@ -1737,3 +1746,134 @@ def test_click_inside_a_dialog_never_touches_the_selection(window):
         assert len(window.table.selectedItems()) > 0
     finally:
         dlg.deleteLater()
+
+
+# --- worker completion handlers ---------------------------------------------
+# Each handler runs on the UI thread when a background worker finishes.
+# They were entirely untested: a broken branch (a cancelled run popping a
+# dialog, an error swallowed) would only show up as a user-visible glitch.
+
+class _FakeProgress:
+    """The only contract the finish handlers have with the dialog."""
+
+    def __init__(self):
+        self.accepted = 0
+
+    def accept(self):
+        self.accepted += 1
+
+
+def test_stats_finished_opens_the_dialog_only_with_results(window, monkeypatch):
+    import darspack.ui.dialogs as dialogs_module
+
+    opened = []
+
+    class _StatsDialog:
+        def __init__(self, parent, stats):
+            opened.append(stats)
+
+        def exec(self):
+            return 0
+
+    monkeypatch.setattr(dialogs_module, "StatsDialog", _StatsDialog)
+    progress = _FakeProgress()
+    window._stats_progress = progress
+    window._stats_worker = object()
+    window._stats_thread = object()
+
+    window._stats_finished(None)            # cancelled in the progress dialog
+    assert progress.accepted == 1
+    assert opened == []
+    assert window._stats_worker is None and window._stats_thread is None
+    assert window._stats_progress is None
+
+    window._stats_progress = _FakeProgress()
+    stats = {"file_count": 2, "total_bytes": 10, "dedup_bytes": 0,
+             "unclassified": 1, "per_subject": [], "per_kind": []}
+    window._stats_finished(stats)
+    assert opened == [stats]
+
+
+def test_duplicates_finished_maps_the_three_tabs(window, monkeypatch):
+    import darspack.ui.dialogs as dialogs_module
+    from darspack.i18n import tr
+
+    shown = []
+
+    class _DuplicatesDialog:
+        def __init__(self, parent, tabs):
+            shown.append(tabs)
+
+        def exec(self):
+            return 0
+
+    monkeypatch.setattr(dialogs_module, "DuplicatesDialog", _DuplicatesDialog)
+    window._dups_progress = _FakeProgress()
+    window._duplicates_finished(None)       # cancelled
+    assert shown == []
+    assert window._dups_progress is None
+
+    window._dups_progress = _FakeProgress()
+    report = {"groups": ["g"], "conflicts": ["c"], "renames": ["r"]}
+    window._duplicates_finished(report)
+    assert shown == [{tr("dups_tab1"): ["g"], tr("dups_tab2"): ["c"],
+                      tr("dups_tab3"): ["r"]}]
+
+
+def test_package_finished_cancel_error_and_success(window, monkeypatch):
+    import darspack.ui.main_window as mw
+    from darspack.i18n import tr
+
+    window._pkg_progress = _FakeProgress()
+    done = []
+    window._pkg_on_done = done.append
+
+    window._package_finished({"cancelled": True})
+    assert done == []                       # a cancelled run calls nothing
+    assert window.statusBar().currentMessage() == tr("pkg_cancelled")
+    assert window._pkg_worker is None and window._pkg_thread is None
+    assert window._pkg_progress is None and window._pkg_on_done is None
+
+    errors = []
+    monkeypatch.setattr(mw.QMessageBox, "critical",
+                        lambda *a, **kw: errors.append(a[2]))
+    window._pkg_progress = _FakeProgress()
+    window._package_finished({"error": "boom"})
+    assert errors == ["boom"]
+    assert done == []
+
+    window._pkg_progress = _FakeProgress()
+    window._pkg_on_done = done.append
+    result = {"kind": "export", "info": {"count": 1}}
+    window._package_finished(result)
+    assert done == [result]                 # the caller's callback got it
+
+
+def test_detect_setting_reaches_the_import_worker(window, monkeypatch):
+    """The opt-in content detection is a setting; the import worker is
+    what actually reads it."""
+    import darspack.ui.main_window as mw
+
+    captured = []
+
+    class _Signal:
+        def connect(self, slot):
+            pass
+
+    class _FakeWorker:
+        def __init__(self, root, paths, keep, **kwargs):
+            captured.append(kwargs)
+            self.progress = _Signal()
+            self.done = _Signal()
+
+    monkeypatch.setattr(mw, "ImportWorker", _FakeWorker)
+    monkeypatch.setattr(mw, "start_worker", lambda worker, parent=None: None)
+
+    window.settings.pop("detect_from_content", None)
+    window.run_import_worker(["x.pdf"])
+    assert captured[-1]["detect"] is False
+
+    window._import_busy = False
+    window.settings["detect_from_content"] = True
+    window.run_import_worker(["y.pdf"])
+    assert captured[-1]["detect"] is True

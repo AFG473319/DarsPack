@@ -1264,3 +1264,63 @@ def test_extractor_pdf_tj_array_and_undecompressed_stream(tmp_path):
     out = extract_preview(p)
     assert "Hello" in out and "World" in out
     assert "plain" in out                   # from the undecompressed stream
+
+
+# --- launch helpers: env sanitising and server-exe discovery -------------------
+
+def test_env_with_env_substitution_returns_a_copy():
+    from darspack.mcp.launch import _env_with_env_substitution
+
+    env = {"PYTHONPATH": "C:/x/src"}
+    out = _env_with_env_substitution(env)
+    assert out == env and out is not env
+
+
+def test_package_parent_is_the_importable_root():
+    from darspack.mcp.launch import _package_parent
+
+    parent = _package_parent()
+    assert parent is not None
+    assert (parent / "darspack").is_dir()
+
+
+def test_resolve_library_path_defaults_to_the_default_library():
+    from darspack.mcp.launch import DEFAULT_LIBRARY_PATH, resolve_library_path
+
+    assert resolve_library_path() == DEFAULT_LIBRARY_PATH.resolve()
+
+
+def test_find_server_exe_next_to_the_interpreter(tmp_path, monkeypatch):
+    import darspack.mcp.launch as launch_mod
+
+    app_dir = tmp_path / "app"
+    app_dir.mkdir()
+    gui = app_dir / "DarsPack.exe"
+    gui.write_bytes(b"")
+    server_exe = app_dir / launch_mod.SERVER_EXE_NAME
+    server_exe.write_bytes(b"")
+    monkeypatch.setattr(launch_mod.sys, "executable", str(gui))
+    monkeypatch.setattr(launch_mod.sys, "argv", [str(gui)])
+    monkeypatch.delattr(launch_mod.sys, "_MEIPASS", raising=False)
+    assert launch_mod._find_server_exe() == server_exe
+
+
+def test_find_server_exe_falls_back_to_meipass_then_none(tmp_path, monkeypatch):
+    import darspack.mcp.launch as launch_mod
+
+    app_dir = tmp_path / "app"
+    app_dir.mkdir()
+    gui = app_dir / "DarsPack.exe"
+    gui.write_bytes(b"")
+    monkeypatch.setattr(launch_mod.sys, "executable", str(gui))
+    monkeypatch.setattr(launch_mod.sys, "argv", [str(gui)])
+    monkeypatch.delattr(launch_mod.sys, "_MEIPASS", raising=False)
+    assert launch_mod._find_server_exe() is None      # nothing bundled
+
+    unpacked = tmp_path / "meipass"
+    unpacked.mkdir()
+    bundled = unpacked / launch_mod.SERVER_EXE_NAME
+    bundled.write_bytes(b"")
+    monkeypatch.setattr(launch_mod.sys, "_MEIPASS", str(unpacked),
+                        raising=False)
+    assert launch_mod._find_server_exe() == bundled

@@ -25,7 +25,7 @@ def test_init_schema_is_idempotent(conn):
 
 def test_foreign_keys_enforced(conn):
     conn.execute("INSERT INTO subjects(name, normalized) VALUES ('ریاضی','ریاضی')")
-    with pytest.raises(Exception):
+    with pytest.raises(sqlite3.IntegrityError):
         conn.execute(
             """INSERT INTO files(original_name, name_norm, size_bytes, sha256,
                imported_at, subject_id) VALUES ('x','x',1,'ab','t',999)""")

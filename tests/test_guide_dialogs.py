@@ -28,7 +28,9 @@ def test_welcome_dialog_navigation_and_settings(qapp, tmp_path):
     assert dlg.stack.currentIndex() == 0
     assert not dlg.btn_prev.isEnabled()
     assert dlg.btn_next.text() == i18n.tr("welcome_next")
-    assert "۱" in dlg.indicator_lbl.text() or "1" in dlg.indicator_lbl.text()
+    # the default UI language is Persian: the step indicator must show
+    # Persian numerals (the exact template, so a lost i18n.num() fails)
+    assert dlg.indicator_lbl.text() == i18n.tr("welcome_step").format("۱", "۳")
 
     # Move to slide 2
     dlg.btn_next.click()

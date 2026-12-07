@@ -66,8 +66,24 @@ def test_exam_pack_dialog_and_export(tmp_path, qapp, monkeypatch):
         monkeypatch.setattr(dialogs.QFileDialog, "getSaveFileName", lambda *args, **kw: (str(export_target), "ZIP"))
         monkeypatch.setattr(dialogs.QMessageBox, "information", lambda *args, **kw: None)
 
+        # keep a handle on the worker thread: _create_finished drops the
+        # dialog's reference, and a thread still running at teardown would
+        # abort the process when its parent dialog is destroyed
+        threads = []
+        real_start_worker = dialogs.start_worker
+
+        def capturing_start_worker(worker, parent=None):
+            thread = real_start_worker(worker, parent)
+            threads.append(thread)
+            return thread
+
+        monkeypatch.setattr(dialogs, "start_worker", capturing_start_worker)
         dlg._create_package()
         assert export_target.exists()
+        import shiboken6
+        for thread in threads:
+            if shiboken6.isValid(thread):
+                assert thread.wait(10000)
 
         # Verify package integrity
         with zipfile.ZipFile(export_target, "r") as zf:

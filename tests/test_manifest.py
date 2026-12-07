@@ -334,7 +334,6 @@ def test_duplicate_display_names_disambiguated_by_arc_key(tmp_path):
 
     entries = read_manifest(out)
     assert len(entries) == 2
-    assert {e["path"] for e in entries} == {e["path"] for e in entries}
     assert len({e["path"] for e in entries}) == 2          # unique arc keys
     assert {e["chapter"] for e in entries} == {1, 2}       # each keeps its own
 

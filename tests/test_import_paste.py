@@ -1,7 +1,7 @@
 """Import dialog: Downloads default folder and Ctrl+V paste (2026-11-27)."""
 from pathlib import Path
 
-from PySide6.QtCore import QMimeData, QUrl
+from PySide6.QtCore import QMimeData, Qt, QUrl
 
 from darspack.ui.dialogs import downloads_dir, paths_from_mime
 
@@ -54,3 +54,56 @@ def test_paths_from_mime_text_only_or_none():
     mime.setText("just text")
     assert paths_from_mime(mime) == []
     assert paths_from_mime(None) == []
+
+
+# --- the dialog's own Ctrl+V path (the docstring's promise) ------------------
+
+class _ClipboardParent:
+    def __init__(self):
+        self.calls = []
+
+    def run_import_worker(self, paths, keep=False):
+        self.calls.append((list(paths), keep))
+
+
+def _paste_dialog(qapp):
+    from darspack.ui.dialogs import ImportDialog
+    dlg = ImportDialog(None)
+    parent = _ClipboardParent()
+    dlg.parent_window = parent
+    return dlg, parent
+
+
+def test_ctrl_v_pastes_copied_files_into_the_import(qapp, tmp_path):
+    """Ctrl+V is the second entry into the same _start() as drag-and-drop:
+    the clipboard carries files copied in the file manager."""
+    from PySide6.QtTest import QTest
+    from PySide6.QtWidgets import QApplication
+
+    dlg, parent = _paste_dialog(qapp)
+    f = tmp_path / "پیست.pdf"
+    f.write_bytes(b"pasted")
+    mime = QMimeData()
+    mime.setUrls([QUrl.fromLocalFile(str(f))])
+    QApplication.clipboard().setMimeData(mime)
+    try:
+        QTest.keyClick(dlg, Qt.Key_V, Qt.ControlModifier)
+    finally:
+        QApplication.clipboard().clear()
+    # toLocalFile() speaks forward slashes on Windows, like Qt does
+    assert parent.calls == [([f.as_posix()], False)]
+
+
+def test_ctrl_v_with_no_file_urls_imports_nothing(qapp):
+    from PySide6.QtTest import QTest
+    from PySide6.QtWidgets import QApplication
+
+    dlg, parent = _paste_dialog(qapp)
+    mime = QMimeData()
+    mime.setText("plain text, not files")
+    QApplication.clipboard().setMimeData(mime)
+    try:
+        QTest.keyClick(dlg, Qt.Key_V, Qt.ControlModifier)
+    finally:
+        QApplication.clipboard().clear()
+    assert parent.calls == []
