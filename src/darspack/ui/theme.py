@@ -1831,7 +1831,14 @@ def apply_theme(app, name: str) -> None:
     PALETTE.clear()
     PALETTE.update(pal)
     apply_palette(app, palette=dict(pal))
-    app.setStyleSheet(qss)
+    # Setting an identical stylesheet still repolishes every widget.
+    # Late in a long run — hundreds of theme switches in the test suite,
+    # a big live window tree — that repolish is minutes of wasted work;
+    # on Windows CI one redundant re-apply stalled a whole job past its
+    # 20-minute timeout. The same text means the same look, so skip it;
+    # the palette and the native frames below are still re-applied.
+    if qss != app.styleSheet():
+        app.setStyleSheet(qss)
     # The native frame is not part of the stylesheet: every window that is
     # already open (the Settings dialog previews themes live) is repainted
     # in the new colours here.
