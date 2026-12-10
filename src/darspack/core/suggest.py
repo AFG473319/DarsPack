@@ -186,11 +186,34 @@ def suggest(filename_stem: str, subjects=None, learned: dict | None = None) -> d
 # saved file; suggest() consumes the table via load_hints(). Pre-fill only —
 # nothing here ever touches a file's stored subject.
 
+_CAMERA_PREFIXES = ("img", "dsc", "scan", "photo", "screenshot", "vid", "doc")
+
+
+def is_hint_stopword(key: str) -> bool:
+    """Tokens that say nothing about a subject and must never be learned:
+    «فصل»/«درس», number words, kind keywords, grade words, pure numbers
+    and camera/scanner prefixes (IMG_2026 → «img 2026»)."""
+    if not key or len(key) < 3 or key.isdigit():
+        return True
+    if key in ("فصل", "درس", "جزوه") or key in _WORD_NUMBERS or key in _ORDINALS:
+        return True
+    if any(key == hint or key in hint.split() for hint, _ in _KIND_HINT_KEYS):
+        return True
+    if any(key == grade for grade in _GRADES):
+        return True
+    return key.lower().startswith(_CAMERA_PREFIXES)
+
+
 def learn_hint(conn, token: str, subject_name: str) -> None:
-    """Record/refresh one token→subject vote from a confirmed save."""
+    """Record/refresh one token→subject vote from a confirmed save.
+
+    A vote for the SAME subject adds a hit; a vote for a DIFFERENT
+    subject replaces the rule and restarts at 1 hit, so a token the class
+    uses for several subjects never reaches the hits >= 2 threshold.
+    """
     from . import db as _db
     key = match_key(token)
-    if len(key) < 3:
+    if is_hint_stopword(key):
         return
     subject_id = _db.get_or_create(conn, "subjects", subject_name)
     if subject_id is None:
@@ -200,7 +223,9 @@ def learn_hint(conn, token: str, subject_name: str) -> None:
         """INSERT INTO hint_rules(token, subject_id, hits, last_used)
            VALUES (?, ?, 1, ?)
            ON CONFLICT(token) DO UPDATE SET
-             hits = hits + 1, subject_id = excluded.subject_id,
+             hits = CASE WHEN hint_rules.subject_id = excluded.subject_id
+                         THEN hint_rules.hits + 1 ELSE 1 END,
+             subject_id = excluded.subject_id,
              last_used = excluded.last_used""",
         (key, subject_id, now))
 

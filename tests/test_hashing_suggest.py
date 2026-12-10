@@ -299,3 +299,21 @@ def test_learn_hint_with_subject_that_normalizes_to_empty(tmp_path):
             "SELECT COUNT(*) c FROM subjects").fetchone()["c"] == 0
     finally:
         conn.close()
+
+
+def test_learn_hint_skips_stopwords_and_resets_on_conflict(tmp_path):
+    # noise tokens never vote; a conflicting vote restarts at 1 hit so a
+    # token shared by two subjects never reaches the hits >= 2 threshold
+    from darspack.core import db
+    from darspack.core.suggest import learn_hint, load_hints
+    conn = db.connect(tmp_path / 'lib.db')
+    db.init_schema(conn)
+    with conn:
+        for noise in ('فصل', 'نهم', 'img', '2026', 'نمونه', 'دوازده'):
+            learn_hint(conn, noise, 'ریاضی')
+        assert load_hints(conn) == {}
+        learn_hint(conn, 'رضایی', 'ریاضی')
+        learn_hint(conn, 'رضایی', 'ریاضی')
+        assert load_hints(conn)['رضایی']['hits'] == 2
+        learn_hint(conn, 'رضایی', 'فارسی')
+        assert load_hints(conn)['رضایی'] == {'subject': 'فارسی', 'hits': 1}
