@@ -35,7 +35,7 @@ import re
 from pathlib import Path
 
 from .normalize import match_key
-from .pdftext import stream_text
+from .pdftext import pdf_title, stream_text
 from .suggest import (DEFAULT_SUBJECTS, KIND_HINT_KEYS, MAX_CHAPTER,  # noqa: F401
                       WORD_NUMBERS, parse_number, _NUMBER_WORDS,  # noqa: F401
                       _CHAPTER_RE, _LESSON_RE)
@@ -280,7 +280,10 @@ def _read_office(path: Path, suffix: str) -> str:
 def _read_pdf(path: Path) -> str:
     with path.open("rb") as fh:
         data = fh.read(PDF_SAMPLE_BYTES)
-    return stream_text(data, SAMPLE_CHARS)[:SAMPLE_CHARS]
+    # /Title first so it lands in the title zone; the body follows.
+    title = pdf_title(data)
+    body = stream_text(data, SAMPLE_CHARS)
+    return " ".join(part for part in (title, body) if part)[:SAMPLE_CHARS]
 
 
 def _count(haystack: str, phrase: str) -> int:

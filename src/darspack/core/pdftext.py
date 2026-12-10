@@ -32,6 +32,41 @@ _TJ_ARRAY_RE = re.compile(rb"\[(.*?)\]\s*TJ")
 _PAREN_RE = re.compile(rb"\((.*?)\)")
 
 
+#: `/Title (literal)` or `/Title <FEFF…hex>` in the Info dictionary.
+_TITLE_LIT_RE = re.compile(rb"/Title\s*\(((?:\\.|[^\\)])*)\)", re.DOTALL)
+_TITLE_HEX_RE = re.compile(rb"/Title\s*<([0-9A-Fa-f\s]+)>")
+
+
+def _decode_pdf_string(raw: bytes) -> str:
+    if raw.startswith(b"\xfe\xff"):
+        return raw[2:].decode("utf-16-be", errors="ignore")
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return raw.decode("latin-1", errors="ignore")
+
+
+def pdf_title(data: bytes) -> str:
+    """The document's /Title metadata, or "" — often correct in a
+    Word-exported PDF even when the body text is CID-garbled."""
+    m = _TITLE_HEX_RE.search(data)
+    if m:
+        hexstr = re.sub(rb"\s+", b"", m.group(1))
+        if len(hexstr) % 2:
+            hexstr += b"0"
+        try:
+            text = _decode_pdf_string(bytes.fromhex(hexstr.decode("ascii")))
+        except ValueError:
+            text = ""
+        if text.strip():
+            return " ".join(text.split())
+    m = _TITLE_LIT_RE.search(data)
+    if m:
+        raw = re.sub(rb"\\([()\\])", rb"\1", m.group(1))
+        return " ".join(_decode_pdf_string(raw).split())
+    return ""
+
+
 def stream_text(data: bytes, max_chars: int = 4000) -> str:
     """Join the text drawn by Tj/TJ operators, in stream order.
 

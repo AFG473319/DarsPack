@@ -171,3 +171,19 @@ def test_sample_text_broken_office_file_is_empty(tmp_path):
     with zipfile.ZipFile(q, 'w') as zf:
         zf.writestr('other.xml', '<x/>')
     assert sample_text(q) == ''
+
+
+def test_pdf_title_literal_and_utf16_hex():
+    from darspack.core.pdftext import pdf_title
+    assert pdf_title(b'<< /Title (Math Notes \\(ch 3\\)) >>') == 'Math Notes (ch 3)'
+    hexed = ('FEFF' + 'جزوه ریاضی'.encode('utf-16-be').hex()).encode()
+    assert pdf_title(b'<< /Title <' + hexed + b'> >>') == 'جزوه ریاضی'
+    assert pdf_title(b'%PDF-1.4 no info') == ''
+
+
+def test_sample_text_puts_pdf_title_first(tmp_path):
+    from darspack.core.detect import sample_text
+    hexed = ('FEFF' + 'جزوه ریاضی فصل 3'.encode('utf-16-be').hex()).encode()
+    p = tmp_path / 'IMG_1.pdf'
+    p.write_bytes(b'%PDF-1.4\n1 0 obj << /Title <' + hexed + b'> >> endobj\n')
+    assert sample_text(p).startswith('جزوه ریاضی فصل 3')
