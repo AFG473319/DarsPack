@@ -2454,6 +2454,7 @@ ACTION_FA = {
     "seed_subjects": "درس‌های پیش‌فرض",
     "backup": "پشتیبان‌گیری",
     "restore": "بازیابی از سطل زباله",
+    "delete_trash": "حذف دائمی از سطل زباله",
     "empty_trash": "پاک‌سازی سطل زباله",
     "exam_pack": "بسته شب امتحان",
 }
@@ -2845,7 +2846,7 @@ class StatsDialog(QDialog):
 
 
 class TrashDialog(QDialog):
-    """View deleted files in files/.trash/ with one-click restore and safe empty."""
+    """View deleted files in files/.trash/ with restore, permanent delete of the selection, and safe empty."""
 
     def __init__(self, parent, lib):
         super().__init__(parent)
@@ -2916,6 +2917,13 @@ class TrashDialog(QDialog):
         self.btn_restore.clicked.connect(self._restore_selected)
         btn_box.addWidget(self.btn_restore)
 
+        self.btn_delete_selected = QPushButton(tr("trash_delete_btn"))
+        self.btn_delete_selected.setObjectName("Danger")
+        self.btn_delete_selected.setIcon(icons.icon("trash-2", theme.PALETTE["danger"], 16))
+        self.btn_delete_selected.setIconSize(QSize(16, 16))
+        self.btn_delete_selected.clicked.connect(self._delete_selected_permanently)
+        btn_box.addWidget(self.btn_delete_selected)
+
         self.btn_empty = QPushButton(tr("trash_empty_btn"))
         self.btn_empty.setObjectName("Danger")
         self.btn_empty.setIcon(icons.icon("trash-2", theme.PALETTE["danger"], 16))
@@ -2942,12 +2950,14 @@ class TrashDialog(QDialog):
             self.table.hide()
             self.empty_label.show()
             self.btn_restore.setEnabled(False)
+            self.btn_delete_selected.setEnabled(False)
             self.btn_empty.setEnabled(False)
             return
 
         self.table.show()
         self.empty_label.hide()
         self.btn_restore.setEnabled(True)
+        self.btn_delete_selected.setEnabled(True)
         self.btn_empty.setEnabled(True)
 
         for row, it in enumerate(items):
@@ -3005,6 +3015,43 @@ class TrashDialog(QDialog):
             QMessageBox.warning(
                 self, tr("trash_title"),
                 tr("trash_restore_failed").format(i18n.num(len(failed_names))) + f"\n({', '.join(failed_names[:3])})")
+
+    def _delete_selected_permanently(self) -> None:
+        selected_rows = sorted(set(idx.row() for idx in self.table.selectedIndexes()))
+        trash_names = []
+        for r in selected_rows:
+            item = self.table.item(r, 0)
+            if item is not None and item.data(Qt.UserRole):
+                trash_names.append(item.data(Qt.UserRole))
+        if not trash_names:
+            QMessageBox.information(self, tr("trash_title"), tr("trash_delete_no_selection"))
+            return
+
+        if QMessageBox.question(
+            self,
+            tr("trash_delete_btn"),
+            tr("trash_delete_confirm").format(i18n.num(len(trash_names))),
+            QMessageBox.Yes | QMessageBox.No,
+            QMessageBox.No,
+        ) != QMessageBox.Yes:
+            return
+        try:
+            result = self.lib.delete_trash_files(trash_names)
+        except sqlite3.OperationalError:
+            QMessageBox.warning(self, tr("trash_delete_btn"),
+                                tr("trash_delete_failed"))
+            return
+        deleted, failed = result["deleted"], result["failed"]
+        if failed:
+            QMessageBox.information(
+                self, tr("trash_delete_btn"),
+                tr("trash_delete_partial").format(
+                    i18n.num(deleted), i18n.num(failed)))
+        else:
+            QMessageBox.information(
+                self, tr("trash_delete_btn"),
+                tr("trash_delete_done").format(i18n.num(deleted)))
+        self._reload()
 
     def _empty_trash(self) -> None:
         if QMessageBox.question(

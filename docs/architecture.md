@@ -179,6 +179,7 @@ package.zip
 When files are deleted from the library, they are not permanently destroyed. Instead, the physical file is moved to `files/.trash/`, its row in `files` is removed (cascading `file_tags`), and an atomic metadata sidecar is saved in `files/.trash_meta/{trash_name}.json` containing the original filename, stored name, subject, chapter, lesson, kind, tags, and original `imported_at` timestamp.
 - **TrashDialog:** Displays all trashed files with original names, subjects, sizes, and Jalali deletion dates.
 - **Restore:** Restores the file atomically to `files/`, handles name collisions (`~1`, `~2`), restores catalog metadata, and re-associates all tags.
+- **Delete Selected:** Permanently purges only the selected files (and their sidecars) from disk with confirmation; the rest of the trash is untouched. Logged as `delete_trash`.
 - **Empty Trash:** Permanently purges files and sidecars from disk with confirmation.
 
 ### 4.8 Exam Revision Pack Builder (بسته‌ساز شب امتحان)

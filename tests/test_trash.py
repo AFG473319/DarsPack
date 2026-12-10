@@ -1,4 +1,6 @@
+from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QApplication, QMessageBox, QTableWidget
+from darspack import i18n
 from darspack.core.library import Library
 from darspack.core.importer import import_file
 from darspack.core import db
@@ -337,7 +339,7 @@ def test_delete_trash_files_neutralizes_path_traversal(tmp_path):
         # and the file outside the library is untouched
         assert out == {"deleted": 0, "failed": 0, "failed_names": []}
         assert outside.is_file()
-        assert len(lib.list_trash()) == 3
+        assert {i["trash_name"] for i in lib.list_trash()} == set(names)
 
 
 def test_delete_trash_files_reports_locked_file_and_keeps_rest(tmp_path, monkeypatch):
@@ -361,3 +363,73 @@ def test_delete_trash_files_reports_locked_file_and_keeps_rest(tmp_path, monkeyp
         assert {i["trash_name"] for i in lib.list_trash()} == {names[1], names[2]}
         assert (lib.trash_meta_dir / f"{names[1]}.json").is_file()
         assert not lib.conn.in_transaction
+
+
+def test_trash_dialog_deletes_only_selected_files(tmp_path, qapp, monkeypatch):
+    with Library(tmp_path / "lib") as lib:
+        # empty dialog: the permanent-delete button starts disabled
+        dlg = dialogs.TrashDialog(None, lib)
+        assert not dlg.btn_delete_selected.isEnabled()
+        dlg.close()
+
+        names = _trash_three(lib, tmp_path)
+        dlg = dialogs.TrashDialog(None, lib)
+        assert dlg.btn_delete_selected.isEnabled()
+
+        info_shown = []
+        monkeypatch.setattr(
+            dialogs.QMessageBox, "information",
+            lambda *a, **kw: info_shown.append(a[2] if len(a) > 2 else ""))
+        answers = iter([QMessageBox.No, QMessageBox.Yes])
+        monkeypatch.setattr(
+            dialogs.QMessageBox, "question",
+            lambda *a, **kw: next(answers))
+
+        # nothing selected: told so, nothing deleted, no confirmation asked
+        dlg._delete_selected_permanently()
+        from darspack.i18n import tr
+        assert info_shown == [tr("trash_delete_no_selection")]
+        assert len(lib.list_trash()) == 3
+
+        # confirm says No: the selection survives untouched
+        dlg.table.selectRow(0)
+        dlg._delete_selected_permanently()
+        assert len(lib.list_trash()) == 3
+        dlg.table.clearSelection()
+
+        # select only the first row, confirm Yes: only it is purged
+        dlg.table.selectRow(0)
+        first_name = dlg.table.item(0, 0).data(Qt.UserRole)
+        assert first_name in names
+        dlg._delete_selected_permanently()
+        remaining = {i["trash_name"] for i in lib.list_trash()}
+        assert remaining == set(names) - {first_name}
+        assert dlg.table.rowCount() == 2
+        assert info_shown[-1] == tr("trash_delete_done").format(i18n.num(1))
+        dlg.close()
+
+
+def test_trash_dialog_delete_selected_reports_busy_database(tmp_path, qapp, monkeypatch):
+    """Same lock guard as _empty_trash: a busy database must warn with
+    the delete-specific message instead of reaching the crash dialog."""
+    import sqlite3 as _sq
+    with Library(tmp_path / "lib") as lib:
+        _trash_three(lib, tmp_path)
+
+        def busy(self, trash_names):
+            raise _sq.OperationalError("database is locked")
+
+        monkeypatch.setattr(type(lib), "delete_trash_files", busy)
+        monkeypatch.setattr(dialogs.QMessageBox, "question",
+                            staticmethod(lambda *a, **kw: QMessageBox.Yes))
+        shown = []
+        monkeypatch.setattr(dialogs.QMessageBox, "warning",
+                            staticmethod(
+                                lambda *a, **kw: shown.append(a[2] if len(a) > 2 else "")))
+        dlg = dialogs.TrashDialog(None, lib)
+        dlg.table.selectRow(0)
+        dlg._delete_selected_permanently()
+        from darspack.i18n import tr
+        assert shown == [tr("trash_delete_failed")]
+        assert len(lib.list_trash()) == 3
+        dlg.close()
