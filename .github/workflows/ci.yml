@@ -94,7 +94,20 @@ jobs:
       # these, importing QtGui fails with `libEGL.so.1: cannot open shared
       # object file`. Same list as README.md / docs/dependencies.md.
       - name: Install Qt system libraries
-        run: sudo apt-get update && sudo apt-get install -y libegl1 libgl1 libxkbcommon0 libfontconfig1 libdbus-1-3
+        run: |
+          # apt-get update on a fresh runner can return success with a
+          # partial package list (only some repos fetched), which then
+          # fails the install with "Unable to locate package libegl1".
+          # Retry the update until the Ubuntu lists actually contain
+          # libegl1 before installing.
+          for attempt in 1 2 3; do
+            sudo apt-get update || true
+            if apt-cache policy libegl1 | grep -qE 'Candidate: [0-9]'; then
+              break
+            fi
+            sleep 10
+          done
+          sudo apt-get install -y libegl1 libgl1 libxkbcommon0 libfontconfig1 libdbus-1-3
 
       - uses: actions/setup-python@v5
         with:
@@ -194,7 +207,20 @@ jobs:
       - uses: actions/checkout@v5
 
       - name: Install Qt system libraries
-        run: sudo apt-get update && sudo apt-get install -y libegl1 libgl1 libxkbcommon0 libfontconfig1 libdbus-1-3
+        run: |
+          # apt-get update on a fresh runner can return success with a
+          # partial package list (only some repos fetched), which then
+          # fails the install with "Unable to locate package libegl1".
+          # Retry the update until the Ubuntu lists actually contain
+          # libegl1 before installing.
+          for attempt in 1 2 3; do
+            sudo apt-get update || true
+            if apt-cache policy libegl1 | grep -qE 'Candidate: [0-9]'; then
+              break
+            fi
+            sleep 10
+          done
+          sudo apt-get install -y libegl1 libgl1 libxkbcommon0 libfontconfig1 libdbus-1-3
 
       - uses: actions/setup-python@v5
         with:
