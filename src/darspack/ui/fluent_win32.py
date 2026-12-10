@@ -46,7 +46,17 @@ def _window_handle(window) -> int:
         app = QGuiApplication.instance()
         if app is not None and app.platformName() == "offscreen":
             return 0
-        return int(window.winId())
+        # Never *create* a handle here: winId() on a window that has not
+        # been shown yet forces native handles onto its ancestors too —
+        # polish_dialog runs in dialog constructors, and that turned the
+        # main window's central widget into a native child HWND. Windows
+        # then routes WM_SETCURSOR to that child, Qt stops updating it,
+        # and the last cursor (the share button's pointing hand) stuck
+        # over the whole window. Windows without a handle yet are themed
+        # by theme._WindowFrameStyler when they are shown.
+        if not window.isWindow() or not window.internalWinId():
+            return 0
+        return int(window.internalWinId())
     except Exception:
         return 0
 

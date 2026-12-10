@@ -31,3 +31,29 @@ def test_malformed_colour_is_rejected_not_guessed():
         except ValueError:
             continue
         raise AssertionError(f"{bad!r} should be rejected")
+
+
+def test_handle_lookup_never_creates_a_native_window(monkeypatch):
+    """Regression: winId() on an unshown dialog made the main window's
+    central widget a native child HWND, and the last cursor (pointing
+    hand after LAN sharing) then stuck over the whole window. The helper
+    must only read an existing handle, never force one into existence."""
+    import sys
+    from darspack.ui import fluent_win32
+
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr("PySide6.QtGui.QGuiApplication.instance",
+                        staticmethod(lambda: None))
+
+    def boom():
+        raise AssertionError("winId() creates a native handle")
+
+    unshown = SimpleNamespace(isWindow=lambda: True, internalWinId=lambda: 0,
+                              winId=boom)
+    assert fluent_win32._window_handle(unshown) == 0
+    child = SimpleNamespace(isWindow=lambda: False, internalWinId=lambda: 42,
+                            winId=boom)
+    assert fluent_win32._window_handle(child) == 0
+    shown = SimpleNamespace(isWindow=lambda: True, internalWinId=lambda: 42,
+                            winId=boom)
+    assert fluent_win32._window_handle(shown) == 42
