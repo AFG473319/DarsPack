@@ -81,10 +81,15 @@ def window(tmp_path, qapp):
     # timeout (CI #92/#94). Qt removes the filter when its window is
     # destroyed. close() also stops the share server and background
     # workers, which the bare lib.close() above never did.
+    from PySide6.QtCore import QEvent
     from PySide6.QtWidgets import QApplication
 
     win.close()
     win.deleteLater()
+    # processEvents() alone does NOT run DeferredDelete events, so the
+    # window (and its app-wide filter) leaked and the file slowed to a
+    # crawl. Deliver the deletes explicitly.
+    QApplication.sendPostedEvents(None, QEvent.DeferredDelete)
     QApplication.processEvents()
 
 
@@ -303,9 +308,16 @@ def test_tooltips_are_reserved_for_elided_text_and_icon_buttons(window, qapp):
     import_file(window.lib, short)
     import_file(window.lib, long_path)
     window.refresh()
-    window.resize(1000, 640)
+    # Wide enough that the stretched name column gets real room: the six
+    # fixed columns alone take ~668 px, so at 1000 px it shrank to ~100.
+    window.resize(1400, 640)
     window.show()
-    qapp.processEvents()
+    handle = window.windowHandle()
+    for _ in range(20):    # bounded expose poll, as in _show()
+        if handle is not None and handle.isExposed():
+            break
+        QTest.qWait(50)
+    qapp.processEvents()   # flush the stretch layout before measuring
     try:
         model = window.table.model()
         indexes = {model.index(row, 0).data(): model.index(row, 0)
