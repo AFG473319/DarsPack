@@ -84,6 +84,20 @@ from .suggest import SUBJECT_ALIASES as _SUBJECT_ALIASES  # noqa: E402
 
 _TEXT_SUFFIXES = {".txt", ".md", ".csv", ".json", ".log"}
 
+#: Office files are zips of XML. Title metadata first (it lands in the
+#: title zone), then the first body parts. Stdlib zipfile only.
+_OFFICE_PARTS = {
+    ".docx": ("docProps/core.xml", "word/document.xml"),
+    ".pptx": ("docProps/core.xml", "ppt/slides/slide1.xml",
+              "ppt/slides/slide2.xml"),
+    ".odt": ("meta.xml", "content.xml"),
+    ".odp": ("meta.xml", "content.xml"),
+}
+#: Uncompressed bytes read per part — bounds a zip bomb.
+OFFICE_PART_BYTES = 512 * 1024
+_XML_TAG_RE = re.compile(r"<[^>]+>")
+_XML_TITLE_RE = re.compile(r"<dc:title>(.*?)</dc:title>", re.S)
+
 # _CHAPTER_RE / _LESSON_RE come from suggest (shared, whole-word).
 
 #: Letters only (Unicode): used by the readability gate.
@@ -108,6 +122,8 @@ def sample_text(path) -> str:
             return _read_text(p)
         if suffix == ".pdf":
             return _read_pdf(p)
+        if suffix in _OFFICE_PARTS:
+            return _read_office(p, suffix)
     except (OSError, ValueError):
         # ValueError: a path with an embedded NUL (hand-edited input).
         return ""
@@ -223,6 +239,42 @@ def _read_text(path: Path) -> str:
                 continue
         return text[:SAMPLE_CHARS]
     return ""
+
+
+def _read_office(path: Path, suffix: str) -> str:
+    """Text of a .docx/.pptx/.odt/.odp: title first, then body XML.
+
+    Any broken/encrypted/odd zip yields "" — never an exception.
+    """
+    import html
+    import zipfile
+    pieces: list[str] = []
+    try:
+        with zipfile.ZipFile(path) as zf:
+            names = set(zf.namelist())
+            for part in _OFFICE_PARTS[suffix]:
+                if part not in names:
+                    continue
+                with zf.open(part) as fh:
+                    raw = fh.read(OFFICE_PART_BYTES).decode("utf-8", "ignore")
+                if part in ("docProps/core.xml", "meta.xml"):
+                    m = _XML_TITLE_RE.search(raw)
+                    if m:
+                        pieces.append(html.unescape(m.group(1)).strip())
+                    continue
+                # paragraph/run ends become spaces so words don't glue
+                text = _XML_TAG_RE.sub(" ", raw)
+                pieces.append(html.unescape(text))
+                if sum(len(p) for p in pieces) >= SAMPLE_CHARS:
+                    break
+    except (zipfile.BadZipFile, KeyError, RuntimeError, OSError,
+            EOFError, NotImplementedError, ValueError):
+        return ""
+    except Exception:
+        # zlib.error etc.: detection is a bonus, never an import failure
+        return ""
+    joined = " ".join(" ".join(pieces).split())
+    return joined[:SAMPLE_CHARS]
 
 
 def _read_pdf(path: Path) -> str:

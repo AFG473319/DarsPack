@@ -142,3 +142,32 @@ def test_chapter_majority_beats_table_of_contents():
     assert detect('ریاضی فصل 4 و فصل 5 مرور', 'ریاضی فصل 5')['chapter'] == 5
     # each named once, no hint -> earliest, as before
     assert detect('ریاضی فصل 4 و فصل 5 مرور', 'x')['chapter'] == 4
+
+
+def _make_docx(path, title, body):
+    import zipfile
+    with zipfile.ZipFile(path, 'w') as zf:
+        zf.writestr('docProps/core.xml', '<cp:coreProperties><dc:title>' + title + '</dc:title></cp:coreProperties>')
+        zf.writestr('word/document.xml', '<w:document><w:body><w:p><w:r><w:t>' + body + '</w:t></w:r></w:p></w:body></w:document>')
+
+
+def test_sample_text_reads_docx_title_and_body(tmp_path):
+    from darspack.core.detect import detect, sample_text
+    p = tmp_path / 'IMG_0001.docx'
+    _make_docx(p, 'جزوه ریاضی', 'مرور فصل 3 و تمرین فصل 3')
+    text = sample_text(p)
+    assert text.startswith('جزوه ریاضی') and 'فصل 3' in text
+    out = detect(text, 'IMG_0001')
+    assert out['subject'] == 'ریاضی' and out['chapter'] == 3
+
+
+def test_sample_text_broken_office_file_is_empty(tmp_path):
+    from darspack.core.detect import sample_text
+    p = tmp_path / 'bad.docx'
+    p.write_bytes(b'PK\x03\x04 not really a zip')
+    assert sample_text(p) == ''
+    q = tmp_path / 'empty.pptx'
+    import zipfile
+    with zipfile.ZipFile(q, 'w') as zf:
+        zf.writestr('other.xml', '<x/>')
+    assert sample_text(q) == ''
