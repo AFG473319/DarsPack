@@ -1160,6 +1160,10 @@ class ClassifyDialog(QDialog):
         self.table.setShowGrid(False)
         self.table.setAlternatingRowColors(True)
         self.table.setSelectionMode(QTableWidget.NoSelection)
+        # The columns are sized to fit (the name column stretches), so
+        # horizontal scrolling must never appear — it only made the name
+        # column look shifted/scrollable at the right edge.
+        self.table.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self.table.setItemDelegateForColumn(0, FileNameDelegate(self.table))
         header = self.table.horizontalHeader()
         header.setStretchLastSection(False)

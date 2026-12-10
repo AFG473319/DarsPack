@@ -397,3 +397,16 @@ def test_classify_table_top_corners_are_cut_to_the_frame(lib, qapp):
     top_right_x = top_left.x() + dlg.table.width() - 2
     assert image.pixelColor(top_right_x, top_left.y() + 1) == QColor(
         theme.PALETTE["surface"])
+
+
+def test_classify_table_never_scrolls_horizontally(lib, qapp):
+    """The name column looked pushed against the right edge as if the
+    table were scrolled sideways. The columns are sized to fit (name
+    stretches), so the horizontal scrollbar is disabled outright."""
+    from PySide6.QtCore import Qt
+
+    from darspack.ui.dialogs import ClassifyDialog
+    file_id = lib.conn.execute(
+        "SELECT id FROM files LIMIT 1").fetchone()["id"]
+    dlg = ClassifyDialog(None, lib, [file_id])
+    assert dlg.table.horizontalScrollBarPolicy() == Qt.ScrollBarAlwaysOff

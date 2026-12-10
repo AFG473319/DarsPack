@@ -1489,7 +1489,7 @@ QTableWidget::item {
     padding: 0 10px; border-bottom: 1px solid $border_soft;
 }
 QTableWidget#InlineEditTable::item {
-    padding: 0 3px;
+    padding: 0 10px;
 }
 QTableWidget::item:selected { background: $selection; color: $selection_text; }
 
