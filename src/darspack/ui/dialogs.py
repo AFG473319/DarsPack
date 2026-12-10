@@ -1123,6 +1123,10 @@ class ClassifyDialog(QDialog):
         suggestion, and saving still goes through the user's review."""
         super().__init__(parent)
         self.lib = lib
+        # Set by _cancel_import: the batch was undone (files trashed), so
+        # the caller reports that instead of a normal import-done.
+        self.import_cancelled = False
+        self.cancelled_count = 0
         self.setWindowTitle(tr("classify_title"))
         # M22: an id may have vanished between the import and this dialog
         # (second instance, or a phone delete while sharing) — drop the
@@ -1322,8 +1326,15 @@ class ClassifyDialog(QDialog):
         save.setDefault(False)
         save.setAutoDefault(False)
         save.clicked.connect(self._save_all)
+        # «بعداً» keeps the files for later classification; cancelling the
+        # import is the other intent a user may have here — undo the batch
+        # (files go to the trash, restorable) instead of keeping them.
+        cancel_import = QPushButton(tr("classify_cancel_import"))
+        cancel_import.setObjectName("Secondary")
+        cancel_import.clicked.connect(self._cancel_import)
         buttons.addWidget(save)
         buttons.addWidget(later)
+        buttons.addWidget(cancel_import)
         buttons.addStretch(1)
         layout.addLayout(buttons)
         polish_dialog(self, 1100)
@@ -1414,6 +1425,36 @@ class ClassifyDialog(QDialog):
         if skipped:
             QMessageBox.information(self, self.windowTitle(), tr("err_file_gone"))
         self.accept()
+
+    def _cancel_import(self) -> None:
+        """Undo this import batch: move its files to the trash (restorable
+        from there) and close without saving. Distinct from «بعداً»,
+        which keeps the files and only postpones classifying them."""
+        if not self.rows:
+            self.reject()
+            return
+        answer = QMessageBox.question(
+            self, tr("classify_cancel_import"),
+            tr("classify_cancel_confirm").format(num(len(self.rows))),
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+        if answer != QMessageBox.Yes:
+            return
+        trashed = 0
+        for fid, *_rest in self.rows:
+            try:
+                self.lib.move_to_trash(fid)
+            except (OSError, KeyError, sqlite3.OperationalError):
+                continue            # one locked file must not abort the rest
+            trashed += 1
+        if trashed:
+            try:
+                with self.lib.conn:
+                    db.log(self.lib.conn, "import_cancel", f"{trashed} files")
+            except sqlite3.OperationalError:
+                pass
+        self.import_cancelled = True
+        self.cancelled_count = trashed
+        self.reject()
 
 
 class VerifyReportDialog(QDialog):
@@ -2721,8 +2762,12 @@ class PackageProgressDialog(QDialog):
     Modelled on StatsProgressDialog.
     """
 
-    def __init__(self, parent, title: str, label: str):
+    def __init__(self, parent, title: str, label: str,
+                 worker_attr: str = "_pkg_worker"):
         super().__init__(parent)
+        # Attribute on the parent window holding the worker to cancel —
+        # "_pkg_worker" for package work, "_worker" for an import.
+        self._worker_attr = worker_attr
         self.setWindowTitle(title)
         layout = QVBoxLayout(self)
         self._label = QLabel(label)
@@ -2746,9 +2791,10 @@ class PackageProgressDialog(QDialog):
 
     def _cancel(self) -> None:
         parent = self.parent()
-        worker = getattr(parent, "_pkg_worker", None)
-        if worker is not None:
-            worker.cancel()
+        worker = getattr(parent, self._worker_attr, None)
+        cancel = getattr(worker, "cancel", None)
+        if callable(cancel):
+            cancel()
         super().reject()
 
     def reject(self) -> None:

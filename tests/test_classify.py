@@ -410,3 +410,37 @@ def test_classify_table_never_scrolls_horizontally(lib, qapp):
         "SELECT id FROM files LIMIT 1").fetchone()["id"]
     dlg = ClassifyDialog(None, lib, [file_id])
     assert dlg.table.horizontalScrollBarPolicy() == Qt.ScrollBarAlwaysOff
+
+
+def test_classify_cancel_import_trashes_the_batch(lib, qapp, monkeypatch):
+    """«لغو ورود فایل‌ها» undoes the import: the files move to the trash
+    (restorable), the catalog rows go, and the dialog reports the cancel
+    instead of a normal save — unlike «بعداً», which keeps the files."""
+    from PySide6.QtWidgets import QMessageBox
+
+    from darspack.core.search import search
+    from darspack.ui.dialogs import ClassifyDialog
+    ids = [r["id"] for r in lib.conn.execute("SELECT id FROM files")]
+    monkeypatch.setattr(QMessageBox, "question",
+                        staticmethod(lambda *a, **k: QMessageBox.Yes))
+    dlg = ClassifyDialog(None, lib, ids)
+    dlg._cancel_import()
+    assert dlg.import_cancelled is True
+    assert dlg.cancelled_count == len(ids)
+    assert search(lib.conn) == []                 # catalog rows gone
+    assert lib.list_trash()                       # …but restorable from trash
+
+
+def test_classify_cancel_import_declined_keeps_files(lib, qapp, monkeypatch):
+    """Answering No to the confirm dialog keeps every file imported."""
+    from PySide6.QtWidgets import QMessageBox
+
+    from darspack.core.search import unclassified_count
+    from darspack.ui.dialogs import ClassifyDialog
+    ids = [r["id"] for r in lib.conn.execute("SELECT id FROM files")]
+    monkeypatch.setattr(QMessageBox, "question",
+                        staticmethod(lambda *a, **k: QMessageBox.No))
+    dlg = ClassifyDialog(None, lib, ids)
+    dlg._cancel_import()
+    assert dlg.import_cancelled is False
+    assert unclassified_count(lib.conn) == len(ids)
