@@ -36,8 +36,9 @@ from pathlib import Path
 
 from .normalize import match_key
 from .pdftext import stream_text
-from .suggest import (DEFAULT_SUBJECTS, KIND_HINT_KEYS, MAX_CHAPTER,
-                      WORD_NUMBERS)
+from .suggest import (DEFAULT_SUBJECTS, KIND_HINT_KEYS, MAX_CHAPTER,  # noqa: F401
+                      WORD_NUMBERS, parse_number,  # noqa: F401
+                      _CHAPTER_RE, _LESSON_RE)
 
 #: Characters kept from a sample. Four thousand characters is roughly
 #: the first page or two of a school handout — enough for a title,
@@ -83,8 +84,7 @@ from .suggest import SUBJECT_ALIASES as _SUBJECT_ALIASES  # noqa: E402
 
 _TEXT_SUFFIXES = {".txt", ".md", ".csv", ".json", ".log"}
 
-_CHAPTER_RE = re.compile(r"فصل\s*([0-9]{1,2})")
-_LESSON_RE = re.compile(r"درس\s*([0-9]{1,2})")
+# _CHAPTER_RE / _LESSON_RE come from suggest (shared, whole-word).
 
 #: Letters only (Unicode): used by the readability gate.
 _LETTER_RE = re.compile(r"[^\W\d_]", re.UNICODE)
@@ -290,18 +290,12 @@ def _pick(scores: dict[str, float]) -> tuple[str | None, float, bool]:
 
 
 def _field_number(text_key: str, label: str, pattern) -> int | None:
-    """«فصل ۳» / «فصل سه» in a normalized text; None when absent."""
-    if not text_key:
-        return None
-    match = pattern.search(text_key)
-    if match:
-        number = int(match.group(1))
-        if 1 <= number <= MAX_CHAPTER:
-            return number
-    for word, number in WORD_NUMBERS.items():
-        if f"{label} {word}" in text_key:
-            return number
-    return None
+    """«فصل ۳» / «فصل سه» in a normalized text; None when absent.
+
+    Delegates to suggest.parse_number so filename and content parsing
+    can never disagree (whole words, longest-first, ordinals, 1..MAX).
+    """
+    return parse_number(text_key, label, pattern)
 
 
 def _kind(text_key: str, name_key: str) -> tuple[str | None, float, bool]:

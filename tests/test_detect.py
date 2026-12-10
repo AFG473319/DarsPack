@@ -121,3 +121,13 @@ def test_confidence_bands():
     assert confidence_band(0.60) == "medium"
     assert confidence_band(0.45) == "low"
     assert confidence_band(0.10) == "none"
+
+
+def test_content_numbers_share_the_filename_parser():
+    # «فصل دوازده» was read as 2 in content; one shared parser now
+    from darspack.core.detect import _field_number, _CHAPTER_RE
+    from darspack.core.normalize import match_key
+    assert _field_number(match_key('مرور فصل دوازده'), 'فصل', _CHAPTER_RE) == 12
+    assert _field_number(match_key('فصل 123'), 'فصل', _CHAPTER_RE) is None
+    assert _field_number(match_key('فصلنامه 3'), 'فصل', _CHAPTER_RE) is None
+
