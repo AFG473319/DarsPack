@@ -1150,6 +1150,9 @@ class ClassifyDialog(QDialog):
                    tr("meta_year"), tr("meta_tags_col")]
         self.table = QTableWidget(len(file_ids), len(headers))
         self.table.setObjectName("InlineEditTable")
+        # The header's square top corners must follow the table frame's
+        # rounded corners instead of poking out past them.
+        theme.rounded_table_corners(self.table)
         self.table.setFocusPolicy(Qt.ClickFocus)
         self.table.setHorizontalHeaderLabels(headers)
         self.table.verticalHeader().setVisible(False)

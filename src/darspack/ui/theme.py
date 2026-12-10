@@ -23,8 +23,8 @@ from PySide6.QtGui import (
     QColor, QFontDatabase, QFontMetrics, QPainter, QPainterPath, QPalette, QPen,
 )
 from PySide6.QtWidgets import (
-    QApplication, QComboBox, QListView, QMenu, QStyle, QStyledItemDelegate,
-    QWidget,
+    QApplication, QComboBox, QListView, QMenu, QStyle,
+    QStyledItemDelegate, QWidget,
 )
 
 from .. import asset_path
@@ -1513,9 +1513,11 @@ QHeaderView::section {
 }
 QHeaderView::section:first {
     $header_first_radius
+    $header_first_border
 }
 QHeaderView::section:last {
     $header_last_radius
+    $header_last_border
 }
 QHeaderView::section:vertical {
     background: $header; color: $muted; border: none; border-left: 1px solid $border;
@@ -1676,12 +1678,25 @@ def build_qss(palette: dict | None = None, font_size: float | None = None) -> st
     values["nav_badge_padding"] = "6px 16px 6px 38px" if is_fa else "6px 38px 6px 16px"
     values["filter_dropdown_padding"] = "3px 10px 3px 26px" if is_fa else "3px 26px 3px 10px"
     values["combo_dropdown_pos"] = "center right"
-    values["header_first_radius"] = (
-        "border-top-right-radius: 7px;" if is_fa else "border-top-left-radius: 7px;"
-    )
-    values["header_last_radius"] = (
-        "border-top-left-radius: 7px;" if is_fa else "border-top-right-radius: 7px;"
-    )
+    # Qt's :first/:last header pseudo-states follow VISUAL order (leftmost
+    # section on screen), not logical column order — in RTL the leftmost
+    # section is the LAST column. So :first always owns the table's
+    # top-LEFT corner and :last its top-RIGHT corner, in either language
+    # (the old fa branch had this backwards, rounding the inner corners
+    # at the section boundary and leaving the outer ones square).
+    values["header_first_radius"] = "border-top-left-radius: 7px;"
+    values["header_last_radius"] = "border-top-right-radius: 7px;"
+    # A radius alone does nothing here: with `border: none` the header
+    # painter fills the section's square rect, so its corners poke out
+    # past the table's rounded frame. Giving the FIRST/LAST section a
+    # same-colour border on its outer (top + side) edges makes Qt clip
+    # the background to the radius above — the colour matches $header,
+    # so the added border itself is invisible.
+    _hb = values.get("header", "")
+    values["header_first_border"] = (
+        f"border-top: 1px solid {_hb}; border-left: 1px solid {_hb};")
+    values["header_last_border"] = (
+        f"border-top: 1px solid {_hb}; border-right: 1px solid {_hb};")
     qss = _QSS.substitute(values)
     scale = font_scale(font_size)
     if scale != 1.0:
@@ -1730,6 +1745,86 @@ LIGHT_TITLEBAR_THEMES = frozenset(
 def theme_overrides(name: str) -> dict:
     """The complete palette for a theme name; unknown names fall back to dark."""
     return THEMES.get(name, DARK_PALETTE)
+
+
+class _TableCornerCutout(QWidget):
+    """One 9x9 overlay that repaints a table's square top corner into the
+    rounded frame arc.
+
+    QTableWidget's QSS frame is rounded (8px), but the header view and its
+    sections paint square corners that poke out past that frame — a visible
+    square tip at each top corner. Section radii cannot fix it: the clipped
+    corner reveals the header's own square background, and painting the
+    cut-out from the header's paintEvent does not composite reliably. So a
+    tiny mouse-transparent overlay on top of the corner repaints everything
+    outside the frame's inner arc (radius 8 minus the 1px border) in the
+    table surface colour, leaving the frame arc itself intact. Constants
+    must match QTableWidget's QSS border (1px) and border-radius (8px).
+    """
+
+    _SIZE = 9       # radius 8 + border 1: covers the whole corner tip
+    _RADIUS = 8
+    _FRAME = 1
+
+    def __init__(self, table, side: str):
+        super().__init__(table)
+        self._side = side                # "left" or "right"
+        self.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+        self.setFixedSize(self._SIZE, self._SIZE)
+
+    def paintEvent(self, event) -> None:
+        super().paintEvent(event)
+        r, f, s = self._RADIUS, self._FRAME, self._SIZE
+        inner = r - f                    # arc the frame border follows
+        if self._side == "left":
+            centre = (r, r)              # table coords == overlay coords
+        else:
+            centre = (s - r, r)          # overlay hugs the right edge
+        square = QPainterPath()
+        square.addRect(QRectF(0, 0, s, s))
+        arc = QPainterPath()
+        arc.addEllipse(QRectF(centre[0] - inner, centre[1] - inner,
+                              2 * inner, 2 * inner))
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing)
+        painter.setPen(Qt.NoPen)
+        painter.fillPath(square.subtracted(arc), QColor(PALETTE["surface"]))
+        painter.end()
+
+
+class _CornerRepositioner(QObject):
+    """Keeps the corner cut-out overlays pinned to the table's top corners
+    (and on top of the header) across resizes."""
+
+    def __init__(self, table, cutouts):
+        super().__init__(table)
+        self._table = table
+        self._cutouts = cutouts
+        table.installEventFilter(self)
+        self._place()
+
+    def _place(self) -> None:
+        size = _TableCornerCutout._SIZE
+        for cutout in self._cutouts:
+            x = 0 if cutout._side == "left" else self._table.width() - size
+            cutout.move(x, 0)
+            cutout.raise_()
+            cutout.show()
+
+    def eventFilter(self, watched, event) -> bool:
+        if watched is self._table and event.type() == QEvent.Resize:
+            self._place()
+        return super().eventFilter(watched, event)
+
+
+def rounded_table_corners(table) -> list:
+    """Give a QTableWidget clean top corners that follow its rounded frame.
+
+    Returns the two overlay widgets (left, right)."""
+    left = _TableCornerCutout(table, "left")
+    right = _TableCornerCutout(table, "right")
+    _CornerRepositioner(table, (left, right))
+    return [left, right]
 
 
 def theme_is_dark(name: str) -> bool:
