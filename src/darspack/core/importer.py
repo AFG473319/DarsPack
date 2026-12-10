@@ -143,6 +143,24 @@ def _build_prefill(meta: dict, clean: dict, detected: dict | None) -> dict | Non
     return prefill
 
 
+# Detected chapter/lesson/kind at or above this score are stored at
+# import. Only content matches clear it (text 0.75 / 0.65); filename-only
+# hits (0.50 / 0.45) stay suggestions — the filename heuristic already
+# fills those columns.
+STORE_CONFIDENCE = 0.60
+
+
+def _confident_fields(detected: dict | None) -> dict:
+    """chapter/lesson/kind values sure enough to write to the catalog."""
+    if not detected or detected.get("source") == "none":
+        return {}
+    scores = detected.get("field_confidence") or {}
+    return {field: detected[field]
+            for field in ("chapter", "lesson", "kind")
+            if detected.get(field) is not None
+            and scores.get(field, 0.0) >= STORE_CONFIDENCE}
+
+
 def _subject_names(conn) -> list[str] | None:
     """The library's own subject vocabulary, or None for the defaults.
 
@@ -172,7 +190,8 @@ def import_file(lib, src, meta: dict | None = None,
     detect: opt-in content detection (off by default, enabled by the
     «تشخیص خودکار از متن فایل» setting). It reads the first pages of
     the source and adds the guessed subject/chapter/lesson/kind to
-    `prefill`. Nothing detected is ever written to the catalog.
+    `prefill`. Content-confirmed chapter/lesson/kind (score >=
+    STORE_CONFIDENCE) are also stored; the subject never is.
     """
     if src is None or (isinstance(src, str) and not src.strip()):
         return ImportResult("error", "فایل پیدا نشد: —")
@@ -241,6 +260,15 @@ def import_file(lib, src, meta: dict | None = None,
             detected = None
         else:
             prefill = _build_prefill(meta, clean, detected)
+            # P0.3: a content-confirmed chapter/lesson/kind is stored, not
+            # just offered. Manifest values still win; the subject never
+            # auto-applies (see above).
+            for field, value in _confident_fields(detected).items():
+                if field == "kind":
+                    if not db.resolve_kind(raw_kind):
+                        kind = db.resolve_kind(value) or kind
+                elif field not in clean:
+                    clean[field] = value
 
     # Copy outside any transaction. The name is random — the file id
     # only exists after the INSERT — and a crash leaves a tmp_* file

@@ -575,7 +575,7 @@ def test_blank_string_in_batch_is_skipped(lib, monkeypatch):
     assert seen == []
 # --- opt-in content detection (off by default) -----------------------------
 
-def test_detection_prefills_but_never_stores(lib, tmp_path):
+def test_detection_stores_confident_fields_but_never_the_subject(lib, tmp_path):
     src = tmp_path / "IMG_0042.txt"
     src.write_text("جزوه ریاضی نهم فصل ۳", encoding="utf-8")
     result = import_file(lib, src, detect=True)
@@ -585,7 +585,26 @@ def test_detection_prefills_but_never_stores(lib, tmp_path):
     assert result.prefill["source"] == "content"
     row = lib.conn.execute("SELECT * FROM files").fetchone()
     assert row["subject_id"] is None      # pre-fill only — the core rule
-    assert row["chapter"] is None         # the filename had no chapter
+    assert row["chapter"] == 3            # P0.3: content-confirmed, stored
+
+
+def test_manifest_chapter_beats_stored_detection(lib, tmp_path):
+    src = tmp_path / "IMG_0046.txt"
+    src.write_text("جزوه ریاضی نهم فصل ۳", encoding="utf-8")
+    import_file(lib, src, meta={"chapter": 5}, detect=True)
+    row = lib.conn.execute("SELECT * FROM files").fetchone()
+    assert row["chapter"] == 5
+
+
+def test_filename_only_detection_is_not_promoted(lib, tmp_path):
+    from darspack.core import importer
+
+    detected = {"chapter": 4, "lesson": None, "kind": None,
+                "source": "filename",
+                "field_confidence": {"chapter": 0.50}}
+    assert importer._confident_fields(detected) == {}
+    detected["field_confidence"]["chapter"] = 0.75
+    assert importer._confident_fields(detected) == {"chapter": 4}
 
 
 def test_detection_is_off_unless_asked(lib, tmp_path):
