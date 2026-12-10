@@ -231,7 +231,8 @@ class ShareServer:
             kwargs={"poll_interval": 0.05}, daemon=True)
         self._thread.start()
         # H2: sharing ends by itself. A timer (not the UI) fires stop();
-        # the share dialog's poll notices the server is gone and closes.
+        # the main window's share watcher notices the server is gone
+        # (even with the share dialog closed) and clears the session.
         ttl = SHARE_TTL_SECONDS if ttl_seconds is None else ttl_seconds
         if ttl and ttl > 0:
             self._ttl_timer = threading.Timer(ttl, self._auto_stop)

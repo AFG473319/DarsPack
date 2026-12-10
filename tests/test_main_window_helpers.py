@@ -1212,9 +1212,7 @@ def test_reload_filters_preserves_unclassified_and_nav_sync(tmp_path, qapp):
             QApplication.processEvents()
 
 
-def test_share_log_rows_commit_immediately(tmp_path, qapp, monkeypatch):
-    from darspack.ui import dialogs
-
+def test_share_log_rows_commit_immediately(tmp_path, qapp):
     with Library(tmp_path / "lib") as lib:
         win = mw_module.MainWindow(
             lib.root,
@@ -1222,7 +1220,6 @@ def test_share_log_rows_commit_immediately(tmp_path, qapp, monkeypatch):
             tmp_path / "settings.json",
         )
         try:
-            monkeypatch.setattr(dialogs.ShareDialog, "exec", lambda self: 0)
             win.toggle_share()
             assert not win.lib.conn.in_transaction
         finally:
@@ -1231,6 +1228,84 @@ def test_share_log_rows_commit_immediately(tmp_path, qapp, monkeypatch):
             win.close()
             win.deleteLater()
             QApplication.processEvents()
+
+
+def test_closing_share_dialog_keeps_sharing_until_stop_pressed(window, qapp):
+    """The LAN card is dismissible without ending the session: closing it
+    leaves the server running behind the persistent InfoBar, the bar's
+    action reopens a fresh card, and only the card's stop button (here
+    exercised via stop_share, as the toolbar button also does) ends it."""
+    from PySide6.QtWidgets import QApplication, QPushButton
+
+    from darspack.i18n import tr
+
+    window.toggle_share()
+    try:
+        assert window.share_server is not None
+        assert window.share_server.is_running()
+        assert not window.info_bar.isHidden()
+        first = window._share_dialog
+        assert first is not None
+
+        first.close()
+        for _ in range(5):
+            QApplication.processEvents()
+            if window._share_dialog is None:
+                break
+        # Card gone, session untouched.
+        assert window._share_dialog is None
+        assert window.share_server is not None
+        assert window.share_server.is_running()
+        assert not window.info_bar.isHidden()
+
+        # The InfoBar action reopens a fresh card; it must not stop us.
+        window.info_bar_action.click()
+        QApplication.processEvents()
+        assert window._share_dialog is not None
+        assert window._share_dialog is not first
+        assert window.share_server is not None
+        assert window.share_server.is_running()
+
+        # The card's stop button ends the session through on_close.
+        stop_btn = next(b for b in window._share_dialog.findChildren(QPushButton)
+                        if b.text() == tr("btn_stop_share"))
+        stop_btn.click()
+        assert window.share_server is None
+        assert not window._share_watch_timer.isActive()
+        deadline = time.monotonic() + 5
+        while not window.info_bar.isHidden() and time.monotonic() < deadline:
+            QApplication.processEvents()
+            time.sleep(0.02)
+        assert window.info_bar.isHidden()
+    finally:
+        window.stop_share(sync=True)
+
+
+def test_share_watcher_cleans_up_after_ttl_stop(window, qapp):
+    """With the share dialog closed, the server's 30-minute TTL still
+    ends the session cleanly: once the server is gone, the window's
+    watcher poll runs the stop cleanup (session ref + dialog cleared,
+    watcher stopped) instead of leaving a stale 'sharing' banner."""
+    from PySide6.QtWidgets import QApplication
+
+    window.toggle_share()
+    try:
+        window._share_dialog.close()
+        QApplication.processEvents()
+        server = window.share_server
+        assert server is not None and server.is_running()
+        server.stop()                   # what the TTL timer thread does
+        window._check_share_session()
+        assert window.share_server is None
+        assert window._share_dialog is None
+        assert not window._share_watch_timer.isActive()
+        deadline = time.monotonic() + 5
+        while not window.info_bar.isHidden() and time.monotonic() < deadline:
+            QApplication.processEvents()
+            time.sleep(0.02)
+        assert window.info_bar.isHidden()
+    finally:
+        window.stop_share(sync=True)
 
 def test_filter_lists_only_used_subjects_and_hides_empty_unclassified(tmp_path, qapp):
     from darspack.core import db

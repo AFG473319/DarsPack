@@ -221,6 +221,16 @@ class MainWindow(QMainWindow):
             color_scheme_changed.connect(self._on_system_color_scheme)
         self.lib = Library(library_root).open()
         self.share_server: ShareServer | None = None
+        self._share_dialog = None          # open ShareDialog card, if any
+        self._share_urls: list = []        # phone URLs of the live session
+        self._share_file_count = -1        # catalog size at last watcher poll
+        # While sharing, watch the session even when the share dialog is
+        # closed: the server's 30-minute TTL stops it from its own timer
+        # thread, and this poll is what clears the InfoBar (and logs the
+        # stop) — plus it refreshes the table when a phone upload lands.
+        self._share_watch_timer = QTimer(self)
+        self._share_watch_timer.setInterval(5000)
+        self._share_watch_timer.timeout.connect(self._check_share_session)
         self.last_rows: list = []
         # Perf audit F2.4: (Jalali date, size) strings per file id — a
         # row's date never changes, re-formatting it on every keystroke
@@ -684,14 +694,13 @@ class MainWindow(QMainWindow):
         self.info_bar_action = QPushButton(tr("infobar_share_view"))
         self.info_bar_action.setObjectName("InfoBarAction")
         self.info_bar_action.setCursor(Qt.PointingHandCursor)
-        self.info_bar_action.clicked.connect(self.toggle_share)
+        # "View" reopens the (modeless) share dialog — it must never stop
+        # the session it is only asking to show. There is deliberately no
+        # close (X) button: while sharing, this bar is the persistent
+        # "you are on the LAN" reminder, not a dismissible toast. It goes
+        # away by itself when sharing stops.
+        self.info_bar_action.clicked.connect(self._show_share_dialog)
         info_layout.addWidget(self.info_bar_action)
-        self.info_bar_close = QToolButton()
-        self.info_bar_close.setObjectName("InfoBarClose")
-        self.info_bar_close.setIcon(icons.icon("x", theme.PALETTE["muted"], 14))
-        self.info_bar_close.setCursor(Qt.PointingHandCursor)
-        self.info_bar_close.clicked.connect(self.info_bar.hide)
-        info_layout.addWidget(self.info_bar_close)
         self.info_bar.hide()
 
         # Content area with Stacked Views: Table and Card Grid
@@ -2008,7 +2017,6 @@ class MainWindow(QMainWindow):
             icons.icon("ellipsis-vertical", p["muted"], 16))
         self.empty_guide_button.setIcon(
             icons.icon("circle-help", p["text"], 16))
-        self.info_bar_close.setIcon(icons.icon("x", p["muted"], 14))
         for btn in (self.packages_button, self.duplicates_button,
                     self.share_button):
             name = getattr(btn, "_icon_name", None)
@@ -2082,13 +2090,71 @@ class MainWindow(QMainWindow):
                 self.info_bar_label.setText(
                     tr("infobar_share_active").format(pin=i18n.num(self.share_server.pin)))
                 self.info_bar.show()
-            # The dialog stays open while sharing; whatever closes it
-            # (stop button, X) ends the server right after.
-            dialogs.ShareDialog(self, self.share_server, urls,
-                                on_close=self.stop_share).exec()
-            self.stop_share()
+            self._share_urls = list(urls)
+            self._share_file_count = self._catalog_file_count()
+            self._share_watch_timer.start()
+            # Modeless card: the user may close/minimise it and keep
+            # working while sharing continues behind the InfoBar. It is
+            # reopened from that bar (or the share toolbar button, which
+            # toggles the session itself), not by exec()-ing it here.
+            self._show_share_dialog()
         else:
             self.stop_share()
+
+    def _catalog_file_count(self) -> int:
+        try:
+            return self.lib.conn.execute(
+                "SELECT COUNT(*) c FROM files").fetchone()["c"]
+        except Exception:
+            return -1
+
+    def _show_share_dialog(self) -> None:
+        """Open (or raise) the share card for the live session.
+
+        Closing the card never stops sharing — only its stop button
+        does, via ``on_close``. A fresh dialog is built per opening
+        (PIN label/QR are cheap) and destroyed on close, so ``destroyed``
+        just drops our reference; the identity check keeps a late
+        ``destroyed`` from clearing a newer session's dialog."""
+        if self.share_server is None:
+            return
+        dlg = self._share_dialog
+        if dlg is not None:
+            dlg.show()
+            dlg.raise_()
+            dlg.activateWindow()
+            return
+        dlg = dialogs.ShareDialog(self, self.share_server, self._share_urls,
+                                  on_close=self.stop_share)
+        self._share_dialog = dlg
+        dlg.destroyed.connect(
+            lambda *_a, d=dlg: self._clear_share_dialog(d))
+        dlg.show()
+        dlg.raise_()
+        dlg.activateWindow()
+
+    def _clear_share_dialog(self, dlg) -> None:
+        if self._share_dialog is dlg:
+            self._share_dialog = None
+
+    def _check_share_session(self) -> None:
+        """Watcher poll while sharing (also when the dialog is closed).
+
+        The server's TTL timer stops sharing from its own thread; when
+        that has happened under us, run the normal stop cleanup (log,
+        banner, dialog). Phone uploads also land here: refresh the
+        table so they appear without reopening the share card."""
+        server = self.share_server
+        if server is None:
+            self._share_watch_timer.stop()
+            return
+        if not server.is_running():
+            self.stop_share()
+            return
+        count = self._catalog_file_count()
+        if count >= 0 and self._share_file_count >= 0 and count != self._share_file_count:
+            self._share_file_count = count
+            self.refresh()
 
     def stop_share(self, sync: bool = False) -> None:
         """End sharing. Async by default (M12): server.stop() waits out
@@ -2100,6 +2166,18 @@ class MainWindow(QMainWindow):
         if server is None:
             return
         self.share_server = None
+        self._share_watch_timer.stop()
+        self._share_urls = []
+        # Close the share card with the session. Claim/clear our ref
+        # first: a plain close never calls back into stop_share, and if
+        # the dialog itself asked for this stop it is already closing.
+        dlg = self._share_dialog
+        self._share_dialog = None
+        if dlg is not None:
+            try:
+                dlg.close()
+            except (RuntimeError, AttributeError):
+                pass
         from ..core import db
         try:
             with self.lib.conn:
