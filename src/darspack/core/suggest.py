@@ -102,6 +102,17 @@ _KIND_HINT_KEYS = [(match_key(hint), kind) for hint, kind in _KIND_HINTS.items()
 # Read-only alias for content detection (core/detect.py): both use the
 # same kind vocabulary, so the two can never drift apart.
 KIND_HINT_KEYS = _KIND_HINT_KEYS
+#: Short forms students actually type on a handout. Each alias only
+#: counts when its canonical name is in the active subject list, so a
+#: custom vocabulary is never overridden by a default. Shared with
+#: detect() so filename and content paths give the same answer.
+SUBJECT_ALIASES = {
+    "ریاضیات": "ریاضی",
+    "علوم": "علوم تجربی",
+    "اجتماعی": "مطالعات اجتماعی",
+    "زبان انگلیسی": "انگلیسی",
+}
+
 _DEFAULT_SUBJECT_KEYS = sorted(
     ((match_key(name), name) for name in DEFAULT_SUBJECTS),
     key=lambda pair: len(pair[0]), reverse=True)
@@ -136,6 +147,14 @@ def suggest(filename_stem: str, subjects=None, learned: dict | None = None) -> d
         if has_phrase(key, subj_key):
             out["subject"] = subj
             break
+    if out["subject"] is None:
+        # Aliases only when the canonical name is in the active list.
+        active = {name for _, name in subject_pairs}
+        for alias, canonical in sorted(SUBJECT_ALIASES.items(),
+                                       key=lambda p: len(p[0]), reverse=True):
+            if canonical in active and has_phrase(key, match_key(alias)):
+                out["subject"] = canonical
+                break
 
     out["chapter"] = parse_number(key, "فصل", _CHAPTER_RE)
     out["lesson"] = parse_number(key, "درس", _LESSON_RE)

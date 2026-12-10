@@ -23,7 +23,7 @@ from ..core.manifest import export_package, verify_package
 from ..core.normalize import match_key
 from ..core.search import search
 from ..core.stats import library_stats
-from ..core.suggest import suggest, learn_hint
+from ..core.suggest import suggest, learn_hint, load_hints
 from ..paths import default_library_path, user_documents_dir
 from .extractor import extract_preview
 
@@ -379,9 +379,15 @@ class DarsPackMcpServer:
         limit = _clamp_int(args.get("limit", 50), 50, LIMIT_MIN, LIMIT_MAX)
         rows = search(self.lib.conn, unclassified_only=True, limit=limit)
         items = []
+        # Same vocabulary and learned hints as the classify dialog, so the
+        # LLM sees the suggestion a teacher would see.
+        vocab = [row["name"] for row in self.lib.conn.execute(
+            "SELECT name FROM subjects ORDER BY name")] or None
+        hints = load_hints(self.lib.conn)
         for r in rows:
             # Suggestion based on filename
-            sug = suggest(Path(r["original_name"]).stem)
+            sug = suggest(Path(r["original_name"]).stem,
+                          subjects=vocab, learned=hints)
             items.append({
                 "id": r["id"],
                 "original_name": r["original_name"],

@@ -196,7 +196,9 @@ def import_file(lib, src, meta: dict | None = None,
                             path=src)
 
     shown_name = display_name or src.name
-    suggestion = suggest(Path(shown_name).stem)
+    # Same vocabulary as detect() below, so the two paths agree on what a
+    # subject is (the subject itself is still never stored here).
+    suggestion = suggest(Path(shown_name).stem, subjects=_subject_names(conn))
     meta = meta if isinstance(meta, dict) else {}
     clean = _clean_meta(meta)
     # Resolve any incoming kind through the canonical CHECK list so an

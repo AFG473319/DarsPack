@@ -1174,6 +1174,10 @@ class ClassifyDialog(QDialog):
 
         subjects = [r["name"] for r in lib.used_subjects()]
         hints = load_hints(lib.conn)       # one query, not one per file (B11)
+        # The whole library vocabulary (like the importer and detect()),
+        # not just the defaults, so custom subjects are suggested too.
+        vocab = [row["name"] for row in lib.conn.execute(
+            "SELECT name FROM subjects ORDER BY name")] or None
         self._names: dict[int, str] = {}
         self.rows = []                            # (file_id, widgets)
         for r, fid in enumerate(file_ids):
@@ -1189,7 +1193,7 @@ class ClassifyDialog(QDialog):
             # subject (A5), then the filename heuristic's suggestion —
             # for files the importer left unclassified.
             suggested = suggest(Path(file_row["original_name"]).stem,
-                                learned=hints)
+                                subjects=vocab, learned=hints)
             prefill = (prefills or {}).get(fid) or {}
             subject = make_subject_combo(subjects, blank=True)
             subject.setCurrentText(

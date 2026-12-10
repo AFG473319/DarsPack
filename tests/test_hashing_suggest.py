@@ -22,11 +22,17 @@ def test_suggest_full_case():
 
 
 def test_suggest_word_number_and_zwnj():
-    # «علوم» alone is no longer a subject (canonical «علوم تجربی» only,
-    # design decision 2026-10-24) — a bare «علوم» filename gets None
+    # «علوم» alone is not a subject name (canonical «علوم تجربی» only,
+    # design decision 2026-10-24), but it is an ALIAS shared with detect():
+    # a bare «علوم» filename now suggests the canonical name, the same
+    # answer content detection gives for the same file
     out = suggest("جزوه علوم فصل پنج")
     assert out["chapter"] == 5 and out["kind"] == "جزوه"
-    assert out["subject"] is None
+    assert out["subject"] == "علوم تجربی"
+    # an alias never overrides a custom vocabulary lacking its canonical
+    assert suggest("جزوه علوم فصل پنج", subjects=["فیزیک"])["subject"] is None
+    # and a custom subject is now suggested from the filename
+    assert suggest("جزوه فیزیک فصل 2", subjects=["فیزیک"])["subject"] == "فیزیک"
     out = suggest("نمونه‌سوال عربی فصل ۷")     # ZWNJ + Persian digit
     assert out["kind"] == "نمونه‌سوال" and out["subject"] == "عربی"
     assert out["chapter"] == 7

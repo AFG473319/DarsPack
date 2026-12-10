@@ -78,15 +78,8 @@ W_CHAPTER_NAME = 0.50
 W_KIND_TEXT = 0.65
 W_KIND_NAME = 0.45
 
-#: Short forms students actually type on a handout. Each alias only
-#: counts when its canonical name is in the library's subject list, so
-#: a custom vocabulary is never overridden by a default.
-_SUBJECT_ALIASES = {
-    "ریاضیات": "ریاضی",
-    "علوم": "علوم تجربی",
-    "اجتماعی": "مطالعات اجتماعی",
-    "زبان انگلیسی": "انگلیسی",
-}
+#: Shared with suggest() so filename and content paths agree.
+from .suggest import SUBJECT_ALIASES as _SUBJECT_ALIASES  # noqa: E402
 
 _TEXT_SUFFIXES = {".txt", ".md", ".csv", ".json", ".log"}
 
