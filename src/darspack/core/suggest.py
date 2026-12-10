@@ -228,17 +228,42 @@ def learn_hint(conn, token: str, subject_name: str) -> None:
              subject_id = excluded.subject_id,
              last_used = excluded.last_used""",
         (key, subject_id, now))
+    # v2: per-subject tallies — a vote for another subject no longer
+    # wipes the history; load_hints() picks the clear leader.
+    conn.execute(
+        """INSERT INTO hint_votes(token, subject_id, hits, last_used)
+           VALUES (?, ?, 1, ?)
+           ON CONFLICT(token, subject_id) DO UPDATE SET
+             hits = hint_votes.hits + 1, last_used = excluded.last_used""",
+        (key, subject_id, now))
 
 
 def forget_hint(conn, token: str) -> None:
     """Delete one learned rule (the user changed their mind)."""
-    conn.execute("DELETE FROM hint_rules WHERE token = ?", (match_key(token),))
+    key = match_key(token)
+    conn.execute("DELETE FROM hint_rules WHERE token = ?", (key,))
+    conn.execute("DELETE FROM hint_votes WHERE token = ?", (key,))
 
 
 def load_hints(conn) -> dict:
-    """All learned rules as {token: {'subject': name, 'hits': n}} for suggest()."""
+    """Learned rules as {token: {'subject': name, 'hits': lead}} for suggest().
+
+    `hits` is the leader's margin over the runner-up, so suggest()'s
+    hits >= 2 threshold means "this subject leads by at least two
+    confirmed saves"; a tie yields no entry.
+    """
     rows = conn.execute(
-        """SELECT h.token, h.hits, s.name AS subject
-           FROM hint_rules h JOIN subjects s ON s.id = h.subject_id""")
-    return {row["token"]: {"subject": row["subject"], "hits": row["hits"]}
-            for row in rows}
+        """SELECT v.token, v.hits, s.name AS subject
+           FROM hint_votes v JOIN subjects s ON s.id = v.subject_id
+           ORDER BY v.token, v.hits DESC, v.last_used DESC""").fetchall()
+    tally: dict = {}
+    for row in rows:
+        entry = tally.setdefault(row["token"], [row["subject"], row["hits"], None])
+        if entry[2] is None and entry[0] != row["subject"]:
+            entry[2] = row["hits"]
+    out: dict = {}
+    for token, (subject, top, second) in tally.items():
+        lead = top - (second or 0)
+        if lead > 0:
+            out[token] = {"subject": subject, "hits": lead}
+    return out

@@ -92,6 +92,13 @@ CREATE TABLE IF NOT EXISTS hint_rules (
   hits       INTEGER NOT NULL DEFAULT 0,     -- fires only at hits >= 2
   last_used  TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS hint_votes (       -- v2: one vote count per token+subject
+  token      TEXT NOT NULL,
+  subject_id INTEGER NOT NULL REFERENCES subjects(id) ON DELETE CASCADE,
+  hits       INTEGER NOT NULL DEFAULT 0,
+  last_used  TEXT NOT NULL,
+  PRIMARY KEY (token, subject_id)
+);
 CREATE TABLE IF NOT EXISTS import_skips (
   id            INTEGER PRIMARY KEY,
   ts            TEXT NOT NULL,
@@ -132,7 +139,7 @@ def init_schema(conn: sqlite3.Connection) -> None:
 # each inside a transaction, and the version is bumped only after success,
 # so an interrupted migration simply re-runs on the next open.
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 
 def _has_column(conn: sqlite3.Connection, table: str, column: str) -> bool:
@@ -155,6 +162,13 @@ def migrate(conn: sqlite3.Connection) -> None:
         with conn:                      # one transaction per migration step
             if target == 1 and not _has_column(conn, "files", "lesson"):
                 conn.execute("ALTER TABLE files ADD COLUMN lesson INTEGER")
+            if target == 2:
+                # Carry the old single-winner rules over as votes; the
+                # hint_votes table itself comes from SCHEMA above.
+                conn.execute(
+                    """INSERT OR IGNORE INTO hint_votes(token, subject_id, hits, last_used)
+                       SELECT token, subject_id, hits, last_used FROM hint_rules
+                       WHERE subject_id IS NOT NULL AND hits > 0""")
             conn.execute(f"PRAGMA user_version = {target}")
             log(conn, "migrate", f"schema v{target}")
 

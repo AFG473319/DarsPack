@@ -2532,10 +2532,13 @@ class ActivityDialog(QDialog):
             tabs.addTab(self._message_page(tr("history_empty")),
                         tr("history_title"))
 
-        rules = lib.conn.execute(
-            """SELECT h.token, h.hits, s.name AS subject
-               FROM hint_rules h JOIN subjects s ON s.id=h.subject_id
-               ORDER BY h.hits DESC""").fetchall()
+        # v2: show what suggest() actually uses — each token's leading
+        # subject and its margin over the runner-up.
+        from darspack.core.suggest import load_hints
+        rules = sorted(
+            ({"token": tok, "subject": v["subject"], "hits": v["hits"]}
+             for tok, v in load_hints(lib.conn).items()),
+            key=lambda r: -r["hits"])
         page = QWidget()
         layout = QVBoxLayout(page)
         layout.setContentsMargins(6, 10, 6, 4)

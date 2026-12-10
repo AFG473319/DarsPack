@@ -301,9 +301,10 @@ def test_learn_hint_with_subject_that_normalizes_to_empty(tmp_path):
         conn.close()
 
 
-def test_learn_hint_skips_stopwords_and_resets_on_conflict(tmp_path):
-    # noise tokens never vote; a conflicting vote restarts at 1 hit so a
-    # token shared by two subjects never reaches the hits >= 2 threshold
+def test_learn_hint_skips_stopwords_and_tallies_per_subject(tmp_path):
+    # noise tokens never vote; v2 keeps one tally per subject and reports
+    # the leader's margin, so a token shared by two subjects stays below
+    # the hits >= 2 threshold without throwing away history
     from darspack.core import db
     from darspack.core.suggest import learn_hint, load_hints
     conn = db.connect(tmp_path / 'lib.db')
@@ -316,4 +317,25 @@ def test_learn_hint_skips_stopwords_and_resets_on_conflict(tmp_path):
         learn_hint(conn, 'رضایی', 'ریاضی')
         assert load_hints(conn)['رضایی']['hits'] == 2
         learn_hint(conn, 'رضایی', 'فارسی')
-        assert load_hints(conn)['رضایی'] == {'subject': 'فارسی', 'hits': 1}
+        # 2 vs 1: ریاضی still leads, by one — below the suggest threshold
+        assert load_hints(conn)['رضایی'] == {'subject': 'ریاضی', 'hits': 1}
+        learn_hint(conn, 'رضایی', 'فارسی')
+        assert 'رضایی' not in load_hints(conn)          # a tie suggests nothing
+        learn_hint(conn, 'رضایی', 'فارسی')
+        learn_hint(conn, 'رضایی', 'فارسی')
+        assert load_hints(conn)['رضایی'] == {'subject': 'فارسی', 'hits': 2}
+
+
+def test_v2_migration_carries_old_hint_rules(tmp_path):
+    from darspack.core import db
+    from darspack.core.suggest import load_hints
+    conn = db.connect(tmp_path / 'lib.db')
+    db.init_schema(conn)
+    with conn:
+        sid = db.get_or_create(conn, 'subjects', 'علوم')
+        conn.execute("INSERT INTO hint_rules VALUES ('کریمی', ?, 3, '2026-01-01')", (sid,))
+        conn.execute('DELETE FROM hint_votes')
+        conn.execute('PRAGMA user_version = 1')
+    db.migrate(conn)
+    assert conn.execute('PRAGMA user_version').fetchone()[0] == 2
+    assert load_hints(conn)['کریمی'] == {'subject': 'علوم', 'hits': 3}
