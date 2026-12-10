@@ -131,3 +131,14 @@ def test_content_numbers_share_the_filename_parser():
     assert _field_number(match_key('فصل 123'), 'فصل', _CHAPTER_RE) is None
     assert _field_number(match_key('فصلنامه 3'), 'فصل', _CHAPTER_RE) is None
 
+
+
+def test_chapter_majority_beats_table_of_contents():
+    from darspack.core.detect import detect
+    toc = 'فهرست فصل 1 فصل 2 فصل 3 فصل 4 ریاضی '
+    body = 'در فصل 3 ریاضی و تمرین فصل 3 و جمع بندی فصل 3'
+    assert detect(toc + body, 'x')['chapter'] == 3
+    # tie -> the filename's number wins when it is among the tied ones
+    assert detect('ریاضی فصل 4 و فصل 5 مرور', 'ریاضی فصل 5')['chapter'] == 5
+    # each named once, no hint -> earliest, as before
+    assert detect('ریاضی فصل 4 و فصل 5 مرور', 'x')['chapter'] == 4

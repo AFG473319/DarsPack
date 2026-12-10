@@ -37,7 +37,7 @@ from pathlib import Path
 from .normalize import match_key
 from .pdftext import stream_text
 from .suggest import (DEFAULT_SUBJECTS, KIND_HINT_KEYS, MAX_CHAPTER,  # noqa: F401
-                      WORD_NUMBERS, parse_number,  # noqa: F401
+                      WORD_NUMBERS, parse_number, _NUMBER_WORDS,  # noqa: F401
                       _CHAPTER_RE, _LESSON_RE)
 
 #: Characters kept from a sample. Four thousand characters is roughly
@@ -152,7 +152,8 @@ def detect(sample: str, filename_stem: str, subjects=None) -> dict:
     for field, label, pattern, weight_text, weight_name in (
             ("chapter", "فصل", _CHAPTER_RE, W_CHAPTER_TEXT, W_CHAPTER_NAME),
             ("lesson", "درس", _LESSON_RE, W_CHAPTER_TEXT, W_CHAPTER_NAME)):
-        from_text = _field_number(text_key, label, pattern)
+        from_text = _majority_number(text_key, label, pattern,
+                                     _field_number(name_key, label, pattern))
         if from_text is not None:
             out[field] = from_text
             field_confidence[field] = weight_text
@@ -296,6 +297,44 @@ def _field_number(text_key: str, label: str, pattern) -> int | None:
     can never disagree (whole words, longest-first, ordinals, 1..MAX).
     """
     return parse_number(text_key, label, pattern)
+
+
+def _majority_number(text_key: str, label: str, pattern,
+                     name_hint: int | None = None) -> int | None:
+    """The «فصل N» a page is ABOUT, not merely the first one it names.
+
+    A فهرست listing فصل ۱…۸ once each, then «فصل ۳» repeated in the
+    body, must yield 3. Most frequent wins; on a tie the filename's
+    number wins if it is among the tied ones, else the earliest — so a
+    page naming each number once behaves exactly as before.
+    """
+    if not text_key:
+        return None
+    hits: list[tuple[int, int]] = []          # (position, number)
+    for m in pattern.finditer(text_key):
+        number = int(m.group(1))
+        if 1 <= number <= MAX_CHAPTER:
+            hits.append((m.start(), number))
+    taken: list[tuple[int, int]] = []         # spans already claimed
+    for word, number in _NUMBER_WORDS:
+        phrase = re.compile(r"(?<!\w)" + re.escape(f"{label} {word}") + r"(?!\w)")
+        for m in phrase.finditer(text_key):
+            if any(s <= m.start() < e for s, e in taken):
+                continue                      # «دوازده» already counted
+            taken.append((m.start(), m.end()))
+            hits.append((m.start(), number))
+    if not hits:
+        return None
+    counts: dict[int, int] = {}
+    first: dict[int, int] = {}
+    for pos, number in hits:
+        counts[number] = counts.get(number, 0) + 1
+        first[number] = min(pos, first.get(number, pos))
+    best = max(counts.values())
+    tied = [n for n, c in counts.items() if c == best]
+    if name_hint in tied:
+        return name_hint
+    return min(tied, key=lambda n: first[n])
 
 
 def _kind(text_key: str, name_key: str) -> tuple[str | None, float, bool]:
