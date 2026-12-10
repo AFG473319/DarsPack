@@ -69,30 +69,30 @@ def test_suggest_first_kind_hint_wins():
 # call a bug. Do NOT change the behavior silently: change it together with
 # its test, on purpose.
 
-def test_quirk_chapter_123_becomes_12():
-    # known quirk (⚖️): the chapter regex takes the first TWO digits, so
-    # «فصل 123» silently means chapter 12 instead of no-chapter
-    assert suggest("جزوه ریاضی فصل 123")["chapter"] == 12
+def test_chapter_with_three_digits_is_no_chapter():
+    # FIXED (was ⚖️ quirk): «فصل 123» used to be read as chapter 12;
+    # a number that does not end after two digits is no chapter at all
+    assert suggest("جزوه ریاضی فصل 123")["chapter"] is None
 
 
-def test_quirk_chapter_zero_stays_zero():
-    # known quirk (⚖️): 0 doubles as "no chapter" in the UI (the dialogs
-    # store `value() or None`), but suggest itself still returns 0 here
-    assert suggest("جزوه ریاضی فصل 0")["chapter"] == 0
+def test_chapter_zero_is_no_chapter():
+    # FIXED (was ⚖️ quirk): 0 already meant "no chapter" in the UI, so
+    # suggest now says so directly instead of returning 0
+    assert suggest("جزوه ریاضی فصل 0")["chapter"] is None
 
 
-def test_quirk_word_number_matches_inside_longer_words():
-    # known quirk (⚖️): word numbers match by substring and are tried in
-    # dict order — «فصل دوازده» hits «فصل دو» first, so it suggests chapter
-    # 2 and can never mean 12; likewise «فصل یکم» contains «یک» → chapter 1
-    assert suggest("جزوه علوم فصل دوازده")["chapter"] == 2
+def test_word_numbers_match_whole_words_longest_first():
+    # FIXED (was ⚖️ quirk): «فصل دوازده» used to hit «فصل دو» → 2;
+    # whole-word, longest-first matching now reads 12, and ordinals work
+    assert suggest("جزوه علوم فصل دوازده")["chapter"] == 12
     assert suggest("جزوه ریاضی فصل یکم")["chapter"] == 1
+    assert suggest("جزوه ریاضی فصل سوم")["chapter"] == 3
 
 
-def test_quirk_subject_matches_inside_a_word():
-    # known quirk (⚖️): subjects match by substring, so «هنرستان»
-    # suggests «هنر» — word-boundary matching is the planned improvement
-    assert suggest("برنامه هنرستان")["subject"] == "هنر"
+def test_subject_matches_whole_words_only():
+    # FIXED (was ⚖️ quirk): «هنرستان» no longer suggests «هنر»
+    assert suggest("برنامه هنرستان")["subject"] is None
+    assert suggest("جزوه هنر فصل 2")["subject"] == "هنر"
 
 
 def test_aloom_tajrobi_now_wins():
@@ -113,11 +113,11 @@ def test_suggest_lesson_parsed_separately_from_chapter():
     assert out["lesson"] == 2 and out["chapter"] == 5
 
 
-def test_suggest_lesson_word_number_and_quirk():
+def test_suggest_lesson_word_numbers():
     assert suggest("کاربرگ عربی درس سه")["lesson"] == 3
-    # same substring quirk as فصل (pinned above): «درس دوازده» hits
-    # «درس دو» first → 2, never 12
-    assert suggest("کاربرگ عربی درس دوازده")["lesson"] == 2
+    # FIXED (was the same substring quirk as فصل): «درس دوازده» → 12
+    assert suggest("کاربرگ عربی درس دوازده")["lesson"] == 12
+    assert suggest("کاربرگ عربی درس دوم")["lesson"] == 2
 
 
 def test_suggest_new_kind_keywords():

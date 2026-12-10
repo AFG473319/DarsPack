@@ -43,10 +43,54 @@ _WORD_NUMBERS = {"یک": 1, "دو": 2, "سه": 3, "چهار": 4, "پنج": 5, "�
 # the table itself stays private to this module.
 WORD_NUMBERS = _WORD_NUMBERS
 
-_CHAPTER_RE = re.compile(r"فصل\s*([0-9]{1,2})")
-_LESSON_RE = re.compile(r"درس\s*([0-9]{1,2})")
+# (?<!\w) keeps «فصلنامه»/«مدرسه» from matching; (?![0-9]) rejects «فصل 123»
+# instead of silently reading it as 12.
+_CHAPTER_RE = re.compile(r"(?<!\w)فصل\s*([0-9]{1,2})(?![0-9])")
+_LESSON_RE = re.compile(r"(?<!\w)درس\s*([0-9]{1,2})(?![0-9])")
 MAX_CHAPTER = 40  # sanity bound — anything larger is not a school chapter
 # درس reuses the same bound: junior-high books have at most ~12 of each.
+
+# Ordinal forms («فصل یکم», «درس دوم», «فصل سوم») next to the cardinals.
+_ORDINALS = {"یکم": 1, "اول": 1, "دوم": 2, "سوم": 3, "چهارم": 4,
+             "پنجم": 5, "ششم": 6, "هفتم": 7, "هشتم": 8, "نهم": 9,
+             "دهم": 10, "یازدهم": 11, "دوازدهم": 12}
+# Longest word first, whole word only: «دوازده» must never be read as «دو».
+_NUMBER_WORDS = sorted({**_WORD_NUMBERS, **_ORDINALS}.items(),
+                       key=lambda pair: len(pair[0]), reverse=True)
+_WORD_RE_CACHE: dict[str, re.Pattern] = {}
+
+
+def has_phrase(haystack: str, phrase: str) -> bool:
+    """Whole-phrase match on match-keyed text, never inside a longer word.
+
+    «هنر» must not match «هنرستان». Persian letters are \\w in Python's
+    Unicode regex, so a look-around is enough (ZWNJ is already a space).
+    """
+    if not haystack or not phrase:
+        return False
+    pattern = _WORD_RE_CACHE.get(phrase)
+    if pattern is None:
+        pattern = re.compile(r"(?<!\w)" + re.escape(phrase) + r"(?!\w)")
+        _WORD_RE_CACHE[phrase] = pattern
+    return pattern.search(haystack) is not None
+
+
+def parse_number(key: str, label: str, pattern) -> int | None:
+    """«فصل ۳» / «فصل سه» / «فصل سوم» in a match-keyed text → 1..MAX_CHAPTER.
+
+    Shared by the filename heuristic and content detection so the two
+    can never disagree on the same words.
+    """
+    if not key:
+        return None
+    m = pattern.search(key)
+    if m:
+        number = int(m.group(1))
+        return number if 1 <= number <= MAX_CHAPTER else None
+    for word, number in _NUMBER_WORDS:
+        if has_phrase(key, f"{label} {word}"):
+            return number
+    return None
 
 # Grade words in filenames («نمونه سوال ریاضی نهم»); a display hint only.
 _GRADES = ("نهم", "هشتم", "هفتم")
@@ -89,27 +133,12 @@ def suggest(filename_stem: str, subjects=None, learned: dict | None = None) -> d
             ((match_key(name), name) for name in subjects),
             key=lambda pair: len(pair[0]), reverse=True)
     for subj_key, subj in subject_pairs:
-        if subj_key in key:
+        if has_phrase(key, subj_key):
             out["subject"] = subj
             break
 
-    m = _CHAPTER_RE.search(key)
-    if m and int(m.group(1)) <= MAX_CHAPTER:
-        out["chapter"] = int(m.group(1))
-    else:
-        for word, num in _WORD_NUMBERS.items():
-            if f"فصل {word}" in key:
-                out["chapter"] = num
-                break
-
-    m = _LESSON_RE.search(key)
-    if m and int(m.group(1)) <= MAX_CHAPTER:
-        out["lesson"] = int(m.group(1))
-    else:
-        for word, num in _WORD_NUMBERS.items():
-            if f"درس {word}" in key:
-                out["lesson"] = num
-                break
+    out["chapter"] = parse_number(key, "فصل", _CHAPTER_RE)
+    out["lesson"] = parse_number(key, "درس", _LESSON_RE)
 
     for hint_key, kind in _KIND_HINT_KEYS:
         if hint_key in key:
