@@ -1082,7 +1082,7 @@ QFrame#FileCard {
 }
 QFrame#FileCard:hover {
     background: $surface_2;
-    border: 1px solid $border;
+    border: 1px solid $hover_border;
 }
 QFrame#FileCard[selected="true"] {
     background: $selection;
@@ -1492,6 +1492,8 @@ QTableWidget#InlineEditTable::item {
     padding: 0 3px;
 }
 QTableWidget::item:selected { background: $selection; color: $selection_text; }
+/* Row hover is painted by the delegates (ui/delegates.py: RowHover), not
+   here: a `::item:hover` rule would light only the cell under the cursor. */
 
 QTableWidget QComboBox, QTableWidget QSpinBox, QTableWidget QLineEdit {
     background: $surface_2; border: 1px solid $border;

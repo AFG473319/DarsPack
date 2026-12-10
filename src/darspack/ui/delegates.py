@@ -6,7 +6,8 @@ widget per row — 2,000 rows stay cheap, and the badge stays crisp.
 from __future__ import annotations
 
 from PySide6.QtCore import QRectF, QSize, Qt
-from PySide6.QtGui import QColor, QFont, QFontMetrics, QPainter, QPalette
+from PySide6.QtGui import (QColor, QFont, QFontMetrics, QIcon, QPainter,
+                           QPalette)
 from PySide6.QtWidgets import (
     QApplication, QLabel, QSizePolicy, QStyle, QStyledItemDelegate, QStyleOptionViewItem,
 )
@@ -41,8 +42,55 @@ def kind_badges() -> dict:
     return KIND_BADGES
 
 
+class RowHover:
+    """Shared hover state for the catalog table's row delegates.
+
+    One instance is handed to every column delegate of the table, so the
+    wash paints the whole ROW under the cursor instead of only the cell
+    (a cell-only `::item:hover` looked like a stray coloured box). The
+    window fills the hovered row once on entry and on leave and runs a
+    short fade (`alpha` 0 → 1) in between — repainting one row rect per
+    tick, never the table. `alpha` defaults to 1 (instant) so delegates
+    used outside the catalog table paint the settled colour.
+    """
+
+    def __init__(self, row: int = -1, alpha: float = 1.0):
+        self.row = row
+        self.alpha = alpha
+
+
+def paint_row_hover(painter, rect, hover, row, *, selected=False,
+                    rtl=False, accent_bar=False) -> None:
+    """Paint the hovered row's wash (and optional leading accent bar).
+
+    Called between the style's background pass and the text pass, so the
+    wash sits UNDER the text/badges, never over them. A selected row
+    keeps its selection colour — hover never fights it.
+    """
+    if hover is None or hover.row != row or selected:
+        return
+    alpha = min(1.0, max(0.0, hover.alpha))
+    if alpha <= 0:
+        return
+    color = QColor(theme.PALETTE["hover_bg"])
+    color.setAlphaF(alpha)
+    painter.fillRect(rect, color)
+    if accent_bar:
+        bar = QColor(theme.PALETTE["accent"])
+        bar.setAlphaF(alpha)
+        painter.setPen(bar)
+        painter.setBrush(bar)
+        x = rect.right() - 2 if rtl else rect.left()
+        painter.drawRoundedRect(
+            QRectF(x, rect.top() + 4, 3, max(0.0, rect.height() - 8)), 1.5, 1.5)
+
+
 class KindBadgeDelegate(QStyledItemDelegate):
     """Paint the kind cell as a centered rounded pill."""
+
+    def __init__(self, parent=None, *, hover=None):
+        super().__init__(parent)
+        self._hover = hover
 
     def paint(self, painter, option, index) -> None:
         opt = QStyleOptionViewItem(option)
@@ -51,6 +99,9 @@ class KindBadgeDelegate(QStyledItemDelegate):
         opt.text = ""
         style = opt.widget.style() if opt.widget else QApplication.style()
         style.drawControl(QStyle.CE_ItemViewItem, opt, painter, opt.widget)
+        paint_row_hover(
+            painter, QRectF(option.rect), self._hover, index.row(),
+            selected=bool(opt.state & QStyle.State_Selected))
         if not text:
             return
         badges = kind_badges()
@@ -260,9 +311,11 @@ class FileNameDelegate(QStyledItemDelegate):
 
     _split_ext = staticmethod(split_filename_ext)
 
-    def __init__(self, parent=None, *, filename_role: int | None = None):
+    def __init__(self, parent=None, *, filename_role: int | None = None,
+                 hover=None):
         super().__init__(parent)
         self._filename_role = filename_role
+        self._hover = hover
 
     def paint(self, painter, option, index) -> None:
         if self._filename_role is not None and not index.data(self._filename_role):
@@ -276,6 +329,12 @@ class FileNameDelegate(QStyledItemDelegate):
         opt.text = ""
         style.drawControl(QStyle.CE_ItemViewItem, opt, painter, opt.widget)
         selected = bool(opt.state & QStyle.State_Selected)
+        # The name column sits at the table's outer edge, so its leading
+        # edge is where the row's accent bar belongs.
+        paint_row_hover(
+            painter, QRectF(option.rect), self._hover, index.row(),
+            selected=selected, rtl=opt.direction == Qt.RightToLeft,
+            accent_bar=True)
         rtl = opt.direction == Qt.RightToLeft
         text_color = (
             opt.palette.color(QPalette.ColorRole.HighlightedText)
@@ -285,3 +344,51 @@ class FileNameDelegate(QStyledItemDelegate):
             painter, QRectF(text_rect), opt.font, text,
             text_color=text_color, selected=selected, rtl=rtl, inline_badge=True,
         )
+
+
+class HoverRowDelegate(QStyledItemDelegate):
+    """Plain-text delegate for the catalog table's remaining columns.
+
+    Paints exactly what the default delegate paints (background, icon,
+    elided text) with the shared row-hover wash slipped between the
+    background and the content, so every cell of the hovered row reacts
+    together. Content-free cells are just the wash over the row colour.
+    """
+
+    def __init__(self, parent=None, *, hover=None):
+        super().__init__(parent)
+        self._hover = hover
+
+    def paint(self, painter, option, index) -> None:
+        opt = QStyleOptionViewItem(option)
+        self.initStyleOption(opt, index)
+        text = opt.text
+        icon = opt.icon
+        style = opt.widget.style() if opt.widget else QApplication.style()
+        # Measure with the icon still on the option: clearing it first
+        # would shrink the decoration space out of the text rect.
+        icon_rect = style.subElementRect(
+            QStyle.SE_ItemViewItemDecoration, opt, opt.widget)
+        text_rect = style.subElementRect(
+            QStyle.SE_ItemViewItemText, opt, opt.widget)
+        opt.text = ""
+        opt.icon = QIcon()
+        style.drawControl(QStyle.CE_ItemViewItem, opt, painter, opt.widget)
+        paint_row_hover(
+            painter, QRectF(option.rect), self._hover, index.row(),
+            selected=bool(opt.state & QStyle.State_Selected))
+        if not icon.isNull():
+            mode = (QIcon.Mode.Normal if opt.state & QStyle.State_Enabled
+                    else QIcon.Mode.Disabled)
+            icon.paint(painter, icon_rect, Qt.AlignCenter, mode, QIcon.Off)
+        if text:
+            # Qt 6's drawItemText takes no elide mode (elision is the
+            # caller's job), so elide to the cell first, as the default
+            # delegate does internally.
+            elided = QFontMetrics(opt.font).elidedText(
+                text, opt.textElideMode, text_rect.width())
+            style.drawItemText(
+                painter, text_rect,
+                opt.displayAlignment | Qt.AlignVCenter,
+                opt.palette, bool(opt.state & QStyle.State_Enabled),
+                elided)

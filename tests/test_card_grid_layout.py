@@ -5,7 +5,8 @@ height to the only row, so the card stretched to the viewport height and
 the chip labels grew into two tall vertical bars.
 """
 import pytest
-from PySide6.QtWidgets import QFrame, QLabel
+from PySide6.QtCore import Qt
+from PySide6.QtWidgets import QFrame, QLabel, QWidget
 
 from darspack.core.importer import import_file
 from darspack.core.library import Library
@@ -43,6 +44,10 @@ def test_grid_card_chips_stay_small(tmp_path, qapp, meta):
                 assert chip.height() < 40
             # the card keeps its natural height instead of filling the view
             assert cards[0].height() < win.card_scroll.viewport().height() / 2
+            # hover belongs to the card: labels covering most of it must
+            # not swallow the cursor (they made :hover dead over the text)
+            for child in cards[0].findChildren(QWidget):
+                assert child.testAttribute(Qt.WA_TransparentForMouseEvents)
         finally:
             win.close()
             win.lib.close()

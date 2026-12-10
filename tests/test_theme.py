@@ -83,8 +83,16 @@ def test_scaled_int_grows_only_for_larger_fonts():
 def test_table_has_no_single_cell_hover_patch():
     """`QTableWidget::item:hover` paints only the cell under the cursor,
     which looked like a stray coloured box in screenshots and in real
-    use. Row selection is the meaningful state; no cell-level hover."""
-    assert "QTableWidget::item:hover" not in theme.build_qss()
+    use. Hover is ROW-level and painted by the delegates instead
+    (ui/delegates.py RowHover) — the stylesheet stays cell-hover-free."""
+    import re
+
+    qss = theme.build_qss()
+    assert "QTableWidget::item:hover" not in qss
+    # Cards react to hover with the stronger hover border token.
+    card_hover = re.search(r"QFrame#FileCard:hover\s*\{([^}]*)\}", qss)
+    assert card_hover is not None
+    assert theme.PALETTE["hover_border"] in card_hover.group(1)
 
 
 def test_menu_icon_spacing_and_border_in_qss():
