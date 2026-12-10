@@ -282,3 +282,82 @@ def test_move_to_trash_keeps_row_when_move_fails(tmp_path, monkeypatch):
             "SELECT COUNT(*) c FROM files").fetchone()["c"] == 1
         assert list(lib.trash_meta_dir.glob("*.json")) == []
         assert list(lib.trash_dir.iterdir()) == []
+
+
+def _trash_three(lib, tmp_path):
+    """Import three files and trash them all; return their trash names."""
+    names = []
+    for i in (1, 2, 3):
+        src = tmp_path / f"doc{i}.pdf"
+        src.write_bytes(f"doc-{i}".encode())
+        r = import_file(lib, src)
+        names.append(lib.move_to_trash(r.file_id)["trash_name"])
+    return names
+
+
+def test_delete_trash_files_removes_only_selected(tmp_path):
+    with Library(tmp_path / "lib") as lib:
+        names = _trash_three(lib, tmp_path)
+        # duplicates in the selection are purged (and counted) once
+        out = lib.delete_trash_files([names[0], names[0], names[2]])
+        assert out == {"deleted": 2, "failed": 0, "failed_names": []}
+        assert [i["trash_name"] for i in lib.list_trash()] == [names[1]]
+        assert not (lib.trash_dir / names[0]).exists()
+        assert not (lib.trash_dir / names[2]).exists()
+        assert (lib.trash_dir / names[1]).is_file()
+        for gone in (names[0], names[2]):
+            assert not (lib.trash_meta_dir / f"{gone}.json").exists()
+        assert (lib.trash_meta_dir / f"{names[1]}.json").is_file()
+        # logged once, committed — a backup right after must not deadlock
+        assert not lib.conn.in_transaction
+        rows = list(lib.conn.execute(
+            "SELECT detail FROM activity_log WHERE action='delete_trash'"))
+        assert len(rows) == 1 and rows[0]["detail"].startswith("2 files")
+
+
+def test_delete_trash_files_empty_and_unknown_selection_is_noop(tmp_path):
+    with Library(tmp_path / "lib") as lib:
+        names = _trash_three(lib, tmp_path)
+        for selection in ([], None, ["ghost.pdf", "..", ".", ""]):
+            assert lib.delete_trash_files(selection) == {
+                "deleted": 0, "failed": 0, "failed_names": []}
+        assert {i["trash_name"] for i in lib.list_trash()} == set(names)
+        assert lib.conn.execute(
+            "SELECT COUNT(*) c FROM activity_log"
+            " WHERE action='delete_trash'").fetchone()["c"] == 0
+
+
+def test_delete_trash_files_neutralizes_path_traversal(tmp_path):
+    with Library(tmp_path / "lib") as lib:
+        names = _trash_three(lib, tmp_path)
+        outside = tmp_path / "escape.pdf"
+        outside.write_bytes(b"outside")
+        out = lib.delete_trash_files([f"../{outside.name}"])
+        # the basename inside .trash does not exist: nothing counted,
+        # and the file outside the library is untouched
+        assert out == {"deleted": 0, "failed": 0, "failed_names": []}
+        assert outside.is_file()
+        assert len(lib.list_trash()) == 3
+
+
+def test_delete_trash_files_reports_locked_file_and_keeps_rest(tmp_path, monkeypatch):
+    from pathlib import Path as _Path
+    with Library(tmp_path / "lib") as lib:
+        names = _trash_three(lib, tmp_path)
+        locked = lib.trash_dir / names[1]
+        real_unlink = _Path.unlink
+
+        def fake_unlink(self, missing_ok=False):
+            if self == locked:
+                raise PermissionError("open in another program")
+            return real_unlink(self, missing_ok=missing_ok)
+
+        monkeypatch.setattr(_Path, "unlink", fake_unlink)
+        out = lib.delete_trash_files(names[:2])
+        assert out["deleted"] == 1 and out["failed"] == 1
+        assert out["failed_names"] == [names[1]]
+        # locked file and its sidecar stay listed; the unselected third
+        # file is untouched either way
+        assert {i["trash_name"] for i in lib.list_trash()} == {names[1], names[2]}
+        assert (lib.trash_meta_dir / f"{names[1]}.json").is_file()
+        assert not lib.conn.in_transaction

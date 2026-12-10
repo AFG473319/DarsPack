@@ -575,6 +575,76 @@ class Library:
 
         return {"id": new_id, "original_name": original_name, "stored_name": dest.name}
 
+    def _purge_trash_names(self, trash_names) -> dict:
+        """Unlink the named trash files and their metadata sidecars.
+
+        Returns {"deleted": n, "failed": m, "failed_names": [...]}. A
+        file that is open in another program (Windows locks it) is
+        skipped instead of aborting the whole purge halfway — the user
+        gets the honest count of what went and what stayed (M6). A
+        file that could not be deleted keeps its metadata, so it stays
+        listed in the trash instead of vanishing from the record.
+        Names are sanitized to basenames (same traversal guard as
+        restore_trash_file), duplicates are purged once, and a name
+        whose file already vanished behind the app's back just loses
+        its orphan sidecar without being counted either way.
+        """
+        deleted = 0
+        failed_names: list[str] = []
+        seen: set[str] = set()
+        for raw in trash_names or []:
+            clean_name = Path(str(raw or "")).name
+            if (not clean_name or clean_name in {".", ".."}
+                    or clean_name in seen):
+                continue
+            seen.add(clean_name)
+            p = self.trash_dir / clean_name
+            try:
+                if p.is_dir():
+                    continue        # directories are not trash content
+                is_file = p.is_file()
+            except OSError:
+                continue
+            if not is_file:
+                # already gone: drop its orphan sidecar, count nothing
+                try:
+                    (self.trash_meta_dir / f"{clean_name}.json").unlink(
+                        missing_ok=True)
+                except OSError:
+                    pass
+                continue
+            try:
+                p.unlink()
+            except OSError:
+                failed_names.append(clean_name)
+                continue
+            deleted += 1
+            try:
+                (self.trash_meta_dir / f"{clean_name}.json").unlink(
+                    missing_ok=True)
+            except OSError:
+                pass        # a stale sidecar is harmless; leave it
+        return {"deleted": deleted, "failed": len(failed_names),
+                "failed_names": failed_names}
+
+    def delete_trash_files(self, trash_names) -> dict:
+        """Permanently delete only the named files from files/.trash/.
+
+        Same return shape and locked-file honesty as empty_trash(),
+        but the rest of the trash is left untouched. The purge is
+        logged as one "delete_trash" activity row (only when something
+        was attempted) and committed, so a backup right after it does
+        not deadlock on an open transaction.
+        """
+        result = self._purge_trash_names(trash_names)
+        if self.conn and (result["deleted"] or result["failed"]):
+            detail = f"{result['deleted']} files permanently deleted"
+            if result["failed_names"]:
+                detail += f", {result['failed']} could not be deleted"
+            with self.conn:
+                db.log(self.conn, "delete_trash", detail)
+        return result
+
     def empty_trash(self) -> dict:
         """Permanently delete all files currently in files/.trash/.
 
@@ -585,8 +655,7 @@ class Library:
         file that could not be deleted keeps its metadata, so it stays
         listed in the trash instead of vanishing from the record.
         """
-        deleted = 0
-        failed_names: list[str] = []
+        trash_names: list[str] = []
         if self.trash_dir.exists():
             try:
                 trash_entries = list(self.trash_dir.iterdir())
@@ -594,13 +663,13 @@ class Library:
                 trash_entries = []      # unreadable folder: nothing to clear
             for p in trash_entries:
                 try:
-                    if not p.is_file():
-                        continue
-                    p.unlink()
+                    if p.is_file():
+                        trash_names.append(p.name)
                 except OSError:
-                    failed_names.append(p.name)
                     continue
-                deleted += 1
+        purged = self._purge_trash_names(trash_names)
+        deleted = purged["deleted"]
+        failed_names = purged["failed_names"]
         if self.trash_meta_dir.exists():
             try:
                 meta_entries = list(self.trash_meta_dir.iterdir())
