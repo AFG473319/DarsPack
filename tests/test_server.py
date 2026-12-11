@@ -1320,3 +1320,111 @@ def test_upload_stalled_body_is_400_incomplete_not_507(server):
     assert json.loads(body) == {"error": "incomplete"}
     assert lib.conn.execute(
         "SELECT COUNT(*) c FROM files").fetchone()["c"] == 2
+
+
+# --- PC <-> mobile sync protocol v1 -----------------------------------------
+
+def _sync_url(share, route, **params):
+    params.setdefault("pin", share.pin)
+    return (f"http://127.0.0.1:{share.port}{route}?"
+            + urllib.parse.urlencode(params))
+
+
+def test_sync_manifest_requires_pin_and_carries_entries(server):
+    share, _ = server
+    status, _ = _get_error(
+        f"http://127.0.0.1:{share.port}/api/sync-manifest")
+    assert status == 403
+    status, body = _get(_sync_url(share, "/api/sync-manifest"))
+    assert status == 200
+    data = json.loads(body)
+    assert data["format"] == "darspack-sync-manifest" and data["version"] == 1
+    assert len(data["files"]) == 2
+    entry = data["files"][0]
+    for key in ("sha256", "id", "name", "size", "available", "subject",
+                "chapter", "lesson", "kind", "school_year", "note", "tags"):
+        assert key in entry
+
+
+def test_sync_upload_stores_confirmed_metadata(server):
+    import hashlib
+    share, lib = server
+    payload = b"mobile-sync-bytes"
+    sha = hashlib.sha256(payload).hexdigest()
+    url = _sync_url(share, "/api/sync-upload", name="جزوه فیزیک.pdf",
+                    sha256=sha, subject="فیزیک", chapter="2", kind="جزوه",
+                    note="شب امتحان", tag="مهم")
+    status, reply = _post(url, payload)
+    assert status == 200
+    assert reply["status"] == "imported"
+    assert reply["sha256"] == sha
+    assert "subject" in reply["meta_applied"]
+    row = lib.conn.execute(
+        """SELECT s.name sn, f.chapter, f.kind, f.note FROM files f
+           LEFT JOIN subjects s ON s.id=f.subject_id
+           WHERE f.sha256=?""", (sha,)).fetchone()
+    assert (row["sn"], row["chapter"], row["kind"], row["note"]) == (
+        "فیزیک", 2, "جزوه", "شب امتحان")
+    tags = [r[0] for r in lib.conn.execute(
+        """SELECT t.name FROM tags t JOIN file_tags ft ON ft.tag_id=t.id
+           JOIN files f ON f.id=ft.file_id WHERE f.sha256=?""", (sha,))]
+    assert tags == ["مهم"]
+
+
+def test_sync_upload_duplicate_fills_blanks_only(server):
+    import hashlib
+    share, lib = server
+    payload = b"dup-sync-bytes"
+    sha = hashlib.sha256(payload).hexdigest()
+    url1 = _sync_url(share, "/api/sync-upload", name="one.pdf",
+                     sha256=sha, subject="ریاضی")
+    status, _ = _post(url1, payload)
+    assert status == 200
+    url2 = _sync_url(share, "/api/sync-upload", name="two.pdf",
+                     sha256=sha, subject="علوم", chapter="5")
+    status, reply = _post(url2, payload)
+    assert status == 200 and reply["status"] == "duplicate"
+    assert "subject" in reply["meta_conflicts"]
+    assert "chapter" in reply["meta_applied"]
+    row = lib.conn.execute(
+        """SELECT s.name sn, f.chapter FROM files f
+           LEFT JOIN subjects s ON s.id=f.subject_id
+           WHERE f.sha256=?""", (sha,)).fetchone()
+    assert (row["sn"], row["chapter"]) == ("ریاضی", 5)
+
+
+def test_sync_upload_sha_guards(server):
+    share, lib = server
+    # missing sha256 -> 400 before the body is read
+    status, reply = _post(_sync_url(share, "/api/sync-upload",
+                                    name="x.pdf"), b"data")
+    assert status == 400 and reply == {"error": "sha"}
+    # mismatched sha256 -> 400, nothing imported under a wrong identity
+    status, reply = _post(_sync_url(share, "/api/sync-upload", name="x.pdf",
+                                    sha256="0" * 64), b"data")
+    assert status == 400 and reply["error"] == "sha mismatch"
+    assert lib.conn.execute(
+        "SELECT COUNT(*) c FROM files").fetchone()["c"] == 2
+
+
+def test_sync_meta_fills_blanks_and_reports(server):
+    share, lib = server
+    sha = lib.conn.execute(
+        "SELECT sha256 FROM files ORDER BY id LIMIT 1").fetchone()[0]
+    url = _sync_url(share, "/api/sync-meta")
+    body = json.dumps({"sha256": sha, "subject": "علوم", "chapter": 7},
+                      ensure_ascii=False).encode("utf-8")
+    status, reply = _post(url, body)
+    assert status == 200
+    assert reply["rows"] == 1 and "subject" in reply["applied"]
+    # a different non-blank subject conflicts — local value kept
+    body = json.dumps({"sha256": sha, "subject": "ریاضی"},
+                      ensure_ascii=False).encode("utf-8")
+    status, reply = _post(url, body)
+    assert status == 200 and reply["conflicts"] == ["subject"]
+    # unknown content -> 404; malformed sha / body -> 400
+    body = json.dumps({"sha256": "f" * 64, "subject": "x"}).encode()
+    assert _post(url, body)[0] == 404
+    body = json.dumps({"sha256": "nope"}).encode()
+    assert _post(url, body) == (400, {"error": "sha"})
+    assert _post(url, b"{not json") == (400, {"error": "json"})

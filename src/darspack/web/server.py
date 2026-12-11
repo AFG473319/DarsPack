@@ -487,6 +487,22 @@ def _make_handler(server: ShareServer):
                 if self._pin_ok():
                     from ..web.sync import catalog_manifest
                     self._json(catalog_manifest(_library().conn))
+            elif route == "/api/sync-manifest":
+                if self._pin_ok():
+                    # Full sync manifest for the mobile app (protocol
+                    # v1): one entry per content hash with metadata,
+                    # plus this library's trashed hashes so the peer
+                    # suppresses re-downloading a deleted file without
+                    # the deletion itself propagating.
+                    from ..web.sync import sync_manifest
+                    lib = _library()
+                    trashed = [
+                        {"sha256": item["sha256"],
+                         "name": item["original_name"],
+                         "size": item["size"],
+                         "deleted_at": item["deleted_at"]}
+                        for item in lib.list_trash() if item.get("sha256")]
+                    self._json(sync_manifest(lib.conn, trashed))
             elif route == "/api/search":
                 if self._pin_ok():
                     from ..core.search import search, search_total
@@ -550,10 +566,18 @@ def _make_handler(server: ShareServer):
             with registry_lock:
                 idle_conns.discard(self.connection)
             route = urllib.parse.urlparse(self.path).path
-            if route != "/api/upload":
+            if route == "/api/sync-meta":
+                self._sync_meta_route()
+                return
+            if route not in ("/api/upload", "/api/sync-upload"):
                 self.close_connection = True   # body unread: don't reuse
                 self._send(404, "not found".encode(), "text/plain")
                 return
+            # /api/sync-upload is the mobile app's twin of /api/upload:
+            # same staging guards, plus a required sha256 the staged
+            # bytes must match and full confirmed metadata stored on
+            # the new row (see the sync branch below).
+            is_sync = route == "/api/sync-upload"
             if not self._pin_ok():
                 # the request body was never read — with HTTP/1.1 an
                 # unread body would be misparsed as the next request,
@@ -618,6 +642,25 @@ def _make_handler(server: ShareServer):
                 meta["lesson"] = lesson_hint
             if subject_hint:
                 meta["subject"] = subject_hint
+            # Sync-upload extras: chapter/school_year/tags travel like
+            # the other hints; sha256 is required and must be 64 hex
+            # (checked again against the staged bytes below — a sync
+            # client always knows the hash it is sending).
+            chapter_hint = _int_param(query, "chapter")
+            school_year_hint = (query.get("school_year") or [None])[0]
+            note_hint = (query.get("note") or [None])[0]
+            expected_sha = ((query.get("sha256") or [""])[0] or "")
+            expected_sha = expected_sha.strip().lower()
+            if is_sync:
+                if not re.fullmatch(r"[0-9a-f]{64}", expected_sha):
+                    self.close_connection = True   # body unread
+                    self._json({"error": "sha"}, 400)
+                    return
+                if chapter_hint is not None:
+                    meta["chapter"] = chapter_hint
+                if school_year_hint:
+                    meta["school_year"] = school_year_hint.strip()
+                meta["tags"] = query.get("tag") or []
             safe_suffix = re.sub(r"[^A-Za-z0-9._-]", "", Path(name).suffix)[:16]
             try:
                 fd, tmp_name = tempfile.mkstemp(prefix="darspack-upload-",
@@ -660,6 +703,20 @@ def _make_handler(server: ShareServer):
                     self.close_connection = True
                     self._json({"error": "incomplete"}, 400)
                     return
+                if is_sync:
+                    # The bytes are fully staged, so a mismatch can be
+                    # answered (and the connection reused) instead of
+                    # importing content under a wrong identity.
+                    from ..core.hashing import sha256_file
+                    try:
+                        actual_sha = sha256_file(tmp)
+                    except OSError:
+                        self._json({"error": "space"}, 507)
+                        return
+                    if actual_sha != expected_sha:
+                        self._json({"error": "sha mismatch",
+                                    "sha256": expected_sha}, 400)
+                        return
                 from ..core.importer import import_file
                 try:
                     result = import_file(_library(), tmp, display_name=name,
@@ -692,6 +749,40 @@ def _make_handler(server: ShareServer):
             reply = {"status": result.status, "message": result.message_fa}
             if result.prefill:
                 reply["prefill"] = result.prefill
+            if is_sync:
+                # Store the sender's already-confirmed metadata (the
+                # importer stored chapter/lesson/kind/school_year from
+                # meta; subject/note/tags land here), or fill blanks
+                # on the existing rows when the content is a repeat.
+                from ..web.sync import (apply_fill, apply_full_meta,
+                                       clean_sync_meta)
+                clean = clean_sync_meta({
+                    "subject": subject_hint, "chapter": chapter_hint,
+                    "lesson": lesson_hint, "kind": kind_hint,
+                    "school_year": school_year_hint, "note": note_hint,
+                    "tags": query.get("tag") or []})
+                try:
+                    if result.status == "imported" and result.file_id:
+                        applied = apply_full_meta(
+                            _library().conn, result.file_id, clean)["applied"]
+                        reply.update({"sha256": expected_sha,
+                                      "meta_applied": applied,
+                                      "meta_conflicts": [], "rows": 1})
+                    elif result.status == "duplicate":
+                        merged = apply_fill(_library().conn,
+                                            expected_sha, clean)
+                        reply.update({"sha256": expected_sha,
+                                      "meta_applied": merged["applied"],
+                                      "meta_conflicts": merged["conflicts"],
+                                      "rows": merged["rows"]})
+                    else:
+                        reply.update({"sha256": expected_sha,
+                                      "meta_applied": []})
+                except sqlite3.OperationalError as exc:
+                    if "locked" not in str(exc) and "busy" not in str(exc):
+                        raise
+                    self._json({"error": "busy"}, 503)
+                    return
             self._json(reply)
             # Committed NOW (fixes limitations #17): this request thread's
             # connection outlives the request, and an uncommitted write
@@ -699,9 +790,77 @@ def _make_handler(server: ShareServer):
             # — the second distinct upload then stalled and failed.
             try:
                 with _library().conn:
-                    db.log(_library().conn, "web_upload", name)
+                    db.log(_library().conn,
+                           "sync_upload" if is_sync else "web_upload", name)
             except sqlite3.OperationalError:
                 pass  # HTTP response is already on the wire
+
+        def _sync_meta_route(self) -> None:
+            """POST /api/sync-meta — metadata-only fill-blanks for content
+            this library already has. JSON body carries sha256 + the
+            sender's fields; the server re-derives the blanks from its
+            own rows (web.sync.apply_fill), so a client can never
+            overwrite a value this device already holds."""
+            if not self._pin_ok():
+                self.close_connection = True   # body unread
+                return
+            try:
+                length = int(self.headers.get("Content-Length") or 0)
+            except ValueError:
+                length = -1
+            if not 0 < length <= 65536:
+                self.close_connection = True
+                self._json({"error": "size"}, 413)
+                return
+            body = b""
+            try:
+                while len(body) < length:
+                    chunk = self.rfile.read(
+                        min(1 << 20, length - len(body)))
+                    if not chunk:
+                        break
+                    body += chunk
+            except (TimeoutError, OSError):
+                self.close_connection = True
+                self._json({"error": "incomplete"}, 400)
+                return
+            if len(body) < length:
+                self.close_connection = True
+                self._json({"error": "incomplete"}, 400)
+                return
+            try:
+                payload = json.loads(body.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                self._json({"error": "json"}, 400)
+                return
+            if not isinstance(payload, dict):
+                self._json({"error": "json"}, 400)
+                return
+            sha = payload.get("sha256")
+            sha = sha.strip().lower() if isinstance(sha, str) else ""
+            if not re.fullmatch(r"[0-9a-f]{64}", sha):
+                self._json({"error": "sha"}, 400)
+                return
+            from ..core import db as _db
+            from ..web.sync import apply_fill
+            meta = {k: v for k, v in payload.items() if k != "sha256"}
+            try:
+                result = apply_fill(_library().conn, sha, meta)
+            except sqlite3.OperationalError as exc:
+                if "locked" not in str(exc) and "busy" not in str(exc):
+                    raise
+                self._json({"error": "busy"}, 503)
+                return
+            if result["rows"] == 0:
+                self._json({"error": "not found", "sha256": sha}, 404)
+                return
+            try:
+                with _library().conn:
+                    _db.log(_library().conn, "sync_meta",
+                            f"{sha[:12]} applied={','.join(result['applied'])}")
+            except sqlite3.OperationalError:
+                pass  # the JSON answer below is already decided
+            self._json({"sha256": sha, **result})
 
         # ---- file routes ----------------------------------------------
 

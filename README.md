@@ -54,7 +54,7 @@ Versions marked **Latest** are stable. Versions marked **Pre-release** (`vX.Y.Z-
 
 **Share**
 - **Portable «درسپک» packages:** a ZIP with a JSON manifest, a SHA-256 hash for every file and an index page you can browse offline. A verify step reports exactly which files are missing or corrupt, even on a computer without DarsPack.
-- **Phone access (optional):** turn on a PIN-protected web page for phones on the same Wi-Fi. From the phone you can search, view PDFs/images/text, download, and upload several files at once. Sharing is off until you turn it on, and it only works on your local network.
+- **Phone access (optional):** turn on a PIN-protected web page for phones on the same Wi-Fi. From the phone you can search, view PDFs/images/text, download, and upload several files at once. Sharing is off until you turn it on, and it only works on your local network. The DarsPack Mobile app can also two-way sync its whole library with the PC over this same address and PIN — a per-file preview checklist first, then a merge of whatever each side is missing.
 - **AI integration:** a built-in [MCP](docs/mcp.md) server (`DarsPackMcp.exe`) lets AI agents such as Claude Code, Cursor and OpenCode work with your library. It runs as a separate process with no window and no network. The in-app Help Center (F1) shows a ready-made setup prompt for each agent.
 
 **Interface**
