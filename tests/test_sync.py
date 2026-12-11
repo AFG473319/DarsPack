@@ -120,6 +120,25 @@ def test_sync_manifest_carries_metadata_and_groups_by_content(tmp_path):
         assert entry["available"] is True and entry["id"]
 
 
+def test_sync_manifest_includes_tag_names(tmp_path):
+    # Regression: the tags query returns (file_id, name) — indexing the
+    # wrong column fed an int file_id to match_key and crashed the
+    # manifest on any library that has tagged files.
+    from darspack.core import db
+    from darspack.web.sync import sync_manifest
+    with Library(tmp_path / "lib") as lib:
+        p = tmp_path / "tagged.pdf"
+        p.write_bytes(b"tagged-bytes")
+        res = import_file(lib, p)
+        with lib.conn:
+            tag_id = db.get_or_create(lib.conn, "tags", "مهم")
+            lib.conn.execute(
+                "INSERT INTO file_tags(file_id, tag_id) VALUES (?,?)",
+                (res.file_id, tag_id))
+        m = sync_manifest(lib.conn)
+        assert m["files"][0]["tags"] == ["مهم"]
+
+
 def test_sync_manifest_trashed_entries_are_flagged_and_deduped(tmp_path):
     from darspack.web.sync import sync_manifest
     with Library(tmp_path / "lib") as lib:

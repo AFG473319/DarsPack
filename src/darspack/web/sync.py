@@ -302,7 +302,7 @@ def sync_manifest(conn: sqlite3.Connection, trashed=None) -> dict:
     for tag in conn.execute(
             """SELECT ft.file_id, t.name FROM tags t
                JOIN file_tags ft ON ft.tag_id = t.id ORDER BY t.name"""):
-        tag_rows.setdefault(tag["file_id"], []).append(tag[0])
+        tag_rows.setdefault(tag["file_id"], []).append(tag["name"])
 
     def entry_of(row, tags):
         return {
