@@ -44,6 +44,10 @@ SolidCompression=yes
 WizardStyle=modern
 UninstallDisplayName=DarsPack
 UninstallDisplayIcon={app}\DarsPack.exe
+; CloseApplications (default yes, stated explicitly): let the Restart
+; Manager close the GUI app gracefully on upgrade. The MCP server is a
+; windowless console process it cannot close — see [Code] below.
+CloseApplications=yes
 
 [Languages]
 Name: "english"; MessagesFile: "compiler:Default.isl"
@@ -62,3 +66,35 @@ Name: "{autodesktop}\DarsPack"; Filename: "{app}\DarsPack.exe"; WorkingDir: "{ap
 
 [Run]
 Filename: "{app}\DarsPack.exe"; Description: "Launch DarsPack"; Flags: nowait postinstall shellexec skipifsilent
+
+[Code]
+procedure StopMcpServer;
+var
+  ResultCode: Integer;
+  Attempt: Integer;
+begin
+  { DarsPackMcp.exe is a windowless stdio process an AI client (OpenCode,
+    Claude Code, ...) spawns per session; it locks the MCP exe and the
+    shared _internal DLLs, and the Restart Manager cannot close it
+    gracefully (there is no window to send a close message to), so the
+    upgrade used to stall until it was killed from Task Manager. Force-
+    stop it by image name before files are replaced; repeat a few times
+    in case the client respawns it on a still-active session. A missing
+    process (exit code 128) is expected and ignored. }
+  for Attempt := 1 to 3 do
+    Exec(ExpandConstant('{sys}\taskkill.exe'),
+         '/F /IM DarsPackMcp.exe', '', SW_HIDE,
+         ewWaitUntilTerminated, ResultCode);
+end;
+
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+begin
+  StopMcpServer;
+  Result := '';
+end;
+
+function InitializeUninstall(): Boolean;
+begin
+  StopMcpServer;
+  Result := True;
+end;
