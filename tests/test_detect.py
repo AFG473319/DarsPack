@@ -187,3 +187,11 @@ def test_sample_text_puts_pdf_title_first(tmp_path):
     p = tmp_path / 'IMG_1.pdf'
     p.write_bytes(b'%PDF-1.4\n1 0 obj << /Title <' + hexed + b'> >> endobj\n')
     assert sample_text(p).startswith('جزوه ریاضی فصل 3')
+
+
+def test_new_science_subjects_and_aliases_detected_from_content():
+    assert detect('این جزوه شیمی فصل اول است و درباره اتم توضیح میدهد', 'x')['subject'] == 'شیمی'
+    assert detect('این جزوه زیست فصل دو است و درباره سلول توضیح میدهد', 'x')['subject'] == 'زیست‌شناسی'
+    assert detect('این جزوه درباره سبک زندگی سالم و رفتار خوب است', 'x')['subject'] == 'تفکر و سبک زندگی'
+    assert detect('این جزوه کارگاه است و درباره ابزار توضیح میدهد', 'x')['subject'] is None
+

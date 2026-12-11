@@ -4,7 +4,7 @@ import hashlib
 import pytest
 
 from darspack.core.hashing import sha256_file
-from darspack.core.suggest import suggest
+from darspack.core.suggest import DEFAULT_SUBJECTS, suggest
 
 ABC_SHA256 = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
 
@@ -106,6 +106,26 @@ def test_aloom_tajrobi_now_wins():
     # was removed from DEFAULT_SUBJECTS and matching is longest-first,
     # so «علوم تجربی» — the official textbook name — is what suggests
     assert suggest("جزوه علوم تجربی فصل 3")["subject"] == "علوم تجربی"
+
+
+def test_upper_secondary_science_subjects_are_suggested():
+    out = suggest("فصل اول شیمی نهم")
+    assert out["subject"] == "شیمی"
+    assert out["chapter"] == 1
+    assert suggest("جزوه فیزیک فصل 2")["subject"] == "فیزیک"
+    assert suggest("زمین\u200cشناسی درس 4")["subject"] == "زمین\u200cشناسی"
+
+
+def test_short_subject_aliases():
+    assert suggest("سبک زندگی فصل 2")["subject"] == "تفکر و سبک زندگی"
+    assert suggest("زیست درس 3")["subject"] == "زیست\u200cشناسی"
+    # the full name still wins over the alias
+    assert suggest("زیست\u200cشناسی")["subject"] == "زیست\u200cشناسی"
+
+
+def test_kargah_is_not_a_default_subject():
+    assert "کارگاه" not in DEFAULT_SUBJECTS
+    assert suggest("جزوه کارگاه")["subject"] is None
 
 
 # --- the A6 precision pack ------------------------------------------------

@@ -19,7 +19,10 @@ from .normalize import latin_digits, match_key
 DEFAULT_SUBJECTS = [
     "ریاضی", "علوم تجربی", "فارسی", "عربی", "دینی", "انگلیسی",
     "مطالعات اجتماعی", "هنر", "کار و فناوری", "تربیت بدنی",
-    "آمادگی دفاعی", "سلامت و بهداشت", "تفکر و سبک زندگی", "کارگاه",
+    "آمادگی دفاعی", "سلامت و بهداشت", "تفکر و سبک زندگی",
+    # Upper-secondary science subjects: junior-high handouts are often
+    # titled by these topic names («فصل اول شیمی نهم»).
+    "شیمی", "فیزیک", "زیست‌شناسی", "زمین‌شناسی",
 ]
 
 # Keyword → file kind (نوع فایل). Keys are matched after normalization,
@@ -111,6 +114,8 @@ SUBJECT_ALIASES = {
     "علوم": "علوم تجربی",
     "اجتماعی": "مطالعات اجتماعی",
     "زبان انگلیسی": "انگلیسی",
+    "سبک زندگی": "تفکر و سبک زندگی",
+    "زیست": "زیست\u200cشناسی",
 }
 
 _DEFAULT_SUBJECT_KEYS = sorted(
