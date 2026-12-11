@@ -1176,8 +1176,9 @@ class ClassifyDialog(QDialog):
         hints = load_hints(lib.conn)       # one query, not one per file (B11)
         # The whole library vocabulary (like the importer and detect()),
         # not just the defaults, so custom subjects are suggested too.
-        vocab = [row["name"] for row in lib.conn.execute(
-            "SELECT name FROM subjects ORDER BY name")] or None
+        from ..core.suggest import active_subjects
+        vocab = active_subjects([row["name"] for row in lib.conn.execute(
+            "SELECT name FROM subjects ORDER BY name")])
         self._names: dict[int, str] = {}
         self.rows = []                            # (file_id, widgets)
         for r, fid in enumerate(file_ids):

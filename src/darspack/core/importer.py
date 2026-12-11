@@ -167,8 +167,9 @@ def _subject_names(conn) -> list[str] | None:
     A fresh library has no subjects yet; detect() then falls back to
     the junior-high default list, exactly like the filename heuristic.
     """
+    from .suggest import active_subjects
     rows = conn.execute("SELECT name FROM subjects ORDER BY name").fetchall()
-    return [row["name"] for row in rows] or None
+    return active_subjects([row["name"] for row in rows])
 
 
 def import_file(lib, src, meta: dict | None = None,

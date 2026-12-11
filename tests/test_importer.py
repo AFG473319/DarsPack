@@ -642,3 +642,13 @@ def test_detection_failure_never_fails_the_import(lib, tmp_path, monkeypatch):
     result = import_file(lib, src, detect=True)
     assert result.status == "imported"
     assert result.prefill is None
+
+
+def test_first_file_of_a_default_subject_is_recognised_in_a_used_library(tmp_path):
+    from darspack.core.library import Library
+    from darspack.core.importer import _subject_names
+    lib = Library(tmp_path / 'lib').open()
+    lib.conn.execute("INSERT INTO subjects(name, normalized) VALUES ('فیزیک', 'فیزیک')")
+    names = _subject_names(lib.conn)
+    assert 'فیزیک' in names and 'ریاضی' in names
+

@@ -118,6 +118,23 @@ _DEFAULT_SUBJECT_KEYS = sorted(
     key=lambda pair: len(pair[0]), reverse=True)
 
 
+def active_subjects(subjects=None) -> list[str]:
+    """The subjects detection may pick: the library's own plus the defaults.
+
+    Subjects are created on first use, so a library's list only holds the
+    subjects that already have files. Keeping the defaults alongside it
+    lets the first file of a default subject be recognised too. A library
+    name wins over a default with the same match key.
+    """
+    names = list(subjects or [])
+    seen = {match_key(name) for name in names}
+    for name in DEFAULT_SUBJECTS:
+        if match_key(name) not in seen:
+            names.append(name)
+            seen.add(match_key(name))
+    return names
+
+
 def suggest(filename_stem: str, subjects=None, learned: dict | None = None) -> dict:
     """Suggest {'subject', 'chapter', 'lesson', 'kind', 'grade'} from a filename.
 

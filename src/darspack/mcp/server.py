@@ -381,8 +381,9 @@ class DarsPackMcpServer:
         items = []
         # Same vocabulary and learned hints as the classify dialog, so the
         # LLM sees the suggestion a teacher would see.
-        vocab = [row["name"] for row in self.lib.conn.execute(
-            "SELECT name FROM subjects ORDER BY name")] or None
+        from ..core.suggest import active_subjects
+        vocab = active_subjects([row["name"] for row in self.lib.conn.execute(
+            "SELECT name FROM subjects ORDER BY name")])
         hints = load_hints(self.lib.conn)
         for r in rows:
             # Suggestion based on filename
