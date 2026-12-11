@@ -1025,6 +1025,61 @@ def test_share_dialog_loopback_only_shows_warning_not_qr(qapp):
         dlg.deleteLater()
 
 
+def test_share_dialog_plain_close_does_not_stop_sharing(qapp):
+    """Closing the card (X/Esc/close button) only dismisses it: on_close
+    — the owner's stop-share callback — must not fire, so the session
+    (and the owner's InfoBar reminder) carries on without this dialog."""
+    from types import SimpleNamespace
+
+    from PySide6.QtWidgets import QPushButton
+
+    from darspack.i18n import tr
+    from darspack.ui.dialogs import ShareDialog
+
+    closed = []
+    server = SimpleNamespace(pin="123456", port=8000,
+                             is_running=lambda: True)
+    dlg = ShareDialog(None, server, ["http://127.0.0.1:8000/"],
+                      on_close=lambda: closed.append(1))
+    try:
+        dlg.close()                     # title-bar X path
+        assert closed == []
+        # the explicit close button takes the same harmless path
+        btn = next(b for b in dlg.findChildren(QPushButton)
+                   if b.text() == tr("close"))
+        btn.click()
+        assert closed == []
+    finally:
+        dlg._poll_timer.stop()
+        dlg.deleteLater()
+
+
+def test_share_dialog_stop_button_fires_on_close_once(qapp):
+    """The stop button is the one way this dialog ends the session: it
+    fires on_close (exactly once, even though accept also runs the
+    close path) so the owner stops the server."""
+    from types import SimpleNamespace
+
+    from PySide6.QtWidgets import QPushButton
+
+    from darspack.i18n import tr
+    from darspack.ui.dialogs import ShareDialog
+
+    closed = []
+    server = SimpleNamespace(pin="123456", port=8000,
+                             is_running=lambda: True)
+    dlg = ShareDialog(None, server, ["http://127.0.0.1:8000/"],
+                      on_close=lambda: closed.append(1))
+    try:
+        btn = next(b for b in dlg.findChildren(QPushButton)
+                   if b.text() == tr("btn_stop_share"))
+        btn.click()
+        assert closed == [1]
+    finally:
+        dlg._poll_timer.stop()
+        dlg.deleteLater()
+
+
 def test_share_dialog_closes_itself_when_the_server_stopped(qapp):
     """The TTL auto-stop ended sharing while the dialog was open: the next
     poll must close the dialog (accept) and fire on_close exactly once."""

@@ -2191,13 +2191,28 @@ class SettingsDialog(QDialog):
 
 
 class ShareDialog(QDialog):
-    """Shows the PIN + phone URLs while the LAN server runs."""
+    """Shows the PIN + phone URLs while the LAN server runs.
+
+    The dialog is only a view onto the share session, not the session
+    itself: closing it (title-bar X, Esc or the close button) merely
+    dismisses this card and sharing carries on — the owner's InfoBar
+    stays up as the persistent "sharing is on" reminder and can reopen
+    this dialog. Only the explicit stop button (or noticing the server
+    already stopped, e.g. its 30-minute TTL) fires ``on_close``, which
+    asks the owner to end the session.
+    """
 
     def __init__(self, parent, server, urls: list, on_close):
         super().__init__(parent)
+        # Modeless and single-use: the owner creates a fresh dialog each
+        # time it is reopened from the InfoBar, so a close must destroy
+        # this one instead of leaving a stale hidden card around.
+        self.setAttribute(Qt.WA_DeleteOnClose, True)
+        self.setModal(False)
         self.server = server
         self.on_close = on_close
         self._closed_notified = False
+        self._stop_requested = False
         self.setWindowTitle(tr("share_title"))
         layout = QVBoxLayout(self)
         layout.setSpacing(10)
@@ -2384,9 +2399,16 @@ class ShareDialog(QDialog):
         self._poll_timer.start()
         stop_row = QHBoxLayout()
         stop_row.addStretch(1)
+        # Two different exits, kept apart on purpose: closing just puts
+        # this card away (sharing continues behind the InfoBar), while
+        # the stop button is the one that ends the session.
+        close_btn = QPushButton(tr("close"))
+        close_btn.setObjectName("Secondary")
+        close_btn.clicked.connect(self.reject)
+        stop_row.addWidget(close_btn)
         stop = QPushButton(tr("btn_stop_share"))
         stop.setObjectName("Secondary")
-        stop.clicked.connect(self.accept)
+        stop.clicked.connect(self._request_stop)
         stop_row.addWidget(stop)
         stop_row.addStretch(1)
         layout.addLayout(stop_row)
@@ -2402,10 +2424,11 @@ class ShareDialog(QDialog):
     def _check_files(self) -> None:
         """D4: refresh the owner window when the file count changed."""
         if not self.server.is_running():
-            # H2: the TTL auto-stop ended sharing under us — the dialog
-            # IS the session, so close it; on_close stops the server
-            # (idempotent) and clears the banner.
-            self.accept()
+            # H2: the TTL auto-stop ended sharing under us. The server is
+            # already gone, so ask the owner to clear the session (its
+            # watcher does the same when this dialog is closed) and shut
+            # this card — this is a stop, not a plain close.
+            self._request_stop()
             return
         parent = self.parent()
         count = self._count_files()
@@ -2424,19 +2447,34 @@ class ShareDialog(QDialog):
             if hasattr(parent, "refresh"):
                 parent.refresh()
 
-    def _notify_closed(self) -> None:
-        self._poll_timer.stop()
-        if not self._closed_notified:
+    def _request_stop(self) -> None:
+        """End sharing via the owner (stop button / TTL already fired).
+
+        Sets the flag first so the done()/closeEvent() this triggers
+        report a stop rather than a plain close, then accepts — the
+        historical result for "the session ended from this dialog"."""
+        self._stop_requested = True
+        self.accept()
+
+    def _notify_stopped(self) -> None:
+        """Fire on_close exactly once, and only for a requested stop."""
+        timer = getattr(self, "_poll_timer", None)
+        if timer is not None:
+            timer.stop()
+        if self._stop_requested and not self._closed_notified:
             self._closed_notified = True
             if callable(self.on_close):
                 self.on_close()
 
     def done(self, result: int) -> None:
-        self._notify_closed()
+        self._notify_stopped()
         super().done(result)
 
     def closeEvent(self, event) -> None:
-        self._notify_closed()
+        # A plain close (X / Esc / close button) lands here too: sharing
+        # continues, so _notify_stopped stays silent unless a stop was
+        # requested — it only stops the poll timer.
+        self._notify_stopped()
         super().closeEvent(event)
 
 
