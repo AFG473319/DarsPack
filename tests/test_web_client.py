@@ -91,6 +91,17 @@ def test_client_upload_is_styled_and_accepts_multiple():
     assert 'for="up"' in html
 
 
+def test_file_cards_lift_on_hover():
+    """The card transition always included `transform`, but no hover rule
+    ever moved: hovering a library item did nothing on the phone either.
+    The lift (and the surface step) must stay wired."""
+    html = CLIENT.read_text(encoding="utf-8")
+    hover = re.search(r"\.file:hover\s*\{([^}]*)\}", html)
+    assert hover is not None
+    assert "translateY(-2px)" in hover.group(1)
+    assert "var(--surface-2)" in hover.group(1)
+
+
 def test_client_declares_a_pwa_and_the_bundled_font():
     """The phone page is installable (manifest + theme colour + icons)
     and uses the same Vazirmatn font as the desktop app."""

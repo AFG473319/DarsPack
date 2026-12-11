@@ -15,8 +15,8 @@ import sys
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from PySide6.QtCore import (QEvent, QObject, QPoint, QSize, Qt, QThread,
-                            QTimer, QUrl, Signal, Slot)
+from PySide6.QtCore import (QEvent, QObject, QPoint, QRect, QSize, Qt,
+                            QThread, QTimer, QUrl, Signal, Slot)
 from PySide6.QtGui import QAction, QDesktopServices, QKeySequence, QShortcut
 from PySide6.QtSvgWidgets import QSvgWidget
 from PySide6.QtWidgets import (
@@ -32,7 +32,8 @@ from .. import APP_NAME, __version__, asset_path, i18n
 from ..core.search import search as catalog_search
 from ..i18n import tr
 from . import dialogs, icons, theme
-from .delegates import FileNameDelegate, FileNameLabel, KindBadgeDelegate
+from .delegates import (FileNameDelegate, FileNameLabel, HoverRowDelegate,
+                        KindBadgeDelegate, RowHover)
 from .flow_layout import FlowLayout
 from .smooth_scroll import enable_smooth_scroll
 from .workers import LINGERING_THREADS, ImportWorker, start_worker
@@ -424,14 +425,33 @@ class MainWindow(QMainWindow):
         self.table.setAlternatingRowColors(True)
         self.table.setShowGrid(False)
         self.table.setMouseTracking(True)
+        # The viewport is where the mouse actually moves (the table widget
+        # itself only wraps it); row hover needs its motion + leave events.
+        self.table.viewport().setMouseTracking(True)
+        # One shared hover state for every column delegate: the wash paints
+        # the whole row. The fade timer only runs for the ~110 ms after the
+        # cursor enters a row and repaints that row's rect, nothing else.
+        self._row_hover = RowHover()
+        self._hover_pos = QPoint(-1, -1)
+        self._hover_timer = QTimer(self)
+        self._hover_timer.setInterval(16)
+        self._hover_timer.timeout.connect(self._tick_hover_fade)
+        # Scroll-driven refresh only updates the hover STATE: the scroll
+        # itself repaints the viewport on this same tick, so queueing
+        # extra row updates here would repaint the same rects twice.
+        self.table.verticalScrollBar().valueChanged.connect(
+            lambda *_: self._refresh_hover_row(animate=False, repaint=False))
         self.table.setIconSize(QSize(16, 16))
         self.table.verticalHeader().setVisible(False)
         self.table.verticalHeader().setDefaultSectionSize(
             theme.scaled_int(theme.METRICS["row_height"]))
         self.table.setItemDelegateForColumn(
-            0, FileNameDelegate(self.table))
+            0, FileNameDelegate(self.table, hover=self._row_hover))
         self.table.setItemDelegateForColumn(
-            3, KindBadgeDelegate(self.table))
+            3, KindBadgeDelegate(self.table, hover=self._row_hover))
+        for col in (1, 2, 4, 5, 6):
+            self.table.setItemDelegateForColumn(
+                col, HoverRowDelegate(self.table, hover=self._row_hover))
         # Stretch the NAME column. setStretchLastSection stretched
         # «سال» (the last logical column in RTL), which squeezed «درس» into
         # «مطالعات ...» while the name stayed fixed at 420 px.
@@ -955,6 +975,7 @@ class MainWindow(QMainWindow):
         self.btn_view_cards.style().polish(self.btn_view_cards)
 
         if is_cards:
+            self._set_hover_row(-1)
             self.table.hide()
             self._populate_card_grid()
             self.card_scroll.show()
@@ -1025,6 +1046,13 @@ class MainWindow(QMainWindow):
 
             # Double-click to open
             card.mouseDoubleClickEvent = lambda e, r=row: self._open_card_file(r)
+            # Hover (and double-click) belong to the card, not to whichever
+            # label sits under the cursor: the labels cover most of the
+            # card and swallowed its :hover, so it only reacted over its
+            # padding. Mouse-transparent children let every pixel of the
+            # card hit the card itself.
+            for child in card.findChildren(QWidget):
+                child.setAttribute(Qt.WA_TransparentForMouseEvents, True)
 
             # Why: a QGridLayout hands spare height to its rows, so with only
             # a few cards each card was stretched to the viewport height and
@@ -1207,6 +1235,9 @@ class MainWindow(QMainWindow):
         finally:
             self.table.setUpdatesEnabled(True)
         self._update_empty_state(len(rows))
+        # Rows were rebuilt (filter/sort/import): the hovered index may now
+        # name a different file — re-derive it from the cursor, settled.
+        self._refresh_hover_row(animate=False)
         self._update_action_states()
         # One query for both numbers (B10): the status bar wants the total
         # and the unclassified nudge, and COUNT over the same table twice
@@ -1338,6 +1369,65 @@ class MainWindow(QMainWindow):
             border=theme.PALETTE["border_soft"],
         )
 
+    # ---- table row hover -------------------------------------------------
+    # The delegates paint the wash; the window only tracks WHICH row is
+    # hovered and repaints that row's rect on entry/leave (plus a few
+    # frames of fade). Scrolling moves rows under a still cursor, so the
+    # scrollbar re-derives the row from the last known position — without
+    # a fade restart, which would flicker on every scroll tick.
+
+    def _row_viewport_rect(self, row: int) -> QRect:
+        first = self.table.item(row, 0)
+        if first is None:
+            return QRect()
+        rect = self.table.visualItemRect(first)
+        last = self.table.item(row, self.table.columnCount() - 1)
+        if last is not None:
+            rect = rect.united(self.table.visualItemRect(last))
+        return rect
+
+    def _update_row_rect(self, row: int) -> None:
+        if 0 <= row < self.table.rowCount():
+            rect = self._row_viewport_rect(row)
+            if rect.isValid():
+                self.table.viewport().update(rect)
+
+    def _set_hover_row(self, row: int, *, animate: bool = True,
+                       repaint: bool = True) -> None:
+        hover = getattr(self, "_row_hover", None)
+        if hover is None or hover.row == row:
+            return
+        old = hover.row
+        hover.row = row
+        if row >= 0 and animate:
+            hover.alpha = 0.0
+            self._hover_timer.start()
+        else:
+            hover.alpha = 1.0
+            self._hover_timer.stop()
+        if repaint:
+            self._update_row_rect(old)
+            self._update_row_rect(row)
+
+    def _tick_hover_fade(self) -> None:
+        hover = self._row_hover
+        hover.alpha = min(1.0, hover.alpha + 16 / 110)
+        if hover.alpha >= 1.0:
+            self._hover_timer.stop()
+        self._update_row_rect(hover.row)
+
+    def _refresh_hover_row(self, *, animate: bool = True,
+                           repaint: bool = True) -> None:
+        if getattr(self, "_row_hover", None) is None:
+            return
+        row = -1
+        pos = getattr(self, "_hover_pos", QPoint(-1, -1))
+        if pos.y() >= 0:
+            row = self.table.rowAt(pos.y())
+        if not 0 <= row < self.table.rowCount():
+            row = -1
+        self._set_hover_row(row, animate=animate, repaint=repaint)
+
     def eventFilter(self, obj, event) -> bool:
         if (event.type() == QEvent.MouseButtonPress
                 and event.button() == Qt.LeftButton
@@ -1380,6 +1470,15 @@ class MainWindow(QMainWindow):
             elif event.type() == QEvent.Drop:
                 self.dropEvent(event)
                 return True
+        elif (table is not None and obj is table.viewport()
+              and event.type() in (QEvent.MouseMove, QEvent.Leave)):
+            if event.type() == QEvent.Leave:
+                self._hover_pos = QPoint(-1, -1)
+                self._set_hover_row(-1)
+            else:
+                self._hover_pos = event.pos()
+                self._refresh_hover_row()
+            return False
         elif (table is not None and obj is table.viewport()
               and event.type() == QEvent.ToolTip):
             index = table.indexAt(event.pos())

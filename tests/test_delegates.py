@@ -1,13 +1,15 @@
 """Table cell/label/badge helpers (نقاش‌های جدول)."""
-from PySide6.QtCore import QRectF, Qt
-from PySide6.QtGui import QColor, QImage, QPainter, qAlpha
+from PySide6.QtCore import QRectF, QSize, Qt
+from PySide6.QtGui import QColor, QIcon, QImage, QPainter, QPixmap, qAlpha
 from PySide6.QtWidgets import (
     QTableWidget, QTableWidgetItem, QStyleOptionViewItem,
 )
 
+from darspack.ui import theme
 from darspack.ui.delegates import (
-    FileNameDelegate, FileNameLabel, KindBadgeDelegate, KeycapDelegate,
-    paint_filename_badge, split_filename_ext,
+    FileNameDelegate, FileNameLabel, HoverRowDelegate, KindBadgeDelegate,
+    KeycapDelegate, RowHover, paint_filename_badge, paint_row_hover,
+    split_filename_ext,
 )
 
 
@@ -78,6 +80,147 @@ def test_keycap_delegate_paint_draws_the_keycap():
 
 def test_file_name_delegate_paint_draws_the_badge():
     assert _alpha_pixels(_table_render(FileNameDelegate(), "نمونه سوال.pdf")) > 0
+
+
+def _hover_table_render(delegate, text):
+    """Paint one cell through `delegate` onto a transparent image."""
+    table = QTableWidget(1, 1)
+    table.setItem(0, 0, QTableWidgetItem(text))
+    table.setItemDelegate(delegate)
+    index = table.model().index(0, 0)
+    option = QStyleOptionViewItem()
+    option.rect = table.visualItemRect(table.item(0, 0))
+    option.widget = table
+    image = QImage(220, 40, QImage.Format_ARGB32)
+    image.fill(QColor(0, 0, 0, 0))
+    painter = QPainter(image)
+    delegate.paint(painter, option, index)
+    painter.end()
+    return image
+
+
+def _exact_pixels(image, hex_color):
+    color = QColor(hex_color)
+    return sum(1 for x in range(image.width()) for y in range(image.height())
+               if image.pixelColor(x, y) == color)
+
+
+def test_row_hover_wash_paints_only_the_hovered_row(qapp):
+    """The hover wash is row state shared by every column delegate: the
+    hovered row gets the fill (and, on the name column, the accent bar),
+    any other row gets neither — and a selected row keeps its selection
+    colour instead of the wash."""
+    hover_bg = theme.PALETTE["hover_bg"]
+    accent = theme.PALETTE["accent"]
+
+    for make, text in ((lambda h: FileNameDelegate(hover=h), "نمونه سوال.pdf"),
+                       (lambda h: KindBadgeDelegate(hover=h), "جزوه"),
+                       (lambda h: HoverRowDelegate(hover=h), "ریاضی")):
+        hovered = _hover_table_render(make(RowHover(row=0)), text)
+        other = _hover_table_render(make(RowHover(row=3)), text)
+        assert _exact_pixels(hovered, hover_bg) > 0
+        assert _exact_pixels(other, hover_bg) == 0
+        assert _alpha_pixels(other) > 0  # content still painted
+
+    name_hovered = _hover_table_render(
+        FileNameDelegate(hover=RowHover(row=0)), "نمونه سوال.pdf")
+    assert _exact_pixels(name_hovered, accent) > 0  # leading-edge bar
+
+    # The selected guard is tested on the helper itself: deriving
+    # State_Selected through a never-shown table's selection model is
+    # unreliable, while paint_row_hover's contract is exact.
+    for selected, expected in ((True, 0), (False, 1)):
+        image = QImage(60, 30, QImage.Format_ARGB32)
+        image.fill(QColor(0, 0, 0, 0))
+        painter = QPainter(image)
+        paint_row_hover(painter, QRectF(0, 0, 60, 30), RowHover(row=0), 0,
+                        selected=selected)
+        painter.end()
+        assert (_exact_pixels(image, hover_bg) > 0) == bool(expected)
+
+
+def test_row_hover_bar_does_not_leak_accent_pen_into_next_cell(qapp):
+    """Cells painted after a hovered name cell in the same paint event
+    (e.g. rows scrolling into view) must keep the normal text colour.
+    The accent bar set the painter's pen to the accent colour without
+    restoring it, and the generic delegate drew its text with
+    drawItemText's default role (NoRole = current pen in Qt 6), so
+    every later cell inherited the accent pen."""
+    sentinel = QColor("#010203")
+    image = QImage(60, 30, QImage.Format_ARGB32)
+    image.fill(QColor(0, 0, 0, 0))
+    painter = QPainter(image)
+    painter.setPen(sentinel)
+    paint_row_hover(painter, QRectF(0, 0, 60, 30), RowHover(row=0), 0,
+                    accent_bar=True)
+    assert painter.pen().color() == sentinel
+    painter.end()
+
+    # The real sequence: one painter, name cell (hovered, bar drawn)
+    # then the next column's cell, exactly as one view paint event does.
+    hover = RowHover(row=0)
+    table = QTableWidget(1, 2)
+    table.setItem(0, 0, QTableWidgetItem("نمونه سوال.pdf"))
+    table.setItem(0, 1, QTableWidgetItem("ریاضی"))
+    table.setItemDelegateForColumn(0, FileNameDelegate(hover=hover))
+    table.setItemDelegateForColumn(1, HoverRowDelegate(hover=hover))
+    pair = QImage(440, 40, QImage.Format_ARGB32)
+    pair.fill(QColor(0, 0, 0, 0))
+    painter = QPainter(pair)
+    for col in (0, 1):
+        index = table.model().index(0, col)
+        option = QStyleOptionViewItem()
+        option.rect = table.visualItemRect(
+            table.item(0, col)).translated(col * 220, 0)
+        option.widget = table
+        table.itemDelegateForColumn(col).paint(painter, option, index)
+    painter.end()
+
+    accent = QColor(theme.PALETTE["accent"])
+
+    def accent_in(x0, x1):
+        return sum(1 for x in range(x0, x1) for y in range(pair.height())
+                   if pair.pixelColor(x, y) == accent)
+
+    assert accent_in(0, 220) > 0        # the bar itself is still painted
+    assert accent_in(220, 440) == 0     # …but the next cell's text is not accent
+    right_half_ink = sum(
+        1 for x in range(220, 440) for y in range(pair.height())
+        if qAlpha(pair.pixel(x, y)) > 0)
+    assert right_half_ink > 0           # …and its text was really painted
+
+
+def test_filename_delegate_keeps_item_icon_visible_on_hover(qapp):
+    """The hover wash fills the whole name cell; the item icon must be
+    repainted after it (as HoverRowDelegate does), or the file icon
+    disappears behind the wash on the hovered row."""
+    magenta = QPixmap(16, 16)
+    magenta.fill(QColor("#ff00ff"))
+    table = QTableWidget(1, 1)
+    table.setIconSize(QSize(16, 16))
+    item = QTableWidgetItem("نمونه سوال.pdf")
+    item.setIcon(QIcon(magenta))
+    table.setItem(0, 0, item)
+    table.setItemDelegate(FileNameDelegate(hover=RowHover(row=0)))
+    table.resize(300, 80)
+    table.show()
+    qapp.processEvents()
+    # Paint through the real view: a hand-built QStyleOptionViewItem has
+    # no decoration size, so only the view's own paint gives the icon a
+    # valid rect.
+    image = table.viewport().grab().toImage()
+
+    assert _exact_pixels(image, "#ff00ff") > 0     # icon survived the wash
+    assert _exact_pixels(image, theme.PALETTE["hover_bg"]) > 0  # wash painted
+
+
+def test_row_hover_fade_blends_instead_of_snapping(qapp):
+    """Mid-fade (alpha < 1) the wash blends with the row colour beneath
+    it, so no pixel is exactly the settled hover colour yet."""
+    half = _hover_table_render(
+        HoverRowDelegate(hover=RowHover(row=0, alpha=0.5)), "ریاضی")
+    assert _exact_pixels(half, theme.PALETTE["hover_bg"]) == 0
+    assert _alpha_pixels(half) > 0
 
 
 # --- untested delegate branches -----------------------------------------------
