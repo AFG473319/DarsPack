@@ -139,6 +139,57 @@ def test_row_hover_wash_paints_only_the_hovered_row(qapp):
         assert (_exact_pixels(image, hover_bg) > 0) == bool(expected)
 
 
+def test_row_hover_bar_does_not_leak_accent_pen_into_next_cell(qapp):
+    """Cells painted after a hovered name cell in the same paint event
+    (e.g. rows scrolling into view) must keep the normal text colour.
+    The accent bar set the painter's pen to the accent colour without
+    restoring it, and the generic delegate drew its text with
+    drawItemText's default role (NoRole = current pen in Qt 6), so
+    every later cell inherited the accent pen."""
+    sentinel = QColor("#010203")
+    image = QImage(60, 30, QImage.Format_ARGB32)
+    image.fill(QColor(0, 0, 0, 0))
+    painter = QPainter(image)
+    painter.setPen(sentinel)
+    paint_row_hover(painter, QRectF(0, 0, 60, 30), RowHover(row=0), 0,
+                    accent_bar=True)
+    assert painter.pen().color() == sentinel
+    painter.end()
+
+    # The real sequence: one painter, name cell (hovered, bar drawn)
+    # then the next column's cell, exactly as one view paint event does.
+    hover = RowHover(row=0)
+    table = QTableWidget(1, 2)
+    table.setItem(0, 0, QTableWidgetItem("نمونه سوال.pdf"))
+    table.setItem(0, 1, QTableWidgetItem("ریاضی"))
+    table.setItemDelegateForColumn(0, FileNameDelegate(hover=hover))
+    table.setItemDelegateForColumn(1, HoverRowDelegate(hover=hover))
+    pair = QImage(440, 40, QImage.Format_ARGB32)
+    pair.fill(QColor(0, 0, 0, 0))
+    painter = QPainter(pair)
+    for col in (0, 1):
+        index = table.model().index(0, col)
+        option = QStyleOptionViewItem()
+        option.rect = table.visualItemRect(
+            table.item(0, col)).translated(col * 220, 0)
+        option.widget = table
+        table.itemDelegateForColumn(col).paint(painter, option, index)
+    painter.end()
+
+    accent = QColor(theme.PALETTE["accent"])
+
+    def accent_in(x0, x1):
+        return sum(1 for x in range(x0, x1) for y in range(pair.height())
+                   if pair.pixelColor(x, y) == accent)
+
+    assert accent_in(0, 220) > 0        # the bar itself is still painted
+    assert accent_in(220, 440) == 0     # …but the next cell's text is not accent
+    right_half_ink = sum(
+        1 for x in range(220, 440) for y in range(pair.height())
+        if qAlpha(pair.pixel(x, y)) > 0)
+    assert right_half_ink > 0           # …and its text was really painted
+
+
 def test_row_hover_fade_blends_instead_of_snapping(qapp):
     """Mid-fade (alpha < 1) the wash blends with the row colour beneath
     it, so no pixel is exactly the settled hover colour yet."""

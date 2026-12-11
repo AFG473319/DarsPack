@@ -72,6 +72,11 @@ def paint_row_hover(painter, rect, hover, row, *, selected=False,
     alpha = min(1.0, max(0.0, hover.alpha))
     if alpha <= 0:
         return
+    # Save/restore around everything below: the view reuses ONE painter
+    # for every cell in a paint event, and the bar's accent pen must not
+    # carry into the next cell — a later cell painting its text with the
+    # inherited pen came out in the accent colour.
+    painter.save()
     color = QColor(theme.PALETTE["hover_bg"])
     color.setAlphaF(alpha)
     painter.fillRect(rect, color)
@@ -83,6 +88,7 @@ def paint_row_hover(painter, rect, hover, row, *, selected=False,
         x = rect.right() - 2 if rtl else rect.left()
         painter.drawRoundedRect(
             QRectF(x, rect.top() + 4, 3, max(0.0, rect.height() - 8)), 1.5, 1.5)
+    painter.restore()
 
 
 class KindBadgeDelegate(QStyledItemDelegate):
@@ -387,8 +393,15 @@ class HoverRowDelegate(QStyledItemDelegate):
             # delegate does internally.
             elided = QFontMetrics(opt.font).elidedText(
                 text, opt.textElideMode, text_rect.width())
+            # Pass the text role explicitly: drawItemText's default
+            # (NoRole) draws with the painter's CURRENT pen, so the text
+            # colour would depend on whatever the previous cell left in
+            # the pen. The default delegate pins Text/HighlightedText.
+            text_role = (QPalette.ColorRole.HighlightedText
+                         if opt.state & QStyle.State_Selected
+                         else QPalette.ColorRole.Text)
             style.drawItemText(
                 painter, text_rect,
                 opt.displayAlignment | Qt.AlignVCenter,
                 opt.palette, bool(opt.state & QStyle.State_Enabled),
-                elided)
+                elided, text_role)
