@@ -15,9 +15,10 @@ import sys
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from PySide6.QtCore import (QEvent, QObject, QPoint, QRect, QSize, Qt,
+from PySide6.QtCore import (QEvent, QObject, QPoint, QRect, QRectF, QSize, Qt,
                             QThread, QTimer, QUrl, Signal, Slot)
-from PySide6.QtGui import QAction, QDesktopServices, QKeySequence, QShortcut
+from PySide6.QtGui import (QAction, QColor, QDesktopServices, QFontMetrics,
+                           QKeySequence, QPainter, QPen, QShortcut)
 from PySide6.QtSvgWidgets import QSvgWidget
 from PySide6.QtWidgets import (
     QAbstractButton,
@@ -42,6 +43,88 @@ if TYPE_CHECKING:      # F4 (perf audit): ShareServer pulls http/ssl/email —
     from ..web.server import ShareServer   # only needed when sharing starts
 
 KINDS = ["جزوه", "نمونه‌سوال", "کاربرگ", "تکلیف", "سایر"]
+
+
+class _FilterComboBox(QComboBox):
+    """Pill-shaped filter dropdown, painted by hand.
+
+    Qt's Fusion style caps a QComboBox frame's border-radius at a few
+    pixels no matter what QSS says (and the offscreen capture path never
+    honours it), so the pill filters only appeared after a live palette
+    switch happened to repolish the window. Painting the frame here —
+    rounded fill/border, elided current text, chevron — makes the pill
+    deterministic on every platform and theme. Only the three
+    non-editable filter combos use it; popup behaviour stays QComboBox's.
+    """
+
+    def paintEvent(self, event) -> None:
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing)
+        pal = theme.PALETTE
+        rect = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
+        radius = rect.height() / 2
+        if not self.isEnabled():
+            fill, border, text_color = (
+                pal["surface"], pal["border_soft"], pal["faint"])
+        elif self.hasFocus():
+            fill, border, text_color = (
+                pal["surface"], pal["accent"], pal["text"])
+        elif self.underMouse():
+            fill, border, text_color = (
+                pal["surface_2"], pal["hover_border"], pal["text"])
+        else:
+            fill, border, text_color = (
+                pal["surface"], pal["border"], pal["text"])
+        painter.setPen(QPen(QColor(border), 1))
+        painter.setBrush(QColor(fill))
+        painter.drawRoundedRect(rect, radius, radius)
+
+        rtl = self.layoutDirection() == Qt.RightToLeft
+        arrow_w = 28
+        text_rect = QRectF(self.rect())
+        if rtl:
+            text_rect.setLeft(text_rect.left() + arrow_w)
+            text_rect.setRight(text_rect.right() - 12)
+            align = Qt.AlignRight | Qt.AlignVCenter
+            arrow_rect = QRectF(
+                self.rect().left() + 7, self.rect().top(),
+                18, self.rect().height())
+        else:
+            text_rect.setLeft(text_rect.left() + 12)
+            text_rect.setRight(text_rect.right() - arrow_w)
+            align = Qt.AlignLeft | Qt.AlignVCenter
+            arrow_rect = QRectF(
+                self.rect().right() - 24, self.rect().top(),
+                18, self.rect().height())
+        metrics = QFontMetrics(self.font())
+        elide_mode = Qt.ElideLeft if rtl else Qt.ElideRight
+        text = metrics.elidedText(
+            self.currentText(), elide_mode, int(text_rect.width()))
+        painter.setPen(QColor(text_color))
+        painter.drawText(text_rect, align, text)
+        chevron = icons.tinted_pixmap(
+            "chevron-down",
+            pal["faint"] if not self.isEnabled() else pal["muted"], 14)
+        painter.drawPixmap(
+            int(arrow_rect.center().x() - 7), int(arrow_rect.center().y() - 7),
+            chevron)
+        painter.end()
+
+    def enterEvent(self, event) -> None:
+        super().enterEvent(event)
+        self.update()
+
+    def leaveEvent(self, event) -> None:
+        super().leaveEvent(event)
+        self.update()
+
+    def focusInEvent(self, event) -> None:
+        super().focusInEvent(event)
+        self.update()
+
+    def focusOutEvent(self, event) -> None:
+        super().focusOutEvent(event)
+        self.update()
 
 
 def human_size(n: int | None, lang: str | None = None) -> str:
@@ -301,9 +384,9 @@ class MainWindow(QMainWindow):
         self._search_timer.timeout.connect(self.refresh)
         self.search_box.textChanged.connect(self._search_changed)
 
-        self.subject_combo = QComboBox()
-        self.kind_combo = QComboBox()
-        self.year_combo = QComboBox()
+        self.subject_combo = _FilterComboBox()
+        self.kind_combo = _FilterComboBox()
+        self.year_combo = _FilterComboBox()
         for combo, width in ((self.subject_combo, 140),
                              (self.kind_combo, 118),
                              (self.year_combo, 128)):
