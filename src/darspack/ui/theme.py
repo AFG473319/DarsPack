@@ -866,7 +866,7 @@ YELLOW_LIGHT_PALETTE: dict = {
 
 METRICS = {
     "control_height": 36,
-    "row_height": 38,
+    "row_height": 42,
     "radius": 8,
     "radius_card": 12,
 }
@@ -887,8 +887,8 @@ QToolButton#NavItem {
     background: transparent;
     color: $nav_text;
     border: 1px solid transparent;
-    border-radius: 7px;
-    padding: 6px 16px;
+    border-radius: 8px;
+    padding: 6px 14px;
     font-size: 9.5pt;
     font-weight: 500;
     text-align: right;
@@ -948,10 +948,29 @@ QWidget#CommandBar {
     background: $surface;
     border-bottom: 1px solid $header_line;
 }
-QWidget#FilterBar QComboBox, QWidget#FilterBar QToolButton {
+QWidget#FilterBar QComboBox {
+    min-height: 16px;
+    padding: 3px 12px;
+    font-size: 9pt;
+    background: $surface;
+    border: 1px solid $border;
+    border-radius: 15px;
+}
+QWidget#FilterBar QComboBox:hover {
+    background: $surface_2;
+    border-color: $hover_border;
+}
+QWidget#FilterBar QComboBox:focus { border-color: $accent; }
+QWidget#FilterBar QToolButton {
     min-height: 16px;
     padding: 3px 10px;
     font-size: 9pt;
+    background: transparent;
+    border: 1px solid transparent;
+}
+QWidget#FilterBar QToolButton:hover {
+    background: $surface_2;
+    border-color: $border;
 }
 QWidget#FilterBar QToolButton[hasDropdown="true"] {
     padding: $filter_dropdown_padding;
@@ -982,9 +1001,9 @@ QToolButton#SegmentBtn:hover {
     color: $hover_text;
 }
 QToolButton#SegmentBtn[active="true"] {
-    background: $primary;
-    color: #ffffff;
-    border-color: $primary_hover;
+    background: $accent;
+    color: $on_accent;
+    border-color: $accent;
     font-weight: 600;
 }
 QToolButton#SegmentBtn:focus, QWidget#FilterBar QToolButton:focus {
@@ -1004,8 +1023,8 @@ QFrame#SegmentGroup QToolButton#SegmentBtn:hover {
     background: $segment_hover_bg;
 }
 QFrame#SegmentGroup QToolButton#SegmentBtn[active="true"] {
-    background: $primary;
-    color: #ffffff;
+    background: $accent;
+    color: $on_accent;
 }
 
 /* Fluent InfoBar Banner */
@@ -1060,9 +1079,9 @@ QPushButton#FilterChip:hover {
     border-color: $hover_border;
 }
 QPushButton#FilterChip[checked="true"] {
-    background: $primary;
-    color: #ffffff;
-    border-color: $accent;
+    background: $accent;
+    color: $on_accent;
+    border-color: $accent_hover;
     font-weight: 600;
 }
 
@@ -1077,8 +1096,8 @@ QWidget#CardGridContainer {
 QFrame#FileCard {
     background: $surface;
     border: 1px solid $border_soft;
-    border-radius: 10px;
-    padding: 10px 12px;
+    border-radius: 12px;
+    padding: 12px 14px;
 }
 QFrame#FileCard:hover {
     background: $surface_2;
@@ -1089,7 +1108,7 @@ QFrame#FileCard[selected="true"] {
     border: 1px solid $accent;
 }
 QLabel#CardTitle {
-    font-size: 9.5pt;
+    font-size: 10pt;
     font-weight: 600;
     color: $text;
 }
@@ -1098,23 +1117,28 @@ QLabel#CardMeta {
     color: $muted;
 }
 QLabel#CardKindChip {
-    border-radius: 5px;
-    padding: 2px 7px;
+    border-radius: 6px;
+    padding: 2px 8px;
     font-size: 8pt;
     font-weight: 600;
 }
 QLabel#CardSubjChip {
     background: $surface_3;
     color: $text;
-    border-radius: 5px;
-    padding: 2px 7px;
+    border-radius: 6px;
+    padding: 2px 8px;
     font-size: 8pt;
 }
 
 QLabel { background: transparent; }
-QLabel#BrandTitle { font-size: 15pt; font-weight: 700; }
-QLabel#BrandSub { color: $muted; font-size: 9.5pt; }
-QLabel#DialogTitle { font-size: 14pt; font-weight: 700; }
+QLabel#BrandTitle { font-size: 14pt; font-weight: 700; }
+QLabel#BrandSub { color: $muted; font-size: 8.5pt; }
+QFrame#BrandMark {
+    background: $accent_soft;
+    border: 1px solid $warn_pill_border;
+    border-radius: 10px;
+}
+QLabel#DialogTitle { font-size: 14pt; font-weight: 700; padding-bottom: 2px; }
 QLabel#DialogHint { color: $muted; font-size: 9.5pt; }
 QLabel#Counter { color: $muted; font-size: 8.5pt; }
 QLabel#Muted { color: $muted; }
@@ -1201,7 +1225,7 @@ QPushButton#BulkBtn:focus { border: 1px solid $accent; }
 
 QLineEdit, QComboBox, QSpinBox, QTextEdit {
     background: $surface_2; border: 1px solid $border;
-    border-radius: $radius; padding: 6px 10px; min-height: 22px;
+    border-radius: $radius; padding: 7px 11px; min-height: 22px;
     selection-background-color: $primary; selection-color: $text_on_primary;
 }
 QLineEdit:hover, QComboBox:hover, QSpinBox:hover, QTextEdit:hover {
@@ -1218,13 +1242,21 @@ QLineEdit:focus, QComboBox:focus, QSpinBox:focus, QTextEdit:focus {
 }
 QFrame#SearchShell {
     background: $surface_2; border: 1px solid $border;
-    border-radius: 18px;
+    border-radius: 20px;
 }
 QFrame#SearchShell[focused="true"] { border: 1px solid $accent; }
 QLineEdit#SearchField {
     background: transparent; border: none; padding: 0;
 }
 QLineEdit#SearchField:focus { border: none; }
+QLabel#SearchHint {
+    color: $faint;
+    background: $surface;
+    border: 1px solid $border_soft;
+    border-radius: 5px;
+    padding: 1px 6px;
+    font-size: 7.5pt;
+}
 QToolButton#SearchClear {
     border: none; background: transparent; padding: 0;
 }
@@ -1347,15 +1379,21 @@ QPushButton#Primary:hover {
 }
 QPushButton#Primary:pressed { background: $accent; }
 QPushButton#Primary:focus { border: 1px solid $primary_focus_border; }
+QPushButton#Primary:disabled {
+    background: $surface_2; color: $faint; border-color: $border_soft;
+}
 QPushButton#Secondary {
-    background: $surface_2; color: $text; border: 1px solid $border;
+    background: transparent; color: $text; border: 1px solid $border;
 }
 QPushButton#Secondary:hover {
-    background: $hover_bg;
+    background: $surface_2;
     border: 1px solid $hover_border_btn;
     color: $hover_text;
 }
 QPushButton#Secondary:focus { border: 1px solid $accent; }
+QPushButton#Secondary:disabled {
+    background: transparent; color: $faint; border-color: $border_soft;
+}
 QPushButton#EmptyCta {
     background: $accent; color: $on_accent; border: none;
     font-weight: 600; padding: 8px 18px;
@@ -1442,8 +1480,8 @@ QToolButton#IconGhost:focus {
 QMenu {
     background: $surface_2;
     border: 1px solid $menu_border;
-    border-radius: 8px;
-    padding: 4px 4px;
+    border-radius: 10px;
+    padding: 5px 5px;
     min-width: 240px;
 }
 QMenu::item {
@@ -1486,7 +1524,7 @@ QTableWidget {
     selection-color: $selection_text;
 }
 QTableWidget::item {
-    padding: 0 10px; border-bottom: 1px solid $border_soft;
+    padding: 0 12px; border-bottom: 1px solid $border_soft;
 }
 QTableWidget#InlineEditTable::item {
     padding: 0 10px;
@@ -1507,11 +1545,12 @@ QTableWidget QComboBox:focus, QTableWidget QSpinBox:focus, QTableWidget QLineEdi
 }
 
 QHeaderView {
-    background: $header; border: none;
+    background: $surface; border: none;
 }
 QHeaderView::section {
-    background: $header; color: $muted; padding: 9px 10px;
+    background: $surface; color: $muted; padding: 10px 12px;
     border: none; border-bottom: 1px solid $border; font-weight: 600;
+    font-size: 9pt;
 }
 QHeaderView::section:first {
     $header_first_radius
@@ -1524,7 +1563,7 @@ QHeaderView::section:last {
 QHeaderView::section:vertical {
     background: $header; color: $muted; border: none; border-left: 1px solid $border;
 }
-QTableCornerButton::section { background: $header; border: none; }
+QTableCornerButton::section { background: $surface; border: none; }
 QAbstractScrollArea::corner { background: $surface; border: none; }
 
 QScrollBar:vertical {
@@ -1552,11 +1591,18 @@ QTabWidget::pane {
     border: none; border-top: 1px solid $border; border-radius: 0px;
 }
 QTabBar::tab {
-    background: transparent; color: $muted; padding: 8px 14px;
-    border-bottom: 2px solid transparent;
+    background: transparent; color: $muted; padding: 9px 16px;
+    border-bottom: 2px solid transparent; font-size: 9.5pt;
 }
 QTabBar::tab:selected { color: $text; border-bottom: 2px solid $accent; }
 QTabBar::tab:hover { color: $text; }
+/* Tab-bar scroll buttons (shown only when tabs overflow): flat and
+   quiet, never the generic outlined QToolButton pill. */
+QTabBar QToolButton {
+    background: transparent; border: none; padding: 0px;
+    margin: 0px; width: 14px; min-height: 0px;
+}
+QTabBar QToolButton:hover { background: $surface_2; }
 
 QListWidget {
     background: $surface; border: 1px solid $border; border-radius: $radius;
@@ -1571,7 +1617,7 @@ QProgressBar::chunk { background: $accent; border-radius: 4px; }
 
 QStatusBar {
     background: $surface; border-top: 1px solid $border; color: $muted;
-    min-height: 34px; padding: 4px 20px;
+    min-height: 32px; padding: 2px 18px; font-size: 9pt;
 }
 QStatusBar::item { border: 0; }
 QToolTip {

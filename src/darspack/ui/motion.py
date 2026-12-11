@@ -1,0 +1,164 @@
+"""Small, cheap motion for the desktop UI (حرکت سبک).
+
+Every animation here is one QPropertyAnimation on a widget that already
+exists: a short fade for popups and dialogs, a height slide for the
+share InfoBar, a width slide for the nav indicator and a knob slide for
+the toggle switch. Nothing runs while the UI is idle and nothing changes
+layout permanently, so a transition costs one timer for the few hundred
+milliseconds it lasts.
+
+Headless platforms (offscreen/minimal) and ``DARSPACK_NO_MOTION`` skip
+every animation and jump straight to the settled state: tests and the
+screenshot harness must capture the final design, never a half-faded
+frame.
+"""
+from __future__ import annotations
+
+import os
+
+from PySide6.QtCore import (
+    QAbstractAnimation, QEasingCurve, QEvent, QObject, QPropertyAnimation,
+)
+from PySide6.QtWidgets import QApplication, QDialog, QMenu, QWidget
+
+# One duration scale for the whole app: fast for hover-like feedback,
+# base for popups and cards, slow for larger surfaces.
+DURATION_FAST = 110
+DURATION = 160
+DURATION_SLOW = 220
+
+_MAX_HEIGHT = 16777215  # QWIDGETSIZE_MAX
+
+
+def animations_enabled() -> bool:
+    """Whether motion should run in this process.
+
+    Offscreen/minimal Qt platforms have no frames to show (tests, the
+    screenshot harness), and DARSPACK_NO_MOTION is the explicit escape
+    hatch for a user who prefers no motion.
+    """
+    if os.environ.get("DARSPACK_NO_MOTION"):
+        return False
+    app = QApplication.instance()
+    if app is None:
+        return False
+    return app.platformName() not in ("offscreen", "minimal")
+
+
+def animate(widget: QWidget, prop: bytes, start, end,
+            duration: int = DURATION,
+            easing: QEasingCurve.Type = QEasingCurve.Type.OutCubic,
+            on_finished=None) -> QPropertyAnimation | None:
+    """Animate one Qt property; no-op (final value applied) when motion is off."""
+    if not animations_enabled():
+        widget.setProperty(prop.decode(), end)
+        if on_finished is not None:
+            on_finished()
+        return None
+    anim = QPropertyAnimation(widget, prop, widget)
+    anim.setDuration(duration)
+    anim.setStartValue(start)
+    anim.setEndValue(end)
+    anim.setEasingCurve(easing)
+    if on_finished is not None:
+        anim.finished.connect(on_finished)
+    anim.start(QAbstractAnimation.DeletionPolicy.DeleteWhenStopped)
+    return anim
+
+
+def fade_in(widget: QWidget, duration: int = DURATION) -> None:
+    """Fade a top-level popup/window in from transparent."""
+    if not animations_enabled():
+        widget.setWindowOpacity(1.0)
+        return
+    widget.setWindowOpacity(0.0)
+    anim = animate(widget, b"windowOpacity", 0.0, 1.0, duration)
+    if anim is None:
+        widget.setWindowOpacity(1.0)
+
+
+def reveal_height(widget: QWidget, duration: int = DURATION) -> None:
+    """Show a widget by sliding its height open."""
+    target = widget.sizeHint().height()
+    if not animations_enabled():
+        widget.setMaximumHeight(_MAX_HEIGHT)
+        widget.show()
+        return
+    widget.setMaximumHeight(0)
+    widget.show()
+    animate(
+        widget, b"maximumHeight", 0, max(1, target), duration,
+        on_finished=lambda: widget.setMaximumHeight(_MAX_HEIGHT))
+
+
+def conceal_height(widget: QWidget, duration: int = DURATION) -> None:
+    """Hide a widget by sliding its height closed."""
+    if not animations_enabled() or not widget.isVisible():
+        widget.hide()
+        widget.setMaximumHeight(_MAX_HEIGHT)
+        return
+
+    def _finish() -> None:
+        widget.hide()
+        widget.setMaximumHeight(_MAX_HEIGHT)
+
+    animate(widget, b"maximumHeight", widget.height(), 0, duration,
+            on_finished=_finish)
+
+
+def fade_widget(widget: QWidget, visible: bool,
+                duration: int = DURATION_FAST) -> None:
+    """Fade a child widget in or out, then toggle its visibility.
+
+    A QGraphicsOpacityEffect exists only for the length of the fade and
+    is removed afterwards, so settled widgets paint with no effect layer.
+    """
+    if not animations_enabled():
+        widget.setVisible(visible)
+        return
+    from PySide6.QtCore import QTimer
+    from PySide6.QtWidgets import QGraphicsOpacityEffect
+
+    effect = widget.graphicsEffect()
+    if not isinstance(effect, QGraphicsOpacityEffect):
+        effect = QGraphicsOpacityEffect(widget)
+        widget.setGraphicsEffect(effect)
+    if visible:
+        widget.setVisible(True)
+    start, end = effect.opacity(), (1.0 if visible else 0.0)
+
+    def _finish() -> None:
+        if not visible:
+            widget.setVisible(False)
+        # The effect is the animation's parent: drop it on the next turn
+        # of the event loop, never inside its own finished signal.
+        QTimer.singleShot(0, lambda: widget.setGraphicsEffect(None))
+
+    animate(effect, b"opacity", start, end, duration, on_finished=_finish)
+
+
+class _ShowFader(QObject):
+    """Fade menus and dialogs in when they are shown.
+
+    One application-level filter covers every popup the app opens,
+    including the ones Qt builds itself (QMessageBox, native menus), so
+    no dialog can appear with a hard cut while the rest of the UI is
+    animated.
+    """
+
+    def eventFilter(self, obj, event) -> bool:
+        if event.type() == QEvent.Type.Show and animations_enabled():
+            if isinstance(obj, QMenu):
+                fade_in(obj, DURATION_FAST)
+            elif isinstance(obj, QDialog) and obj.isWindow():
+                fade_in(obj, DURATION)
+        return False
+
+
+def install(app: QApplication) -> None:
+    """Install the show-fade filter once per application."""
+    if getattr(app, "_dp_motion_fader", None) is not None:
+        return
+    fader = _ShowFader(app)
+    app.installEventFilter(fader)
+    app._dp_motion_fader = fader      # keep it alive for the whole run

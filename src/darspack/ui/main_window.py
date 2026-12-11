@@ -31,7 +31,7 @@ from PySide6.QtWidgets import (
 from .. import APP_NAME, __version__, asset_path, i18n
 from ..core.search import search as catalog_search
 from ..i18n import tr
-from . import dialogs, icons, theme
+from . import dialogs, icons, theme, motion
 from .delegates import (FileNameDelegate, FileNameLabel, HoverRowDelegate,
                         KindBadgeDelegate, RowHover)
 from .flow_layout import FlowLayout
@@ -119,7 +119,7 @@ _STD_ACTION_KEYS: dict[str, tuple[str, str]] = {
     "cut": ("menu_cut", "Ctrl+X"),
     "copy": ("menu_copy", "Ctrl+C"),
     "paste": ("menu_paste", "Ctrl+V"),
-    "delete": ("menu_delete", "Del"),
+    "delete": ("menu_delete", "Delete"),
     "select all": ("menu_select_all", "Ctrl+A"),
 }
 
@@ -256,11 +256,11 @@ class MainWindow(QMainWindow):
         # physical left and looked misplaced next to right-aligned text.
         self.search_shell = QFrame()
         self.search_shell.setObjectName("SearchShell")
-        self.search_shell.setFixedWidth(350)
-        self.search_shell.setFixedHeight(38)
+        self.search_shell.setFixedWidth(380)
+        self.search_shell.setFixedHeight(40)
         shell = QHBoxLayout(self.search_shell)
-        shell.setContentsMargins(10, 0, 12, 0)
-        shell.setSpacing(6)
+        shell.setContentsMargins(12, 0, 10, 0)
+        shell.setSpacing(8)
         search_icon = QLabel()
         search_icon.setPixmap(
             icons.tinted_pixmap("search", theme.PALETTE["muted"], 18))
@@ -286,6 +286,10 @@ class MainWindow(QMainWindow):
         self.clear_search_button.clicked.connect(self.search_box.clear)
         self.clear_search_button.hide()
         shell.addWidget(self.clear_search_button)
+        self.search_hint = QLabel("Ctrl+F")
+        self.search_hint.setObjectName("SearchHint")
+        self.search_hint.setAttribute(Qt.WA_TransparentForMouseEvents)
+        shell.addWidget(self.search_hint)
         self.search_box.textChanged.connect(self._update_clear_button)
         self.search_box.installEventFilter(self)
         # C3 (perf audit F2.1): typing re-triggers the countdown instead of
@@ -316,7 +320,7 @@ class MainWindow(QMainWindow):
         self.import_button.setIcon(
             icons.icon("plus", theme.PALETTE["on_accent"], 18))
         self.import_button.setIconSize(QSize(18, 18))
-        self.import_button.setFixedHeight(38)
+        self.import_button.setFixedHeight(40)
         self.import_button.clicked.connect(self.open_import_dialog)
 
         filter_bar = QWidget()
@@ -324,7 +328,7 @@ class MainWindow(QMainWindow):
         # Wraps instead of clipping when the user's large font setting
         # makes the row wider than the window (FlowLayout mirrors RTL).
         toolbar = FlowLayout(filter_bar, spacing=8)
-        toolbar.setContentsMargins(10, 6, 10, 6)
+        toolbar.setContentsMargins(12, 8, 12, 8)
 
         self.packages_menu = QMenu(self)
         self._menu_action(self.packages_menu, tr("btn_export"), "upload",
@@ -459,8 +463,8 @@ class MainWindow(QMainWindow):
         header.setStretchLastSection(False)
         header.setMinimumSectionSize(80)
         header.setSectionResizeMode(0, QHeaderView.Stretch)
-        for col, width in ((1, 140), (2, 140), (3, 100),
-                           (4, 84), (5, 118), (6, 86)):
+        for col, width in ((1, 132), (2, 150), (3, 96),
+                           (4, 80), (5, 112), (6, 82)):
             header.setSectionResizeMode(col, QHeaderView.Interactive)
             self.table.setColumnWidth(col, width)
         self._sort_orders: dict[int, Qt.SortOrder] = {}
@@ -550,9 +554,15 @@ class MainWindow(QMainWindow):
         brand_row = QHBoxLayout()
         brand_row.setContentsMargins(6, 4, 6, 12)
         brand_row.setSpacing(8)
+        brand_mark = QFrame()
+        brand_mark.setObjectName("BrandMark")
+        brand_mark.setFixedSize(34, 34)
+        mark_layout = QVBoxLayout(brand_mark)
+        mark_layout.setContentsMargins(0, 0, 0, 0)
         brand = QSvgWidget(str(asset_path("icon/darspack.svg")))
-        brand.setFixedSize(28, 28)
-        brand_row.addWidget(brand)
+        brand.setFixedSize(24, 24)
+        mark_layout.addWidget(brand, 0, Qt.AlignCenter)
+        brand_row.addWidget(brand_mark)
         titles = QVBoxLayout()
         titles.setSpacing(0)
         title = QLabel(tr("app_title"))
@@ -576,7 +586,7 @@ class MainWindow(QMainWindow):
             btn.setIcon(icons.icon(icon_name, theme.PALETTE["muted"], 16))
             btn.setIconSize(QSize(16, 16))
             btn.setCursor(Qt.PointingHandCursor)
-            btn.setFixedHeight(34)
+            btn.setFixedHeight(36)
             btn.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
             btn.clicked.connect(slot)
 
@@ -589,7 +599,9 @@ class MainWindow(QMainWindow):
 
             indicator = QFrame()
             indicator.setObjectName("NavIndicator")
-            indicator.setFixedSize(3, 16)
+            indicator.setFixedHeight(16)
+            indicator.setMinimumWidth(0)
+            indicator.setMaximumWidth(3)
             indicator.setAttribute(Qt.WA_TransparentForMouseEvents)
             indicator.hide()
             btn._indicator = indicator
@@ -655,7 +667,7 @@ class MainWindow(QMainWindow):
         command_bar = QWidget()
         command_bar.setObjectName("CommandBar")
         cmd_layout = QHBoxLayout(command_bar)
-        cmd_layout.setContentsMargins(10, 8, 10, 8)
+        cmd_layout.setContentsMargins(12, 10, 12, 10)
         cmd_layout.setSpacing(12)
 
         # Search Bar
@@ -671,7 +683,8 @@ class MainWindow(QMainWindow):
 
         self.btn_view_table = QToolButton()
         self.btn_view_table.setObjectName("SegmentBtn")
-        self.btn_view_table.setIcon(icons.icon("list", "#ffffff", 16))
+        self.btn_view_table.setIcon(
+            icons.icon("list", theme.PALETTE["on_accent"], 16))
         self.btn_view_table.setIconSize(QSize(16, 16))
         self.btn_view_table.setFixedSize(32, 32)
         self.btn_view_table.setToolTip(tr("view_table"))
@@ -726,8 +739,8 @@ class MainWindow(QMainWindow):
         # Content area with Stacked Views: Table and Card Grid
         self.content_stack = QWidget()
         content_vbox = QVBoxLayout(self.content_stack)
-        content_vbox.setContentsMargins(10, 6, 10, 10)
-        content_vbox.setSpacing(8)
+        content_vbox.setContentsMargins(12, 8, 12, 12)
+        content_vbox.setSpacing(10)
         content_vbox.addWidget(self.info_bar)
 
         # Table View
@@ -798,22 +811,22 @@ class MainWindow(QMainWindow):
         and size themselves from the font they are created with.
         """
         # Nav rail: labels need the room or they clip.
-        self.nav_rail.setFixedWidth(theme.scaled_int(210))
-        # Nav rows follow the text height (34 px at the 10 pt default);
+        self.nav_rail.setFixedWidth(theme.scaled_int(224))
+        # Nav rows follow the text height (36 px at the 10 pt default);
         # capping growth at the metrics keeps the rail inside short windows.
-        nav_h = max(34, self.fontMetrics().height() + 14)
+        nav_h = max(36, self.fontMetrics().height() + 14)
         badge_h = theme.scaled_int(18)
         for btn in self._nav_items.values():
             btn.setFixedHeight(nav_h)
             if btn._badge is not None:
                 btn._badge.setFixedHeight(badge_h)
         # Command bar controls.
-        self.search_shell.setFixedHeight(theme.scaled_int(38))
+        self.search_shell.setFixedHeight(theme.scaled_int(40))
         for combo in (self.subject_combo, self.kind_combo, self.year_combo):
             combo.setFixedHeight(theme.scaled_int(30))
             # Width too, or the wider labels clip at large font sizes.
             combo.setFixedWidth(theme.scaled_int(combo._base_width))
-        self.import_button.setFixedHeight(theme.scaled_int(38))
+        self.import_button.setFixedHeight(theme.scaled_int(40))
         for btn in (self.packages_button, self.duplicates_button,
                     self.share_button):
             btn.setFixedHeight(theme.scaled_int(30))
@@ -901,10 +914,20 @@ class MainWindow(QMainWindow):
             active_key = ""
         for key, btn in getattr(self, "_nav_items", {}).items():
             is_act = (key == active_key)
+            was_act = bool(btn.property("active"))
             btn.setProperty("active", is_act)
             ind = getattr(btn, "_indicator", None)
             if ind is not None:
-                ind.setVisible(is_act)
+                if not is_act:
+                    ind.hide()
+                elif not was_act:
+                    # Slide the accent bar open instead of popping it in.
+                    ind.setMaximumWidth(0)
+                    ind.show()
+                    motion.animate(ind, b"maximumWidth", 0, 3,
+                                   motion.DURATION_FAST)
+                else:
+                    ind.show()
             if hasattr(btn, "_icon_name"):
                 btn.setIcon(icons.icon(
                     btn._icon_name,
@@ -966,9 +989,9 @@ class MainWindow(QMainWindow):
         self.btn_view_table.setProperty("active", not is_cards)
         self.btn_view_cards.setProperty("active", is_cards)
         self.btn_view_table.setIcon(icons.icon(
-            "list", theme.PALETTE["muted"] if is_cards else "#ffffff", 16))
+            "list", theme.PALETTE["muted"] if is_cards else theme.PALETTE["on_accent"], 16))
         self.btn_view_cards.setIcon(icons.icon(
-            "grid", "#ffffff" if is_cards else theme.PALETTE["muted"], 16))
+            "grid", theme.PALETTE["on_accent"] if is_cards else theme.PALETTE["muted"], 16))
         self.btn_view_table.style().unpolish(self.btn_view_table)
         self.btn_view_table.style().polish(self.btn_view_table)
         self.btn_view_cards.style().unpolish(self.btn_view_cards)
@@ -1090,7 +1113,10 @@ class MainWindow(QMainWindow):
         QDesktopServices.openUrl(QUrl.fromLocalFile(str(p)))
 
     def _update_clear_button(self, text: str) -> None:
-        self.clear_search_button.setVisible(bool(text))
+        wanted = bool(text)
+        if wanted == (not self.clear_search_button.isHidden()):
+            return
+        motion.fade_widget(self.clear_search_button, wanted)
 
     def _show_unclassified(self) -> None:
         self._select_nav_filter(-1, None)
@@ -1293,7 +1319,7 @@ class MainWindow(QMainWindow):
         message — a fresh library vs a search that found nothing. A fresh
         library gets Import + Guide CTAs; a filtered empty state gets Clear."""
         if shown:
-            self.empty_label.hide()
+            self._set_empty_label_visible(False)
             self.empty_button.hide()
             self.empty_guide_button.hide()
             self.empty_clear_button.hide()
@@ -1307,7 +1333,14 @@ class MainWindow(QMainWindow):
         self.empty_guide_button.setVisible(fresh)
         self.empty_clear_button.setVisible(not fresh)
         self._center_empty_label()
-        self.empty_label.show()
+        self._set_empty_label_visible(True)
+
+    def _set_empty_label_visible(self, visible: bool) -> None:
+        """Fade the empty-state hint instead of blinking it (motion.py
+        skips the fade on headless platforms, so tests see it settled)."""
+        if visible == (not self.empty_label.isHidden()):
+            return
+        motion.fade_widget(self.empty_label, visible)
 
     def _center_empty_label(self) -> None:
         vp = self.table.viewport()
@@ -1702,7 +1735,7 @@ class MainWindow(QMainWindow):
             add_item("copy_name", tr("menu_copy_names"), "copy")
 
         menu.addSeparator()
-        add_item("delete", f"{tr('delete_menu')}\tDel", "trash-2", theme.PALETTE["danger"])
+        add_item("delete", f"{tr('delete_menu')}\tDelete", "trash-2", theme.PALETTE["danger"])
         return menu, actions
 
     def delete_selected_files(self) -> None:
@@ -2229,7 +2262,7 @@ class MainWindow(QMainWindow):
                     icons.tinted_pixmap("share-2", theme.PALETTE["accent"], 18))
                 self.info_bar_label.setText(
                     tr("infobar_share_active").format(pin=i18n.num(self.share_server.pin)))
-                self.info_bar.show()
+                self._show_info_bar()
             self._share_urls = list(urls)
             self._share_file_count = self._catalog_file_count()
             self._share_watch_timer.start()
@@ -2247,6 +2280,22 @@ class MainWindow(QMainWindow):
                 "SELECT COUNT(*) c FROM files").fetchone()["c"]
         except Exception:
             return -1
+
+    def _show_info_bar(self) -> None:
+        """Reveal the InfoBar with a short height slide.
+
+        Motion is skipped on headless platforms (see ui/motion.py), so
+        tests and screenshots see the bar settled immediately.
+        """
+        if not self.info_bar.isHidden():
+            return
+        motion.reveal_height(self.info_bar)
+
+    def _hide_info_bar(self) -> None:
+        """Hide the InfoBar with the matching slide."""
+        if self.info_bar.isHidden():
+            return
+        motion.conceal_height(self.info_bar)
 
     def _show_share_dialog(self) -> None:
         """Open (or raise) the share card for the live session.
@@ -2327,12 +2376,12 @@ class MainWindow(QMainWindow):
         if sync:
             server.stop()
             if hasattr(self, "info_bar"):
-                self.info_bar.hide()
+                self._hide_info_bar()
             self.refresh()
             return
         if hasattr(self, "info_bar"):
             self.info_bar_label.setText(tr("infobar_share_stopping"))
-            self.info_bar.show()
+            self._show_info_bar()
         worker = _StopShareWorker(server)
         # `done` is wired to the slot below (queued to the UI thread);
         # start_worker wires done → thread.quit and deletes both
@@ -2351,7 +2400,7 @@ class MainWindow(QMainWindow):
         # The user may have started sharing again while the old server
         # was still stopping — only hide the banner when nothing is live.
         if self.share_server is None and hasattr(self, "info_bar"):
-            self.info_bar.hide()
+            self._hide_info_bar()
         self.refresh()
 
     def closeEvent(self, event) -> None:

@@ -17,7 +17,10 @@ import zipfile
 from datetime import datetime
 from pathlib import Path
 
-from PySide6.QtCore import QLocale, QRectF, QSize, QStandardPaths, Qt, QTimer, QUrl
+from PySide6.QtCore import (
+    QAbstractAnimation, QEasingCurve, QLocale, Property, QPropertyAnimation,
+    QRectF, QSize, QStandardPaths, Qt, QTimer, QUrl,
+)
 from PySide6.QtGui import (
     QBrush, QColor, QDesktopServices, QFont, QKeySequence, QPainter, QPen,
 )
@@ -25,6 +28,7 @@ from PySide6.QtWidgets import (
     QProgressBar,
 
     QAbstractButton, QApplication, QCheckBox, QComboBox, QDialog, QFileDialog, QFrame,
+    QGraphicsOpacityEffect,
     QHBoxLayout, QHeaderView, QLabel, QLineEdit, QListWidget, QMessageBox,
     QPushButton, QScrollArea, QSizePolicy, QSpinBox, QStackedWidget,
     QTableWidget, QTabWidget, QTableWidgetItem, QTextEdit, QVBoxLayout,
@@ -41,7 +45,7 @@ from ..i18n import STRINGS, num, tr
 from .workers import LINGERING_THREADS, FeedbackPoster, PackageWorker, start_worker
 from .smooth_scroll import enable_smooth_scroll
 from .delegates import FileNameDelegate, FileNameLabel, KeycapDelegate, KindBadgeDelegate
-from . import icons, theme
+from . import icons, theme, motion
 
 
 def text_dialog(parent, title: str, text: str) -> None:
@@ -56,8 +60,8 @@ def polish_dialog(dialog, min_width: int | None = None) -> None:
     """One rhythm for every dialog: breathing room, spacing, min width."""
     layout = dialog.layout()
     if layout is not None:
-        layout.setContentsMargins(20, 18, 20, 18)
-        layout.setSpacing(10)
+        layout.setContentsMargins(24, 20, 24, 20)
+        layout.setSpacing(12)
     if min_width:
         dialog.setMinimumWidth(min_width)
     # The native title bar is painted by Windows, not by the stylesheet:
@@ -210,9 +214,11 @@ def make_year_combo(current: str | None) -> QComboBox:
         base = int(current_school_year()[:4])
     combo = QComboBox()
     combo.setEditable(True)
+    # Persian digits for display; every read goes through latin_digits
+    # (the column itself stores «1405-1406»), so the catalog stays Latin.
     for y in (f"{base - 1}-{base}", chosen, f"{base + 1}-{base + 2}"):
-        combo.addItem(y)
-    combo.setCurrentText(chosen)
+        combo.addItem(persian_digits(y))
+    combo.setCurrentText(persian_digits(chosen))
     return combo
 
 
@@ -1173,7 +1179,7 @@ class ClassifyDialog(QDialog):
         header.setStretchLastSection(False)
         header.setSectionResizeMode(0, QHeaderView.Stretch)
         for col, width in ((1, 165), (2, 86), (3, 128),
-                           (4, 86), (5, 132), (6, 170)):
+                           (4, 86), (5, 150), (6, 160)):
             header.setSectionResizeMode(col, QHeaderView.Interactive)
             self.table.setColumnWidth(col, width)
         name_align = Qt.AlignLeading | Qt.AlignVCenter
@@ -1830,7 +1836,7 @@ class BulkEditDialog(QDialog):
         base = int(current_school_year()[:4])
         for y in (f"{base - 1}-{base}", current_school_year(),
                   f"{base + 1}-{base + 2}"):
-            self.year.addItem(y)
+            self.year.addItem(persian_digits(y))
         self.year.setCurrentIndex(0)
 
         # Select «بدون تغییر» automatically on focus so first typed key replaces it
@@ -1945,7 +1951,9 @@ class ToggleSwitch(QAbstractButton):
     """A compact on/off switch (حالت تیره); Qt has no switch widget.
 
     Painted from the live palette like the other custom painters, so it
-    matches whichever theme the dialog was opened in.
+    matches whichever theme the dialog was opened in. The knob slides
+    between the two ends (a cheap float property animation); the state
+    itself is the button's checked flag, never the animation.
     """
 
     def __init__(self, parent=None):
@@ -1954,6 +1962,31 @@ class ToggleSwitch(QAbstractButton):
         self.setCursor(Qt.PointingHandCursor)
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.setFixedSize(46, 24)
+        # 0.0 = knob at the off end, 1.0 = at the on end. Starts settled.
+        self._knob_offset = 1.0 if self.isChecked() else 0.0
+        self._knob_anim = QPropertyAnimation(self, b"knobOffset", self)
+        self._knob_anim.setDuration(motion.DURATION_FAST)
+        self._knob_anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+        self.toggled.connect(self._animate_knob)
+
+    def get_knob_offset(self) -> float:
+        return self._knob_offset
+
+    def set_knob_offset(self, value: float) -> None:
+        self._knob_offset = float(value)
+        self.update()
+
+    knobOffset = Property(float, get_knob_offset, set_knob_offset)
+
+    def _animate_knob(self, on: bool) -> None:
+        target = 1.0 if on else 0.0
+        if not motion.animations_enabled():
+            self.set_knob_offset(target)
+            return
+        self._knob_anim.stop()
+        self._knob_anim.setStartValue(self._knob_offset)
+        self._knob_anim.setEndValue(target)
+        self._knob_anim.start()
 
     def sizeHint(self) -> QSize:
         return QSize(46, 24)
@@ -1976,7 +2009,9 @@ class ToggleSwitch(QAbstractButton):
         painter.setBrush(QColor(fill))
         painter.drawRoundedRect(track, radius, radius)
         knob_d = track.height() - 6
-        x = (track.right() - knob_d - 2) if on else (track.left() + 3)
+        off_x = track.left() + 3
+        on_x = track.right() - knob_d - 2
+        x = off_x + (on_x - off_x) * self._knob_offset
         knob = QRectF(x, track.top() + 3, knob_d, knob_d)
         painter.setPen(Qt.PenStyle.NoPen)
         painter.setBrush(QColor(
@@ -2070,8 +2105,22 @@ class SettingsDialog(QDialog):
         cancel.setObjectName("Secondary")
         cancel.clicked.connect(self.reject)
 
-        form = QVBoxLayout(self)
+        # The form lives in a scroll area so a small laptop screen can
+        # never push the save/cancel row out of reach when the
+        # «پیشرفته» section expands; the buttons stay pinned below.
+        outer = QVBoxLayout(self)
+        body = QWidget()
+        form = QVBoxLayout(body)
+        form.setContentsMargins(0, 0, 0, 0)
         form.setSpacing(10)
+        body_scroll = QScrollArea()
+        body_scroll.setObjectName("TabScrollArea")
+        body_scroll.setWidgetResizable(True)
+        body_scroll.setFrameShape(QFrame.NoFrame)
+        body_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        body_scroll.setWidget(body)
+        body_scroll.setMinimumHeight(300)
+        outer.addWidget(body_scroll, 1)
         row_labels: list[QLabel] = []
 
         def add_row(label: str, widget: QWidget, *extra: QWidget) -> None:
@@ -2145,7 +2194,8 @@ class SettingsDialog(QDialog):
         buttons.addWidget(cancel)
         buttons.addStretch(1)
         buttons.addWidget(reset_btn)
-        form.addLayout(buttons)
+        outer.addLayout(buttons)
+        self.resize(620, 480)
         polish_dialog(self, 540)
 
     def _toggle_advanced(self, visible: bool) -> None:
@@ -2153,7 +2203,10 @@ class SettingsDialog(QDialog):
         if self.layout() is not None:
             self.layout().activate()
         self.adjustSize()
-        self.resize(max(self.width(), 540), self.sizeHint().height())
+        screen = self.screen()
+        max_h = (screen.availableGeometry().height() - 80
+                 if screen is not None else 800)
+        self.resize(max(self.width(), 540), min(self.sizeHint().height(), max_h))
 
     def _on_follow_system(self, follow: bool) -> None:
         """Follow-system takes the switch out of the user's hands."""
@@ -2268,7 +2321,8 @@ class ShareDialog(QDialog):
         # _fit_to_screen caps the dialog itself to the screen.
         content = QWidget(self)
         layout = QVBoxLayout(content)
-        layout.setSpacing(10)
+        layout.setContentsMargins(4, 4, 4, 8)
+        layout.setSpacing(12)
         scroll = QScrollArea(self)
         scroll.setWidgetResizable(True)
         scroll.setFrameShape(QFrame.NoFrame)
@@ -2461,17 +2515,19 @@ class ShareDialog(QDialog):
         stop_row.addStretch(1)
         # Two different exits, kept apart on purpose: closing just puts
         # this card away (sharing continues behind the InfoBar), while
-        # the stop button is the one that ends the session.
+        # the stop button is the one that ends the session. The row lives
+        # OUTSIDE the scroll area so both exits stay reachable however
+        # tall the QR/URL content grows.
         close_btn = QPushButton(tr("close"))
         close_btn.setObjectName("Secondary")
         close_btn.clicked.connect(self.reject)
         stop_row.addWidget(close_btn)
         stop = QPushButton(tr("btn_stop_share"))
-        stop.setObjectName("Secondary")
+        stop.setObjectName("Danger")
         stop.clicked.connect(self._request_stop)
         stop_row.addWidget(stop)
         stop_row.addStretch(1)
-        layout.addLayout(stop_row)
+        outer_layout.addLayout(stop_row)
         polish_dialog(self, 440)
         self._fit_to_screen()
 
@@ -2487,6 +2543,9 @@ class ShareDialog(QDialog):
         max_h = max(240, int(avail.height() * 0.92))
         self.setMaximumWidth(max_w)
         self.setMaximumHeight(max_h)
+        # Open tall enough to show the PIN and the scannable QR together;
+        # only a genuinely short screen forces those into the scroll area.
+        self.setMinimumHeight(min(640, max_h))
         hint = self.sizeHint()
         # The scroll area's own hint is only its viewport; the natural
         # height is the content's, so the dialog opens full-height on
@@ -2926,6 +2985,7 @@ class StatsDialog(QDialog):
                 top_row.addStretch()
                 v_lbl = QLabel(value)
                 v_lbl.setObjectName("DialogTitle")
+                v_lbl.setAlignment(Qt.AlignLeading | Qt.AlignVCenter)
                 c_lay.addLayout(top_row)
                 c_lay.addWidget(v_lbl)
                 return card
@@ -3336,7 +3396,7 @@ class ExamPackDialog(QDialog):
         self.table.setColumnWidth(0, 42)
         header.sectionClicked.connect(self._on_header_clicked)
         header.setSectionResizeMode(1, QHeaderView.Stretch)
-        for col, width in ((2, 130), (3, 110), (4, 95), (5, 90)):
+        for col, width in ((2, 120), (3, 100), (4, 85), (5, 80)):
             header.setSectionResizeMode(col, QHeaderView.Fixed)
             self.table.setColumnWidth(col, width)
         name_align = Qt.AlignLeading | Qt.AlignVCenter
@@ -3615,8 +3675,8 @@ class WelcomeDialog(QDialog):
             badge_wrap.setObjectName("WelcomeIconBadge")
             badge_wrap.setFixedSize(76, 76)
             badge_wrap.setStyleSheet(
-                f"#WelcomeIconBadge {{ background: {theme.PALETTE['welcome_badge_bg']}; "
-                f"border: 1px solid {theme.PALETTE['welcome_badge_border']}; border-radius: 38px; }} "
+                f"#WelcomeIconBadge {{ background: {theme.PALETTE['accent_soft']}; "
+                f"border: 1px solid {theme.PALETTE['warn_pill_border']}; border-radius: 38px; }} "
                 "#WelcomeIconBadge QLabel { background: transparent; border: none; }"
             )
             bw_lay = QVBoxLayout(badge_wrap)
@@ -3700,6 +3760,20 @@ class WelcomeDialog(QDialog):
             self.btn_next.setText(tr("welcome_start"))
         else:
             self.btn_next.setText(tr("welcome_next"))
+        # Crossfade the incoming slide. Headless runs skip it (motion.py),
+        # so screenshots always show the settled slide.
+        if motion.animations_enabled():
+            page = self.stack.currentWidget()
+            if page is not None:
+                effect = QGraphicsOpacityEffect(page)
+                page.setGraphicsEffect(effect)
+                anim = QPropertyAnimation(effect, b"opacity", page)
+                anim.setDuration(motion.DURATION)
+                anim.setStartValue(0.0)
+                anim.setEndValue(1.0)
+                anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+                anim.finished.connect(lambda p=page: p.setGraphicsEffect(None))
+                anim.start(QAbstractAnimation.DeletionPolicy.DeleteWhenStopped)
 
     def _prev_slide(self) -> None:
         idx = self.stack.currentIndex()
@@ -3759,7 +3833,7 @@ class HelpDialog(QDialog):
 
         self.tabs = QTabWidget()
         self.tabs.addTab(self._make_scrollable(self._build_quick_tab()), tr("help_tab_quick"))
-        self.tabs.addTab(self._build_shortcuts_tab(), tr("help_tab_shortcuts"))
+        self.tabs.addTab(self._make_scrollable(self._build_shortcuts_tab()), tr("help_tab_shortcuts"))
         self.tabs.addTab(self._make_scrollable(self._build_phone_tab()), tr("help_tab_phone"))
         self.tabs.addTab(self._make_scrollable(self._build_mcp_tab()), tr("help_tab_mcp"))
         self.tabs.addTab(self._make_scrollable(self._build_faq_tab()), tr("help_tab_faq"))

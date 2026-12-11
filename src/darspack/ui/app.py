@@ -18,6 +18,7 @@ from .. import APP_NAME, asset_path
 from .. import i18n
 from ..paths import default_library_path
 from . import theme
+from . import motion
 
 DEFAULT_LIBRARY = default_library_path()
 
@@ -476,6 +477,9 @@ def run() -> None:
     app.setLayoutDirection(
         Qt.RightToLeft if i18n.language() == "fa" else Qt.LeftToRight)
     app.setStyle("Fusion")          # one predictable base before the QSS
+    # Short fades for popups and dialogs; skipped on headless platforms
+    # and with DARSPACK_NO_MOTION (see ui/motion.py).
+    motion.install(app)
     theme.load_fonts()
     theme.apply_theme(app, theme.settings_theme_name(settings, app))
     # apply_font_size below rebuilds the stylesheet with the font scaled,

@@ -190,11 +190,13 @@ def test_classify_saves_year_and_lesson_and_preserves_teacher(lib, qapp):
 def test_classify_lesson_defaults_to_current_school_year(lib, qapp):
     """A3: a file without a stored school year shows the current one as
     the pre-fill (the importer also stamps it at import time)."""
+    from darspack.core.normalize import latin_digits
     from darspack.core.schoolyear import current_school_year
     from darspack.ui.dialogs import ClassifyDialog
     file_id = lib.conn.execute("SELECT id FROM files LIMIT 1").fetchone()["id"]
     dlg = ClassifyDialog(None, lib, [file_id])
-    assert dlg.rows[0][5].currentText() == current_school_year()
+    # Displayed in Persian digits, stored/read back as Latin.
+    assert latin_digits(dlg.rows[0][5].currentText()) == current_school_year()
 
 
 def test_bulk_subject_fills_only_empty_rows(lib, qapp):

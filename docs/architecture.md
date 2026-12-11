@@ -34,6 +34,8 @@ src/darspack/
 │   ├── theme.py          # theme registry (dark/light/green) + QSS tokens, bundled Vazirmatn
 │   ├── icons.py          # tinted Lucide SVGs (cached pixmaps)
 │   ├── delegates.py      # table painters (kind badges, BiDi filename + extension pills)
+│   ├── motion.py         # lightweight motion: popup/dialog fades, InfoBar slide,
+│   │                     #   nav indicator + toggle knob (skipped headless)
 │   ├── main_window.py    # app bar + toolbar, library table, filters, empty states,
 │   │                     #   multi-select + row delete → files/.trash, bulk
 │   │                     #   reclassify, share toggle, history/stats

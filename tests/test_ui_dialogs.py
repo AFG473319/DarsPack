@@ -147,7 +147,9 @@ def test_metadata_dialog_saves_year_and_lesson_without_a_teacher_field(
     assert row["teacher_name"] == "آقای رضایی"   # stored data preserved
     # reopening shows the stored values back
     dlg2 = MetadataDialog(None, lib, file_id)
-    assert dlg2.year.currentText() == "1403-1404"
+    from darspack.core.normalize import latin_digits
+    # displayed in Persian digits, stored/read back as Latin
+    assert latin_digits(dlg2.year.currentText()) == "1403-1404"
     assert dlg2.lesson.value() == 7
 
 
@@ -979,6 +981,7 @@ def test_persian_spinbox_parses_persian_digit_input(lib_with_file, qapp):
 
 def test_make_year_combo_invalid_current_falls_back(qapp):
     from darspack.ui.dialogs import make_year_combo
+    from darspack.core.normalize import latin_digits
     from darspack.core.schoolyear import current_school_year
     # the column is free text — any numeric year is accepted as-is, even a
     # future or past one. NON-numeric text is kept verbatim in the line
@@ -987,11 +990,11 @@ def test_make_year_combo_invalid_current_falls_back(qapp):
     junk = make_year_combo(current="garbage")
     assert junk.currentText() == "garbage"
     cy = int(current_school_year()[:4])
-    assert junk.itemText(0) == f"{cy - 1}-{cy}"
-    assert junk.itemText(2) == f"{cy + 1}-{cy + 2}"
+    assert latin_digits(junk.itemText(0)) == f"{cy - 1}-{cy}"
+    assert latin_digits(junk.itemText(2)) == f"{cy + 1}-{cy + 2}"
     combo = make_year_combo(current="1400-1401")
-    assert combo.currentText() == "1400-1401"
-    assert combo.itemText(0) == "1399-1400"
+    assert latin_digits(combo.currentText()) == "1400-1401"
+    assert latin_digits(combo.itemText(0)) == "1399-1400"
 
 
 def test_make_spinbox_special_value_suppressed_when_minimum_positive(qapp):

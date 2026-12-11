@@ -15,23 +15,25 @@ from PySide6.QtWidgets import (
 from .. import i18n
 from . import theme
 
-# subject/kind colours are deliberately muted so the eye stays on the names
+# subject/kind colours are deliberately muted so the eye stays on the names.
+# They mirror darspack-mobile's kindColors (src/ui/theme.ts) so a file kind
+# looks the same on the desktop and on the phone.
 KIND_BADGES = {
-    "جزوه": ("#273556", "#b9c8ea"),
-    "نمونه‌سوال": ("#3a2f18", "#f0c56a"),
-    "کاربرگ": ("#1f3a2c", "#9ad1b1"),
-    "تکلیف": ("#33283c", "#cbb2e2"),
-    "سایر": ("#2a2e36", "#aab1bd"),
+    "جزوه": ("#1c2b3d", "#7cc7ff"),
+    "نمونه‌سوال": ("#3a2f18", "#f2c14e"),
+    "کاربرگ": ("#1d3528", "#8fe3b0"),
+    "تکلیف": ("#2f2439", "#c9a7eb"),
+    "سایر": ("#282c34", "#b8bec9"),
 }
 
 # Light-mode pairs: a light tinted background with a dark colour of the
 # same hue — an inversion of the dark pairs would leave washed-out text.
 KIND_BADGES_LIGHT = {
-    "جزوه": ("#e2e8f6", "#2f4070"),
-    "نمونه‌سوال": ("#f6ecd4", "#8a6410"),
-    "کاربرگ": ("#ddf0e4", "#2e6e4c"),
-    "تکلیف": ("#ece2f4", "#5f3d82"),
-    "سایر": ("#e8eaee", "#565d69"),
+    "جزوه": ("#dbeaf7", "#16558c"),
+    "نمونه‌سوال": ("#f7ecd2", "#7d5606"),
+    "کاربرگ": ("#ddf2e5", "#14663a"),
+    "تکلیف": ("#ece0f7", "#5d3794"),
+    "سایر": ("#e8eaee", "#48505c"),
 }
 
 
