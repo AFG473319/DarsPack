@@ -80,19 +80,22 @@ class _FilterComboBox(QComboBox):
         painter.drawRoundedRect(rect, radius, radius)
 
         rtl = self.layoutDirection() == Qt.RightToLeft
-        arrow_w = 28
+        # Leading-aligned (right in RTL, left in LTR) with a moderate
+        # inset. AlignLeading, not AlignRight: the RTL painter mirrors
+        # physical alignment flags, which left-aligns the text (measured:
+        # 40px from the right edge instead of the intended 16px).
         text_rect = QRectF(self.rect())
         if rtl:
-            text_rect.setLeft(text_rect.left() + arrow_w)
-            text_rect.setRight(text_rect.right() - 12)
-            align = Qt.AlignRight | Qt.AlignVCenter
+            text_rect.setLeft(text_rect.left() + 28)
+            text_rect.setRight(text_rect.right() - 16)
+            align = Qt.AlignLeading | Qt.AlignVCenter
             arrow_rect = QRectF(
                 self.rect().left() + 7, self.rect().top(),
                 18, self.rect().height())
         else:
-            text_rect.setLeft(text_rect.left() + 12)
-            text_rect.setRight(text_rect.right() - arrow_w)
-            align = Qt.AlignLeft | Qt.AlignVCenter
+            text_rect.setLeft(text_rect.left() + 16)
+            text_rect.setRight(text_rect.right() - 28)
+            align = Qt.AlignLeading | Qt.AlignVCenter
             arrow_rect = QRectF(
                 self.rect().right() - 24, self.rect().top(),
                 18, self.rect().height())
@@ -369,10 +372,6 @@ class MainWindow(QMainWindow):
         self.clear_search_button.clicked.connect(self.search_box.clear)
         self.clear_search_button.hide()
         shell.addWidget(self.clear_search_button)
-        self.search_hint = QLabel("Ctrl+F")
-        self.search_hint.setObjectName("SearchHint")
-        self.search_hint.setAttribute(Qt.WA_TransparentForMouseEvents)
-        shell.addWidget(self.search_hint)
         self.search_box.textChanged.connect(self._update_clear_button)
         self.search_box.installEventFilter(self)
         # C3 (perf audit F2.1): typing re-triggers the countdown instead of

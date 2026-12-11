@@ -1258,14 +1258,6 @@ QLineEdit#SearchField {
     background: transparent; border: none; padding: 0;
 }
 QLineEdit#SearchField:focus { border: none; }
-QLabel#SearchHint {
-    color: $faint;
-    background: $surface;
-    border: 1px solid $border_soft;
-    border-radius: 5px;
-    padding: 1px 6px;
-    font-size: 7.5pt;
-}
 QToolButton#SearchClear {
     border: none; background: transparent; padding: 0;
 }
