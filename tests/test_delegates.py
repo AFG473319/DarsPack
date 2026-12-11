@@ -1,6 +1,6 @@
 """Table cell/label/badge helpers (نقاش‌های جدول)."""
-from PySide6.QtCore import QRectF, Qt
-from PySide6.QtGui import QColor, QImage, QPainter, qAlpha
+from PySide6.QtCore import QRectF, QSize, Qt
+from PySide6.QtGui import QColor, QIcon, QImage, QPainter, QPixmap, qAlpha
 from PySide6.QtWidgets import (
     QTableWidget, QTableWidgetItem, QStyleOptionViewItem,
 )
@@ -188,6 +188,30 @@ def test_row_hover_bar_does_not_leak_accent_pen_into_next_cell(qapp):
         1 for x in range(220, 440) for y in range(pair.height())
         if qAlpha(pair.pixel(x, y)) > 0)
     assert right_half_ink > 0           # …and its text was really painted
+
+
+def test_filename_delegate_keeps_item_icon_visible_on_hover(qapp):
+    """The hover wash fills the whole name cell; the item icon must be
+    repainted after it (as HoverRowDelegate does), or the file icon
+    disappears behind the wash on the hovered row."""
+    magenta = QPixmap(16, 16)
+    magenta.fill(QColor("#ff00ff"))
+    table = QTableWidget(1, 1)
+    table.setIconSize(QSize(16, 16))
+    item = QTableWidgetItem("نمونه سوال.pdf")
+    item.setIcon(QIcon(magenta))
+    table.setItem(0, 0, item)
+    table.setItemDelegate(FileNameDelegate(hover=RowHover(row=0)))
+    table.resize(300, 80)
+    table.show()
+    qapp.processEvents()
+    # Paint through the real view: a hand-built QStyleOptionViewItem has
+    # no decoration size, so only the view's own paint gives the icon a
+    # valid rect.
+    image = table.viewport().grab().toImage()
+
+    assert _exact_pixels(image, "#ff00ff") > 0     # icon survived the wash
+    assert _exact_pixels(image, theme.PALETTE["hover_bg"]) > 0  # wash painted
 
 
 def test_row_hover_fade_blends_instead_of_snapping(qapp):

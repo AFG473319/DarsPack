@@ -426,8 +426,11 @@ class MainWindow(QMainWindow):
         self._hover_timer = QTimer(self)
         self._hover_timer.setInterval(16)
         self._hover_timer.timeout.connect(self._tick_hover_fade)
+        # Scroll-driven refresh only updates the hover STATE: the scroll
+        # itself repaints the viewport on this same tick, so queueing
+        # extra row updates here would repaint the same rects twice.
         self.table.verticalScrollBar().valueChanged.connect(
-            lambda *_: self._refresh_hover_row(animate=False))
+            lambda *_: self._refresh_hover_row(animate=False, repaint=False))
         self.table.setIconSize(QSize(16, 16))
         self.table.verticalHeader().setVisible(False)
         self.table.verticalHeader().setDefaultSectionSize(
@@ -1380,7 +1383,8 @@ class MainWindow(QMainWindow):
             if rect.isValid():
                 self.table.viewport().update(rect)
 
-    def _set_hover_row(self, row: int, *, animate: bool = True) -> None:
+    def _set_hover_row(self, row: int, *, animate: bool = True,
+                       repaint: bool = True) -> None:
         hover = getattr(self, "_row_hover", None)
         if hover is None or hover.row == row:
             return
@@ -1392,8 +1396,9 @@ class MainWindow(QMainWindow):
         else:
             hover.alpha = 1.0
             self._hover_timer.stop()
-        self._update_row_rect(old)
-        self._update_row_rect(row)
+        if repaint:
+            self._update_row_rect(old)
+            self._update_row_rect(row)
 
     def _tick_hover_fade(self) -> None:
         hover = self._row_hover
@@ -1402,7 +1407,8 @@ class MainWindow(QMainWindow):
             self._hover_timer.stop()
         self._update_row_rect(hover.row)
 
-    def _refresh_hover_row(self, *, animate: bool = True) -> None:
+    def _refresh_hover_row(self, *, animate: bool = True,
+                           repaint: bool = True) -> None:
         if getattr(self, "_row_hover", None) is None:
             return
         row = -1
@@ -1411,7 +1417,7 @@ class MainWindow(QMainWindow):
             row = self.table.rowAt(pos.y())
         if not 0 <= row < self.table.rowCount():
             row = -1
-        self._set_hover_row(row, animate=animate)
+        self._set_hover_row(row, animate=animate, repaint=repaint)
 
     def eventFilter(self, obj, event) -> bool:
         if (event.type() == QEvent.MouseButtonPress
