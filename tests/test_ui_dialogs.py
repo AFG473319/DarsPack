@@ -1101,6 +1101,38 @@ def test_share_dialog_closes_itself_when_the_server_stopped(qapp):
         dlg.deleteLater()
 
 
+def test_share_dialog_fits_the_screen_and_scrolls(qapp):
+    """The share card (PIN + URLs + QR) is taller than short windows:
+    the dialog must cap itself to the screen and scroll its content
+    instead of overflowing with the stop buttons unreachable."""
+    from types import SimpleNamespace
+
+    from PySide6.QtWidgets import QPushButton, QScrollArea
+
+    from darspack.i18n import tr
+    from darspack.ui.dialogs import ShareDialog
+    server = SimpleNamespace(pin="123456", port=65014,
+                             is_running=lambda: True)
+    dlg = ShareDialog(None, server, ["http://192.168.100.11:65014/"],
+                      on_close=lambda: None)
+    try:
+        dlg.show()
+        qapp.processEvents()
+        avail = dlg.screen().availableGeometry()
+        assert dlg.maximumHeight() == max(240, int(avail.height() * 0.92))
+        assert dlg.maximumWidth() == max(280, int(avail.width() * 0.95))
+        assert dlg.height() <= dlg.maximumHeight()
+        assert dlg.width() <= dlg.maximumWidth()
+        scroll = dlg.findChild(QScrollArea)
+        assert scroll is not None
+        # the stop button is inside the scrollable content, reachable
+        assert any(b.text() == tr("btn_stop_share")
+                   for b in dlg.findChildren(QPushButton))
+    finally:
+        dlg._poll_timer.stop()
+        dlg.deleteLater()
+
+
 def test_feedback_dialog_empty_message_never_starts_a_post(qapp, monkeypatch):
     from PySide6.QtWidgets import QMessageBox
 

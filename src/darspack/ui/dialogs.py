@@ -2262,8 +2262,20 @@ class ShareDialog(QDialog):
         self._closed_notified = False
         self._stop_requested = False
         self.setWindowTitle(tr("share_title"))
-        layout = QVBoxLayout(self)
+        # Tall content (PIN, URLs, QR) lives in a scroll area: on short
+        # windows the card used to overflow the screen with the stop
+        # buttons unreachable. The scroll area owns the overflow and
+        # _fit_to_screen caps the dialog itself to the screen.
+        content = QWidget(self)
+        layout = QVBoxLayout(content)
         layout.setSpacing(10)
+        scroll = QScrollArea(self)
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        scroll.setWidget(content)
+        outer_layout = QVBoxLayout(self)
+        outer_layout.addWidget(scroll)
 
         port = getattr(server, "port", None)
         if not port and urls:
@@ -2461,6 +2473,34 @@ class ShareDialog(QDialog):
         stop_row.addStretch(1)
         layout.addLayout(stop_row)
         polish_dialog(self, 440)
+        self._fit_to_screen()
+
+    def _fit_to_screen(self) -> None:
+        """Cap the dialog to the current screen at any size or DPI:
+        never taller than 92% of the available height, never wider
+        than 95% of the available width. Excess content scrolls."""
+        screen = self.screen() or QApplication.primaryScreen()
+        if screen is None:
+            return
+        avail = screen.availableGeometry()
+        max_w = max(280, int(avail.width() * 0.95))
+        max_h = max(240, int(avail.height() * 0.92))
+        self.setMaximumWidth(max_w)
+        self.setMaximumHeight(max_h)
+        hint = self.sizeHint()
+        # The scroll area's own hint is only its viewport; the natural
+        # height is the content's, so the dialog opens full-height on
+        # tall screens and caps (scrolling) only on short ones.
+        desired_h = hint.height()
+        scroll = self.findChild(QScrollArea)
+        if scroll is not None and scroll.widget() is not None:
+            outer = self.layout()
+            margins = outer.contentsMargins() if outer is not None else None
+            extra = (margins.top() + margins.bottom()) if margins else 0
+            desired_h = max(desired_h,
+                            scroll.widget().sizeHint().height() + extra)
+        self.resize(min(max(hint.width(), self.minimumWidth()), max_w),
+                    min(max(desired_h, self.minimumHeight()), max_h))
 
     def _count_files(self) -> int:
         parent = self.parent()
