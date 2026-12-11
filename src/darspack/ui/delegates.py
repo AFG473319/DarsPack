@@ -15,25 +15,25 @@ from PySide6.QtWidgets import (
 from .. import i18n
 from . import theme
 
-# subject/kind colours are deliberately muted so the eye stays on the names.
-# They mirror darspack-mobile's kindColors (src/ui/theme.ts) so a file kind
-# looks the same on the desktop and on the phone.
+# Kind colours are EXACTLY darspack-mobile's kindColors
+# (darspack-mobile/src/ui/theme.ts): the mobile badge paints the text in
+# this colour on a 15% (0x26) alpha fill with a 40% (0x66) alpha border.
+# The desktop delegate and the card chip use the same formula, so a kind
+# badge is the same colour work on desktop and on the phone.
 KIND_BADGES = {
-    "جزوه": ("#1c2b3d", "#7cc7ff"),
-    "نمونه‌سوال": ("#3a2f18", "#f2c14e"),
-    "کاربرگ": ("#1d3528", "#8fe3b0"),
-    "تکلیف": ("#2f2439", "#c9a7eb"),
-    "سایر": ("#282c34", "#b8bec9"),
+    "جزوه": "#7cc7ff",
+    "نمونه‌سوال": "#f2c14e",
+    "کاربرگ": "#8fe3b0",
+    "تکلیف": "#c9a7eb",
+    "سایر": "#b8bec9",
 }
 
-# Light-mode pairs: a light tinted background with a dark colour of the
-# same hue — an inversion of the dark pairs would leave washed-out text.
 KIND_BADGES_LIGHT = {
-    "جزوه": ("#dbeaf7", "#16558c"),
-    "نمونه‌سوال": ("#f7ecd2", "#7d5606"),
-    "کاربرگ": ("#ddf2e5", "#14663a"),
-    "تکلیف": ("#ece0f7", "#5d3794"),
-    "سایر": ("#e8eaee", "#48505c"),
+    "جزوه": "#1d6fb8",
+    "نمونه‌سوال": "#a8740a",
+    "کاربرگ": "#1e8a4c",
+    "تکلیف": "#7c4dbd",
+    "سایر": "#5b6472",
 }
 
 
@@ -42,6 +42,20 @@ def kind_badges() -> dict:
     if not theme.theme_is_dark(theme.active_theme()):
         return KIND_BADGES_LIGHT
     return KIND_BADGES
+
+
+def kind_badge_qss(kind: str) -> str:
+    """Card-chip stylesheet in the mobile badge formula.
+
+    Foreground is the exact mobile kind colour; the fill is that colour
+    at 15% alpha (0x26) and the border at 40% (0x66), as on the phone.
+    """
+    foreground = kind_badges().get(kind, KIND_BADGES["سایر"])
+    color = QColor(foreground)
+    fill = f"rgba({color.red()}, {color.green()}, {color.blue()}, 0.149)"
+    border = f"rgba({color.red()}, {color.green()}, {color.blue()}, 0.4)"
+    return (f"background: {fill}; color: {foreground}; "
+            f"border: 1px solid {border};")
 
 
 def _font_key(font: QFont):
@@ -156,7 +170,7 @@ class KindBadgeDelegate(QStyledItemDelegate):
         if not text:
             return
         badges = kind_badges()
-        background, foreground = badges.get(text, badges["سایر"])
+        foreground = badges.get(text, badges["سایر"])
         painter.save()
         painter.setRenderHint(QPainter.Antialiasing)
         # Paint with the cell's font (the app font scaled by the setting)
@@ -167,10 +181,13 @@ class KindBadgeDelegate(QStyledItemDelegate):
         height = max(21, metrics.height() + 2)
         rect = QRectF(option.rect.center().x() - width / 2,
                       option.rect.center().y() - height / 2, width, height)
+        # Mobile badge formula: 40% border, 15% fill, exact text colour.
         border_color = QColor(foreground)
-        border_color.setAlpha(75)
+        border_color.setAlpha(0x66)
+        fill_color = QColor(foreground)
+        fill_color.setAlpha(0x26)
         painter.setPen(border_color)
-        painter.setBrush(QColor(background))
+        painter.setBrush(fill_color)
         painter.drawRoundedRect(rect, 10, 10)
         painter.setPen(QColor(foreground))
         painter.drawText(rect, Qt.AlignCenter, text)

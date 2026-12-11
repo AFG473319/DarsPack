@@ -70,7 +70,7 @@ def polish_dialog(dialog, min_width: int | None = None) -> None:
     theme.apply_window_frame(dialog)
 
 
-def _wrap_table_widget(widget: QWidget, height: int = 28) -> QWidget:
+def _wrap_table_widget(widget: QWidget, height: int = 34) -> QWidget:
     """Center a cell editor inside a padded transparent cell wrapper.
 
     The editor height grows with the font setting so the editor never
@@ -78,7 +78,7 @@ def _wrap_table_widget(widget: QWidget, height: int = 28) -> QWidget:
     holder = QWidget()
     holder.setAttribute(Qt.WA_TranslucentBackground, True)
     lay = QHBoxLayout(holder)
-    lay.setContentsMargins(3, 6, 3, 6)
+    lay.setContentsMargins(3, 4, 3, 4)
     lay.setSpacing(0)
     widget.setFixedHeight(theme.scaled_int(height))
     lay.addWidget(widget)
@@ -1610,6 +1610,7 @@ class DuplicatesDialog(QDialog):
         self.setWindowTitle(tr("btn_dups"))
         self.resize(700, 420)
         tabs = QTabWidget()
+        tabs.tabBar().setUsesScrollButtons(False)
         clean_sub_keys = ("dups_clean_sub1", "dups_clean_sub2", "dups_clean_sub3")
         for tab_idx, (title, groups) in enumerate(groups_by_tab.items()):
             if not groups:
@@ -2069,6 +2070,13 @@ class SettingsDialog(QDialog):
 
         self.library = QLineEdit(str(settings.get("library", "")))
         self.library.setPlaceholderText(tr("settings_lib_placeholder"))
+        # A long Windows path is LTR text in an RTL form: left-align it and
+        # start at the first character, so the beginning is never scrolled
+        # out of view. The tooltip always shows the full path.
+        self.library.setLayoutDirection(Qt.LeftToRight)
+        self.library.setAlignment(Qt.AlignLeft | Qt.AlignVCenter)
+        self.library.setCursorPosition(0)
+        self.library.setToolTip(str(settings.get("library", "")))
 
         # Opt-in content detection (off by default). A plain checkbox:
         # the user must be able to find it and understand the cost —
@@ -2110,15 +2118,24 @@ class SettingsDialog(QDialog):
         # «پیشرفته» section expands; the buttons stay pinned below.
         outer = QVBoxLayout(self)
         body = QWidget()
+        body.setAutoFillBackground(False)
         form = QVBoxLayout(body)
         form.setContentsMargins(0, 0, 0, 0)
         form.setSpacing(10)
         body_scroll = QScrollArea()
+        body_scroll.viewport().setAutoFillBackground(False)
         body_scroll.setObjectName("TabScrollArea")
         body_scroll.setWidgetResizable(True)
         body_scroll.setFrameShape(QFrame.NoFrame)
         body_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         body_scroll.setWidget(body)
+        # setWidget re-enables auto-fill on the content, which would paint
+        # the light palette window over the dark dialog (washed-out text
+        # in screenshots); turn it back off and name the parts for QSS.
+        body.setObjectName("DialogScrollBody")
+        body.setAutoFillBackground(False)
+        body_scroll.viewport().setObjectName("DialogScrollViewport")
+        body_scroll.viewport().setAutoFillBackground(False)
         body_scroll.setMinimumHeight(300)
         outer.addWidget(body_scroll, 1)
         row_labels: list[QLabel] = []
@@ -2143,9 +2160,11 @@ class SettingsDialog(QDialog):
         row_labels.append(mode_label)
         mode_row.addWidget(mode_label)
         mode_row.addWidget(self.dark_mode)
-        mode_row.addWidget(self.follow_system)
         mode_row.addStretch(1)
         form.addLayout(mode_row)
+        # Follow-system gets its own row: sharing a row with the switch
+        # read as one combined control.
+        form.addWidget(self.follow_system)
 
         library_row = QHBoxLayout()
         library_label = QLabel(tr("settings_lib"))
@@ -2195,6 +2214,7 @@ class SettingsDialog(QDialog):
         buttons.addStretch(1)
         buttons.addWidget(reset_btn)
         outer.addLayout(buttons)
+        self._body_scroll = body_scroll
         self.resize(620, 480)
         polish_dialog(self, 540)
 
@@ -2207,6 +2227,13 @@ class SettingsDialog(QDialog):
         max_h = (screen.availableGeometry().height() - 80
                  if screen is not None else 800)
         self.resize(max(self.width(), 540), min(self.sizeHint().height(), max_h))
+        if visible:
+            # Reveal the fields just opened instead of leaving them below
+            # the fold of the scroll area.
+            def _reveal() -> None:
+                bar = self._body_scroll.verticalScrollBar()
+                bar.setValue(bar.maximum())
+            QTimer.singleShot(0, self, _reveal)
 
     def _on_follow_system(self, follow: bool) -> None:
         """Follow-system takes the switch out of the user's hands."""
@@ -2320,14 +2347,23 @@ class ShareDialog(QDialog):
         # buttons unreachable. The scroll area owns the overflow and
         # _fit_to_screen caps the dialog itself to the screen.
         content = QWidget(self)
+        content.setAutoFillBackground(False)
         layout = QVBoxLayout(content)
         layout.setContentsMargins(4, 4, 4, 8)
         layout.setSpacing(12)
         scroll = QScrollArea(self)
+        scroll.viewport().setAutoFillBackground(False)
+        scroll.setObjectName("TabScrollArea")
         scroll.setWidgetResizable(True)
         scroll.setFrameShape(QFrame.NoFrame)
         scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         scroll.setWidget(content)
+        # setWidget re-enables auto-fill on the content (see Settings):
+        # named parts + no auto-fill keep the dark dialog background.
+        content.setObjectName("DialogScrollBody")
+        content.setAutoFillBackground(False)
+        scroll.viewport().setObjectName("DialogScrollViewport")
+        scroll.viewport().setAutoFillBackground(False)
         outer_layout = QVBoxLayout(self)
         outer_layout.addWidget(scroll)
 
@@ -2426,7 +2462,9 @@ class ShareDialog(QDialog):
             line = QLineEdit(url)
             line.setReadOnly(True)
             line.setLayoutDirection(Qt.LeftToRight)
-            line.setAlignment(Qt.AlignCenter)
+            line.setAlignment(Qt.AlignLeft | Qt.AlignVCenter)
+            line.setCursorPosition(0)
+            line.setToolTip(url)
             u_btn = QPushButton()
             u_btn.setObjectName("Secondary")
             u_btn.setFixedSize(36, 36)
@@ -2660,6 +2698,7 @@ class ActivityDialog(QDialog):
         self.setWindowTitle(tr("history_title"))
         self.resize(640, 460)
         tabs = QTabWidget()
+        tabs.tabBar().setUsesScrollButtons(False)
 
         events = lib.conn.execute(
             """SELECT ts, action, detail FROM activity_log
@@ -2985,7 +3024,17 @@ class StatsDialog(QDialog):
                 top_row.addStretch()
                 v_lbl = QLabel(value)
                 v_lbl.setObjectName("DialogTitle")
-                v_lbl.setAlignment(Qt.AlignLeading | Qt.AlignVCenter)
+                # Physical alignment under the title: AlignLeading inside a
+                # size-hint-width label left the bare «۱» at the far edge.
+                # (The dialog's own layout direction stays LTR in the
+                # Persian UI, so key off the app language instead.)
+                value_align = (Qt.AlignRight if i18n.language() == "fa"
+                               else Qt.AlignLeft)
+                v_lbl.setAlignment(value_align | Qt.AlignVCenter)
+                # Expand to the card width and let the label's own
+                # alignment place the text (addWidget alignment would be
+                # mirrored by the RTL layout, landing it at the far edge).
+                v_lbl.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
                 c_lay.addLayout(top_row)
                 c_lay.addWidget(v_lbl)
                 return card
@@ -3160,7 +3209,10 @@ class TrashDialog(QDialog):
         self.btn_empty.setEnabled(True)
 
         for row, it in enumerate(items):
-            name_item = QTableWidgetItem(it["original_name"])
+            # Display only: underscores read as word joins in Persian
+            # filenames; the tooltip (and the stored name) stay exact.
+            name_item = QTableWidgetItem(
+                it["original_name"].replace("_", " "))
             name_item.setIcon(icons.icon("file-text", theme.PALETTE["muted"], 16))
             name_item.setData(Qt.UserRole, it["trash_name"])
             name_item.setToolTip(it["original_name"])
@@ -3346,7 +3398,8 @@ class ExamPackDialog(QDialog):
         super().__init__(parent)
         self.lib = lib
         self.setWindowTitle(tr("exam_pack_title"))
-        self.resize(750, 520)
+        self.resize(820, 580)
+        self.setMinimumSize(760, 540)
 
         layout = QVBoxLayout(self)
 
@@ -3396,7 +3449,7 @@ class ExamPackDialog(QDialog):
         self.table.setColumnWidth(0, 42)
         header.sectionClicked.connect(self._on_header_clicked)
         header.setSectionResizeMode(1, QHeaderView.Stretch)
-        for col, width in ((2, 120), (3, 100), (4, 85), (5, 80)):
+        for col, width in ((2, 105), (3, 92), (4, 74), (5, 72)):
             header.setSectionResizeMode(col, QHeaderView.Fixed)
             self.table.setColumnWidth(col, width)
         name_align = Qt.AlignLeading | Qt.AlignVCenter
@@ -3425,7 +3478,7 @@ class ExamPackDialog(QDialog):
         btn_box.addWidget(btn_cancel)
 
         layout.addLayout(btn_box)
-        polish_dialog(self, 680)
+        polish_dialog(self, 760)
         self._updating = False
         self._reload_files()
 
@@ -3495,6 +3548,13 @@ class ExamPackDialog(QDialog):
             sz_item.setTextAlignment(Qt.AlignCenter)
             sz_item.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable)
             self.table.setItem(i, 5, sz_item)
+
+        # Keep at least six rows fully visible: a half-cut row above the
+        # footer reads as broken, however well the table itself scrolls.
+        visible_rows = min(len(matching_rows), 6)
+        row_h = self.table.verticalHeader().defaultSectionSize()
+        header_h = max(36, self.table.horizontalHeader().height())
+        self.table.setMinimumHeight(header_h + visible_rows * row_h + 2)
 
         self._updating = False
         self._update_summary()
@@ -3640,9 +3700,17 @@ class WelcomeDialog(QDialog):
         header_layout.setSpacing(12)
         try:
             from PySide6.QtSvgWidgets import QSvgWidget
+            # Same saffron-tinted tile as the rail brand mark, so the two
+            # logos read as one brand instead of navy vs. saffron.
+            mark = QFrame()
+            mark.setObjectName("BrandMark")
+            mark.setFixedSize(44, 44)
+            mark_layout = QVBoxLayout(mark)
+            mark_layout.setContentsMargins(0, 0, 0, 0)
             logo = QSvgWidget(str(asset_path("icon/darspack.svg")))
-            logo.setFixedSize(40, 40)
-            header_layout.addWidget(logo)
+            logo.setFixedSize(30, 30)
+            mark_layout.addWidget(logo, 0, Qt.AlignCenter)
+            header_layout.addWidget(mark)
         except Exception:
             pass
 
@@ -3811,7 +3879,7 @@ class HelpDialog(QDialog):
         self.settings = settings or {}
         self.settings_path = settings_path
         self.setWindowTitle(tr("help_dialog_title"))
-        self.setMinimumSize(620, 460)
+        self.setMinimumSize(760, 540)
         self.resize(780, 680)
 
         layout = QVBoxLayout(self)
@@ -3832,6 +3900,9 @@ class HelpDialog(QDialog):
         layout.addLayout(top_bar)
 
         self.tabs = QTabWidget()
+        # Five short titles fit the bar; the scroll buttons only added
+        # stray pill outlines at its edges (and hid the last tab in RTL).
+        self.tabs.tabBar().setUsesScrollButtons(False)
         self.tabs.addTab(self._make_scrollable(self._build_quick_tab()), tr("help_tab_quick"))
         self.tabs.addTab(self._make_scrollable(self._build_shortcuts_tab()), tr("help_tab_shortcuts"))
         self.tabs.addTab(self._make_scrollable(self._build_phone_tab()), tr("help_tab_phone"))
@@ -3847,7 +3918,7 @@ class HelpDialog(QDialog):
         btn_box.addWidget(btn_close)
         layout.addLayout(btn_box)
 
-        polish_dialog(self, 620)
+        polish_dialog(self, 760)
         self._clamp_to_screen()
 
     def _make_scrollable(self, widget: QWidget) -> QScrollArea:
@@ -3857,7 +3928,9 @@ class HelpDialog(QDialog):
         scroll.setWidgetResizable(True)
         scroll.setFrameShape(QFrame.NoFrame)
         scroll.viewport().setObjectName("TabScrollViewport")
+        scroll.viewport().setAutoFillBackground(False)
         widget.setObjectName("TabScrollContent")
+        widget.setAutoFillBackground(False)
         enable_smooth_scroll(scroll)
         scroll.setWidget(widget)
         return scroll
@@ -3940,8 +4013,8 @@ class HelpDialog(QDialog):
     def _build_shortcuts_tab(self) -> QWidget:
         widget = QWidget()
         vbox = QVBoxLayout(widget)
-        vbox.setContentsMargins(12, 12, 12, 12)
-        vbox.setSpacing(8)
+        vbox.setContentsMargins(8, 8, 8, 8)
+        vbox.setSpacing(6)
 
         shortcuts = [
             ("Enter", tr("help_sc_open")),
@@ -3957,7 +4030,7 @@ class HelpDialog(QDialog):
         table = QTableWidget(len(shortcuts), 2)
         table.setHorizontalHeaderLabels([tr("help_col_key"), tr("help_col_action")])
         table.verticalHeader().setVisible(False)
-        table.verticalHeader().setDefaultSectionSize(theme.scaled_int(44))
+        table.verticalHeader().setDefaultSectionSize(theme.scaled_int(38))
         table.setShowGrid(False)
         table.setAlternatingRowColors(True)
         table.setEditTriggers(QTableWidget.NoEditTriggers)

@@ -195,6 +195,9 @@ LIGHT_PALETTE: dict = {
     "text": "#26282e",
     "muted": "#656e78",
     "faint": "#9aa0ab",
+    # Exact darspack-mobile light tokens (accentDim / warningBg).
+    "accent_soft": "rgba(224, 168, 60, 0.16)",
+    "accent_text": "#8a6410",
     "selection": "#ccd8f0",
     "selection_text": "#1f2a44",
     "text_on_primary": "#ffffff",
@@ -246,6 +249,10 @@ LIGHT_PALETTE: dict = {
 
     "warn_text": "#8a6410",
     "warn_text_hover": "#6e4e0a",
+    "warn_pill_bg": "rgba(230, 179, 77, 0.14)",
+    "warn_pill_bg_hover": "rgba(230, 179, 77, 0.22)",
+    "warn_pill_border": "rgba(230, 179, 77, 0.32)",
+    "warn_pill_border_hover": "rgba(230, 179, 77, 0.50)",
 
     "danger_hover_bg": "#fbe7e5",
     "danger_hover_border": "#d4706a",
@@ -1001,8 +1008,8 @@ QToolButton#SegmentBtn:hover {
     color: $hover_text;
 }
 QToolButton#SegmentBtn[active="true"] {
-    background: $accent;
-    color: $on_accent;
+    background: $selection;
+    color: $selection_text;
     border-color: $accent;
     font-weight: 600;
 }
@@ -1023,8 +1030,8 @@ QFrame#SegmentGroup QToolButton#SegmentBtn:hover {
     background: $segment_hover_bg;
 }
 QFrame#SegmentGroup QToolButton#SegmentBtn[active="true"] {
-    background: $accent;
-    color: $on_accent;
+    background: $selection;
+    color: $selection_text;
 }
 
 /* Fluent InfoBar Banner */
@@ -1079,9 +1086,9 @@ QPushButton#FilterChip:hover {
     border-color: $hover_border;
 }
 QPushButton#FilterChip[checked="true"] {
-    background: $accent;
-    color: $on_accent;
-    border-color: $accent_hover;
+    background: $selection;
+    color: $selection_text;
+    border-color: $accent;
     font-weight: 600;
 }
 
@@ -1209,6 +1216,13 @@ QScrollArea#TabScrollArea, QWidget#TabScrollViewport, QWidget#TabScrollContent {
     background: transparent;
     border: none;
 }
+/* Dialogs that host their form in a scroll area (Share, Settings): the
+   dedicated body/viewport paint the dialog background instead of the
+   palette window colour QScrollArea would otherwise fill them with. */
+QWidget#DialogScrollBody, QWidget#DialogScrollViewport {
+    background: $bg;
+    border: none;
+}
 QFrame#BulkBar {
     background: $surface; border: 1px solid $border;
     border-radius: $radius;
@@ -1319,17 +1333,17 @@ QComboBox QAbstractItemView QScrollBar::handle:vertical:hover {
     background: $scroll_hover;
 }
 QSpinBox::up-button, QSpinBox::down-button {
-    width: 18px; border: 0; background: transparent;
+    width: 22px; border: 0; background: transparent;
 }
 QSpinBox::up-arrow {
     image: url("$chevron_up_icon");
-    width: 12px;
-    height: 12px;
+    width: 14px;
+    height: 14px;
 }
 QSpinBox::down-arrow {
     image: url("$chevron_down_icon");
-    width: 12px;
-    height: 12px;
+    width: 14px;
+    height: 14px;
 }
 QCheckBox { spacing: 8px; }
 QCheckBox::indicator, QAbstractItemView::indicator {

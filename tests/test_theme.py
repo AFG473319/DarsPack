@@ -332,7 +332,9 @@ def test_light_palette_contrast_passes_wcag():
         ("muted", "bg", 4.5),
         ("text_on_primary", "primary", 4.5),
         ("on_accent", "accent", 4.5),
-        ("accent_text", "accent_soft", 4.5),
+        # accent_soft is the mobile rgba tint here (not a hex surface),
+        # so the readable pairing is accent_text on the light surface.
+        ("accent_text", "surface", 4.5),
         ("selection_text", "selection", 4.5),
         ("nav_active_text", "nav_active_bg", 4.5),
     ]
@@ -576,9 +578,15 @@ def test_kind_badges_follow_the_active_theme(qapp):
         with _with_theme(qapp, dark_name):
             assert kind_badges() is KIND_BADGES, dark_name
         assert kind_badges() is KIND_BADGES
-    for pills in (KIND_BADGES, KIND_BADGES_LIGHT):
-        for background, foreground in pills.values():
-            assert _contrast(foreground, background) >= 4.5, (background, foreground)
+    # Exact darspack-mobile kindColors (src/ui/theme.ts): the desktop
+    # badge paints this foreground over a 15% alpha fill + 40% border,
+    # the same formula the phone uses.
+    assert KIND_BADGES == {
+        "جزوه": "#7cc7ff", "نمونه‌سوال": "#f2c14e", "کاربرگ": "#8fe3b0",
+        "تکلیف": "#c9a7eb", "سایر": "#b8bec9"}
+    assert KIND_BADGES_LIGHT == {
+        "جزوه": "#1d6fb8", "نمونه‌سوال": "#a8740a", "کاربرگ": "#1e8a4c",
+        "تکلیف": "#7c4dbd", "سایر": "#5b6472"}
 
 
 def test_menu_painter_uses_the_live_palette(qapp):

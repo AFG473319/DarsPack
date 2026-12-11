@@ -33,7 +33,7 @@ from ..core.search import search as catalog_search
 from ..i18n import tr
 from . import dialogs, icons, theme, motion
 from .delegates import (FileNameDelegate, FileNameLabel, HoverRowDelegate,
-                        KindBadgeDelegate, RowHover)
+                        KindBadgeDelegate, RowHover, kind_badge_qss)
 from .flow_layout import FlowLayout
 from .smooth_scroll import enable_smooth_scroll
 from .workers import LINGERING_THREADS, ImportWorker, start_worker
@@ -256,7 +256,7 @@ class MainWindow(QMainWindow):
         # physical left and looked misplaced next to right-aligned text.
         self.search_shell = QFrame()
         self.search_shell.setObjectName("SearchShell")
-        self.search_shell.setFixedWidth(380)
+        self.search_shell.setFixedWidth(420)
         self.search_shell.setFixedHeight(40)
         shell = QHBoxLayout(self.search_shell)
         shell.setContentsMargins(12, 0, 10, 0)
@@ -321,6 +321,9 @@ class MainWindow(QMainWindow):
             icons.icon("plus", theme.PALETTE["on_accent"], 18))
         self.import_button.setIconSize(QSize(18, 18))
         self.import_button.setFixedHeight(40)
+        # Breathing room for «وارد کردن…» + icon at the default font; the
+        # size-hint width alone looked clipped in screenshots.
+        self.import_button.setMinimumWidth(132)
         self.import_button.clicked.connect(self.open_import_dialog)
 
         filter_bar = QWidget()
@@ -353,6 +356,12 @@ class MainWindow(QMainWindow):
         pkg_chev.setAttribute(Qt.WA_TransparentForMouseEvents)
         self._pkg_chev_lbl = pkg_chev   # re-tinted on a theme switch
         pkg_overlay.addWidget(pkg_chev, 0, Qt.AlignVCenter)
+        # Filters lead the row (right in RTL); the package/share actions
+        # trail it, so the row reads as "narrow the list, then act on it".
+        toolbar.addWidget(self.subject_combo)
+        toolbar.addWidget(self.kind_combo)
+        toolbar.addWidget(self.year_combo)
+        toolbar.addStretch(1)
         toolbar.addWidget(self.packages_button)
 
         self.duplicates_button = self._tool_button(tr("btn_dups"), "copy")
@@ -404,10 +413,6 @@ class MainWindow(QMainWindow):
         self.more_button.setPopupMode(QToolButton.InstantPopup)
         self.more_button.setMenu(self.more_menu)
         toolbar.addWidget(self.more_button)
-        toolbar.addStretch(1)
-        toolbar.addWidget(self.subject_combo)
-        toolbar.addWidget(self.kind_combo)
-        toolbar.addWidget(self.year_combo)
 
         # --- center: catalog table -----------------------------------
         columns = [tr("col_name"), tr("col_subject"), tr("col_chapter_lesson"),
@@ -642,6 +647,35 @@ class MainWindow(QMainWindow):
         self.nav_trash = _add_nav_item(
             "trash", tr("nav_trash"), "archive", self.open_trash_dialog)
 
+        # Subject shelf: the busiest subjects with live counts, clickable
+        # as filters. It fills the rail's middle with the library's own
+        # structure instead of empty space.
+        sec_subj = QLabel(tr("nav_subjects"))
+        sec_subj.setObjectName("NavSectionHeader")
+        nav_vbox.addWidget(sec_subj)
+        self.nav_subjects_box = QWidget()
+        self.nav_subjects_layout = QVBoxLayout(self.nav_subjects_box)
+        self.nav_subjects_layout.setContentsMargins(0, 0, 0, 0)
+        self.nav_subjects_layout.setSpacing(2)
+        nav_vbox.addWidget(self.nav_subjects_box)
+        self._nav_subject_buttons: dict[int, QToolButton] = {}
+
+        # Library summary card under the shelf: total size at a glance,
+        # updated by refresh() with the same COUNT query it already runs.
+        summary_card = QFrame()
+        summary_card.setObjectName("BannerCard")
+        summary_layout = QVBoxLayout(summary_card)
+        summary_layout.setContentsMargins(12, 9, 12, 9)
+        summary_layout.setSpacing(2)
+        summary_caption = QLabel(tr("stats_total"))
+        summary_caption.setObjectName("DialogHint")
+        self.nav_summary_value = QLabel("—")
+        self.nav_summary_value.setObjectName("DialogTitle")
+        summary_layout.addWidget(summary_caption)
+        summary_layout.addWidget(self.nav_summary_value)
+        nav_vbox.addSpacing(10)
+        nav_vbox.addWidget(summary_card)
+
         nav_vbox.addStretch(1)
 
         div2 = QFrame()
@@ -684,7 +718,7 @@ class MainWindow(QMainWindow):
         self.btn_view_table = QToolButton()
         self.btn_view_table.setObjectName("SegmentBtn")
         self.btn_view_table.setIcon(
-            icons.icon("list", theme.PALETTE["on_accent"], 16))
+            icons.icon("list", theme.PALETTE["selection_text"], 16))
         self.btn_view_table.setIconSize(QSize(16, 16))
         self.btn_view_table.setFixedSize(32, 32)
         self.btn_view_table.setToolTip(tr("view_table"))
@@ -820,6 +854,11 @@ class MainWindow(QMainWindow):
             btn.setFixedHeight(nav_h)
             if btn._badge is not None:
                 btn._badge.setFixedHeight(badge_h)
+        for btn in getattr(self, "_nav_subject_buttons", {}).values():
+            btn.setFixedHeight(nav_h)
+            badge = getattr(btn, "_badge", None)
+            if badge is not None:
+                badge.setFixedHeight(badge_h)
         # Command bar controls.
         self.search_shell.setFixedHeight(theme.scaled_int(40))
         for combo in (self.subject_combo, self.kind_combo, self.year_combo):
@@ -827,6 +866,7 @@ class MainWindow(QMainWindow):
             # Width too, or the wider labels clip at large font sizes.
             combo.setFixedWidth(theme.scaled_int(combo._base_width))
         self.import_button.setFixedHeight(theme.scaled_int(40))
+        self.import_button.setMinimumWidth(theme.scaled_int(132))
         for btn in (self.packages_button, self.duplicates_button,
                     self.share_button):
             btn.setFixedHeight(theme.scaled_int(30))
@@ -899,6 +939,91 @@ class MainWindow(QMainWindow):
             return theme.PALETTE["text"]
         return theme.PALETTE.get(spec, spec)
 
+    def _reload_nav_subjects(self) -> None:
+        """Rebuild (or just re-count) the rail's subject shelf.
+
+        The shelf lists the busiest subjects (at most seven, so the rail
+        keeps its shape on short windows) with a live file count each;
+        clicking one applies it as the subject filter. When the subject
+        set is unchanged only the badges are refreshed, so this is cheap
+        enough to call from refresh().
+        """
+        layout = getattr(self, "nav_subjects_layout", None)
+        if layout is None:
+            return
+        rows = self.lib.conn.execute(
+            """SELECT s.id, s.name, COUNT(f.id) AS c
+                 FROM subjects s JOIN files f ON f.subject_id = s.id
+                GROUP BY s.id, s.name
+                ORDER BY c DESC, s.name
+                LIMIT 7""").fetchall()
+        if [r["id"] for r in rows] == list(self._nav_subject_buttons):
+            for r in rows:
+                badge = getattr(self._nav_subject_buttons[r["id"]], "_badge", None)
+                if badge is not None:
+                    badge.setText(i18n.num(r["c"]))
+            return
+        while layout.count():
+            item = layout.takeAt(0)
+            widget = item.widget()
+            if widget is not None:
+                widget.deleteLater()
+        self._nav_subject_buttons = {}
+        for r in rows:
+            btn = QToolButton()
+            btn.setObjectName("NavItem")
+            btn.setText(r["name"])
+            btn.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
+            btn._icon_name = "book-open"
+            btn.setIcon(icons.icon("book-open", theme.PALETTE["muted"], 16))
+            btn.setIconSize(QSize(16, 16))
+            btn.setCursor(Qt.PointingHandCursor)
+            btn.setFixedHeight(34)
+            btn.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+            btn.setToolTip(r["name"])
+            sid = r["id"]
+            btn.clicked.connect(lambda _checked=False, s=sid: self._select_nav_subject(s))
+            overlay = QHBoxLayout(btn)
+            overlay.setContentsMargins(6, 0, 6, 0)
+            overlay.setSpacing(0)
+            indicator = QFrame()
+            indicator.setObjectName("NavIndicator")
+            indicator.setFixedHeight(16)
+            indicator.setMinimumWidth(0)
+            indicator.setMaximumWidth(3)
+            indicator.setAttribute(Qt.WA_TransparentForMouseEvents)
+            indicator.hide()
+            btn._indicator = indicator
+            overlay.addWidget(indicator, 0, Qt.AlignVCenter)
+            overlay.addStretch(1)
+            btn.setProperty("hasBadge", True)
+            badge = QLabel(i18n.num(r["c"]))
+            badge.setObjectName("NavBadge")
+            badge.setAlignment(Qt.AlignCenter)
+            badge.setFixedHeight(18)
+            badge.setMinimumWidth(20)
+            badge.setAttribute(Qt.WA_TransparentForMouseEvents)
+            overlay.addWidget(badge, 0, Qt.AlignVCenter)
+            btn._badge = badge
+            layout.addWidget(btn)
+            self._nav_subject_buttons[sid] = btn
+
+    def _select_nav_subject(self, subject_id: int) -> None:
+        """Apply one shelf subject as the filter (kind/year reset)."""
+        self.subject_combo.blockSignals(True)
+        self.kind_combo.blockSignals(True)
+        self.year_combo.blockSignals(True)
+        idx = self.subject_combo.findData(subject_id)
+        if idx >= 0:
+            self.subject_combo.setCurrentIndex(idx)
+        self.kind_combo.setCurrentIndex(0)
+        self.year_combo.setCurrentIndex(0)
+        self.subject_combo.blockSignals(False)
+        self.kind_combo.blockSignals(False)
+        self.year_combo.blockSignals(False)
+        self._sync_nav_to_filters()
+        self.refresh()
+
     def _sync_nav_to_filters(self) -> None:
         """Keep the NavRail highlight synchronized with combo-box filter state."""
         subj = self.subject_combo.currentData()
@@ -912,8 +1037,7 @@ class MainWindow(QMainWindow):
             active_key = "all"
         else:
             active_key = ""
-        for key, btn in getattr(self, "_nav_items", {}).items():
-            is_act = (key == active_key)
+        def _apply(btn, is_act: bool) -> None:
             was_act = bool(btn.property("active"))
             btn.setProperty("active", is_act)
             ind = getattr(btn, "_indicator", None)
@@ -936,6 +1060,11 @@ class MainWindow(QMainWindow):
                 ))
             btn.style().unpolish(btn)
             btn.style().polish(btn)
+
+        for key, btn in getattr(self, "_nav_items", {}).items():
+            _apply(btn, key == active_key)
+        for sid, btn in getattr(self, "_nav_subject_buttons", {}).items():
+            _apply(btn, subj == sid)
 
     def _on_filter_combo_changed(self) -> None:
         self._sync_nav_to_filters()
@@ -989,9 +1118,9 @@ class MainWindow(QMainWindow):
         self.btn_view_table.setProperty("active", not is_cards)
         self.btn_view_cards.setProperty("active", is_cards)
         self.btn_view_table.setIcon(icons.icon(
-            "list", theme.PALETTE["muted"] if is_cards else theme.PALETTE["on_accent"], 16))
+            "list", theme.PALETTE["muted"] if is_cards else theme.PALETTE["selection_text"], 16))
         self.btn_view_cards.setIcon(icons.icon(
-            "grid", theme.PALETTE["on_accent"] if is_cards else theme.PALETTE["muted"], 16))
+            "grid", theme.PALETTE["selection_text"] if is_cards else theme.PALETTE["muted"], 16))
         self.btn_view_table.style().unpolish(self.btn_view_table)
         self.btn_view_table.style().polish(self.btn_view_table)
         self.btn_view_cards.style().unpolish(self.btn_view_cards)
@@ -1014,8 +1143,6 @@ class MainWindow(QMainWindow):
             widget = item.widget()
             if widget:
                 widget.deleteLater()
-
-        from .delegates import kind_badges
 
         cols = 3  # 3 responsive columns
         for idx, row in enumerate(self.last_rows):
@@ -1051,9 +1178,7 @@ class MainWindow(QMainWindow):
             kind_text = row["kind"] or "سایر"
             k_chip = QLabel(kind_text)
             k_chip.setObjectName("CardKindChip")
-            badges = kind_badges()
-            bg, fg = badges.get(kind_text, badges["سایر"])
-            k_chip.setStyleSheet(f"background: {bg}; color: {fg};")
+            k_chip.setStyleSheet(kind_badge_qss(kind_text))
             chips_row.addWidget(k_chip)
             chips_row.addStretch(1)
             c_layout.addLayout(chips_row)
@@ -1165,6 +1290,7 @@ class MainWindow(QMainWindow):
         self.subject_combo.blockSignals(False)
         self.kind_combo.blockSignals(False)
         self.year_combo.blockSignals(False)
+        self._reload_nav_subjects()
         self._sync_nav_to_filters()
 
     def _file_icon_for(self, name: str):
@@ -1265,12 +1391,17 @@ class MainWindow(QMainWindow):
         # name a different file — re-derive it from the cursor, settled.
         self._refresh_hover_row(animate=False)
         self._update_action_states()
-        # One query for both numbers (B10): the status bar wants the total
-        # and the unclassified nudge, and COUNT over the same table twice
-        # is a second full scan for a value it already has.
-        total_files, unclassified = self.lib.conn.execute(
-            "SELECT COUNT(*) c, COALESCE(SUM(subject_id IS NULL), 0) u "
+        # One query for all three numbers (B10): the status bar wants the
+        # total, the unclassified nudge, and the rail summary wants the
+        # library size — COUNT/SUM over the same table once, not thrice.
+        total_files, unclassified, total_bytes = self.lib.conn.execute(
+            "SELECT COUNT(*) c, COALESCE(SUM(subject_id IS NULL), 0) u, "
+            "COALESCE(SUM(size_bytes), 0) s "
             "FROM files").fetchone()
+        if hasattr(self, "nav_summary_value"):
+            # Caption already names the total; the size alone avoids a
+            # number/size bidi pile-up in the small card.
+            self.nav_summary_value.setText(human_size(total_bytes))
         is_filtered = bool(
             self.search_box.text().strip()
             or subject_data is not None
@@ -1299,6 +1430,7 @@ class MainWindow(QMainWindow):
                 self.nav_unclassified.setText(
                     f"{base} ({i18n.num(unclassified)})" if unclassified > 0 else base
                 )
+        self._reload_nav_subjects()
 
         # If card view is currently active, re-populate cards
         if hasattr(self, "card_scroll") and self.card_scroll.isVisible():
@@ -2203,13 +2335,13 @@ class MainWindow(QMainWindow):
                         getattr(act, "_icon_color_spec", None))
                     act.setIcon(icons.icon(name, color, 16))
         self._sync_nav_to_filters()
-        # View-segment icons: white sits on the navy active pill in both
-        # themes; the inactive one follows the palette.
+        # View-segment icons: selection_text sits on the navy active pill
+        # in both themes; the inactive one follows the palette.
         is_cards = self.card_scroll.isVisible()
         self.btn_view_table.setIcon(icons.icon(
-            "list", p["muted"] if is_cards else "#ffffff", 16))
+            "list", p["muted"] if is_cards else p["selection_text"], 16))
         self.btn_view_cards.setIcon(icons.icon(
-            "grid", "#ffffff" if is_cards else p["muted"], 16))
+            "grid", p["selection_text"] if is_cards else p["muted"], 16))
         self.refresh()
 
     def _offer_restart_for_library_change(self) -> None:
