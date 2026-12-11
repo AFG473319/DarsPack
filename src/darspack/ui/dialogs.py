@@ -3700,17 +3700,11 @@ class WelcomeDialog(QDialog):
         header_layout.setSpacing(12)
         try:
             from PySide6.QtSvgWidgets import QSvgWidget
-            # Same saffron-tinted tile as the rail brand mark, so the two
-            # logos read as one brand instead of navy vs. saffron.
-            mark = QFrame()
-            mark.setObjectName("BrandMark")
-            mark.setFixedSize(44, 44)
-            mark_layout = QVBoxLayout(mark)
-            mark_layout.setContentsMargins(0, 0, 0, 0)
+            # The mark itself is a finished navy rounded square; no tile
+            # around it (the rail header does the same).
             logo = QSvgWidget(str(asset_path("icon/darspack.svg")))
-            logo.setFixedSize(30, 30)
-            mark_layout.addWidget(logo, 0, Qt.AlignCenter)
-            header_layout.addWidget(mark)
+            logo.setFixedSize(40, 40)
+            header_layout.addWidget(logo)
         except Exception:
             pass
 

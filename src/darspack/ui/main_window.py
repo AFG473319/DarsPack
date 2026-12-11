@@ -555,19 +555,15 @@ class MainWindow(QMainWindow):
         nav_vbox.setContentsMargins(8, 12, 8, 12)
         nav_vbox.setSpacing(4)
 
-        # Brand header in rail
+        # Brand header in rail. The mark's own SVG is already a navy
+        # rounded square, so it sits naked — a tile around it double-framed
+        # the logo into a muddy blob.
         brand_row = QHBoxLayout()
         brand_row.setContentsMargins(6, 4, 6, 12)
         brand_row.setSpacing(8)
-        brand_mark = QFrame()
-        brand_mark.setObjectName("BrandMark")
-        brand_mark.setFixedSize(34, 34)
-        mark_layout = QVBoxLayout(brand_mark)
-        mark_layout.setContentsMargins(0, 0, 0, 0)
         brand = QSvgWidget(str(asset_path("icon/darspack.svg")))
-        brand.setFixedSize(24, 24)
-        mark_layout.addWidget(brand, 0, Qt.AlignCenter)
-        brand_row.addWidget(brand_mark)
+        brand.setFixedSize(34, 34)
+        brand_row.addWidget(brand)
         titles = QVBoxLayout()
         titles.setSpacing(0)
         title = QLabel(tr("app_title"))

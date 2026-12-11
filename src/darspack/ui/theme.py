@@ -1140,11 +1140,6 @@ QLabel#CardSubjChip {
 QLabel { background: transparent; }
 QLabel#BrandTitle { font-size: 14pt; font-weight: 700; }
 QLabel#BrandSub { color: $muted; font-size: 8.5pt; }
-QFrame#BrandMark {
-    background: $accent_soft;
-    border: 1px solid $warn_pill_border;
-    border-radius: 10px;
-}
 QLabel#DialogTitle { font-size: 14pt; font-weight: 700; padding-bottom: 2px; }
 QLabel#DialogHint { color: $muted; font-size: 9.5pt; }
 QLabel#Counter { color: $muted; font-size: 8.5pt; }
