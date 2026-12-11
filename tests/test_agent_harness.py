@@ -57,7 +57,9 @@ def test_tree_dump_contains_main_widgets(driver):
     classes = {node["class"] for node in _walk(tree)}
     assert "QLineEdit" in classes        # search box
     assert "QTableWidget" in classes     # catalog table
-    assert "QComboBox" in classes        # filters
+    # filters are _FilterComboBox (a QComboBox subclass painting its own
+    # pill frame), so accept any ComboBox subclass name
+    assert any(c.endswith("ComboBox") for c in classes)
     table = _find_node(tree, "QTableWidget")
     assert table["value"]["row_count"] == 8  # the sandbox library
 

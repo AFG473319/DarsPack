@@ -234,17 +234,17 @@ def test_split_filename_ext_non_ascii_extension_gets_no_badge():
 def test_kind_badge_delegate_unknown_kind_falls_back_to_sayer(
         qapp, monkeypatch):
     """A kind the badge table does not know (a future kind, a corrupted
-    row) renders with the «سایر» fallback pair instead of crashing. The
-    sentinel background makes the fallback visible deterministically —
+    row) renders with the «سایر» fallback colour instead of crashing. The
+    sentinel foreground makes the fallback visible deterministically —
     ink-COUNT comparisons are font-dependent and failed on Linux."""
     import darspack.ui.delegates as delegates_mod
     sentinel = "#ff0000"
     monkeypatch.setattr(delegates_mod, "kind_badges",
-                        lambda: {"سایر": (sentinel, "#ffffff")})
+                        lambda: {"سایر": sentinel})
     image = _table_render(KindBadgeDelegate(), "نوع ناشناخته")
     assert _alpha_pixels(image) > 0
-    # the pill FILL is the سایر background — solid color, antialiasing
-    # only touches the edges, so exact pixel equality is stable everywhere
+    # the badge text is painted in the سایر foreground colour — glyph
+    # interiors are exact sentinel pixels on every platform
     reds = sum(1 for x in range(image.width()) for y in range(image.height())
                if image.pixelColor(x, y) == QColor(sentinel))
     assert reds > 0
