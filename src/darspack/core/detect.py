@@ -81,7 +81,6 @@ W_KIND_NAME = 0.45
 
 #: Shared with suggest() so filename and content paths agree.
 from .suggest import SUBJECT_ALIASES as _SUBJECT_ALIASES  # noqa: E402
-from .suggest import active_subjects  # noqa: E402
 
 _TEXT_SUFFIXES = {".txt", ".md", ".csv", ".json", ".log"}
 
