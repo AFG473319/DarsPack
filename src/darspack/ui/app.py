@@ -373,6 +373,69 @@ def acquire_instance_lock(library: Path) -> QLockFile | None:
     return lock
 
 
+APP_USER_MODEL_ID = "ArianArvin.DarsPack"
+
+
+def _set_app_user_model_id() -> None:
+    """Give this process an explicit Windows AppUserModelID (win32 only).
+
+    A portable exe launched by path has no shortcut to inherit an
+    identity from, and the Windows 11 taskbar then groups its window
+    under the bare exe name with a generic icon — even though both the
+    exe's icon resource and the window icon are correct (launching the
+    same exe through a shortcut shows the right icon). An explicit ID
+    makes the taskbar resolve the app icon from the executable.
+    Best-effort by design: any failure leaves the default behaviour.
+    """
+    if sys.platform != "win32":
+        return
+    try:
+        import ctypes
+        set_id = ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID
+        # Without argtypes ctypes passes a plain string as char*, and the
+        # wide-string parameter then fails silently (verified locally).
+        set_id.argtypes = [ctypes.c_wchar_p]
+        set_id.restype = ctypes.c_int
+        set_id(APP_USER_MODEL_ID)
+    except Exception:
+        pass
+
+
+def _set_window_class_icon(hwnd: int) -> None:
+    """Point the Qt window class at the app icon's HICONs (win32 only).
+
+    Qt registers its window class with Qt's default window glyph before
+    `setWindowIcon` can influence it, and for an app launched without a
+    shortcut the taskbar takes its icon from that class — so a portable
+    exe showed the generic window glyph in the taskbar even though the
+    exe resource and the window icon were both correct. Replacing the
+    class big/small icons with the bundled .ico fixes every window of
+    the shared class. Best-effort: failures leave Qt's defaults.
+    """
+    if sys.platform != "win32" or not hwnd:
+        return
+    try:
+        import ctypes
+        user32 = ctypes.windll.user32
+        user32.LoadImageW.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p,
+                                      ctypes.c_uint, ctypes.c_int,
+                                      ctypes.c_int, ctypes.c_uint]
+        user32.LoadImageW.restype = ctypes.c_void_p
+        user32.SetClassLongPtrW.argtypes = [ctypes.c_void_p, ctypes.c_int,
+                                            ctypes.c_void_p]
+        user32.SetClassLongPtrW.restype = ctypes.c_void_p
+        ico_path = str(asset_path("icon/darspack.ico"))
+        # GCLP_HICON=-14 sized SM_CXICON=26; GCLP_HICONSM=-34 sized
+        # SM_CXSMICON=49. IMAGE_ICON=1, LR_LOADFROMFILE=0x10.
+        for class_icon, metric in ((-14, 26), (-34, 49)):
+            size = user32.GetSystemMetrics(metric)
+            hicon = user32.LoadImageW(None, ico_path, 1, size, size, 0x10)
+            if hicon:
+                user32.SetClassLongPtrW(hwnd, class_icon, hicon)
+    except Exception:
+        pass
+
+
 def run() -> None:
     # The QApplication and the crash hook exist BEFORE settings are read:
     # load_settings touches the filesystem (settings.json, mkdir), and an
@@ -406,6 +469,10 @@ def run() -> None:
         app.installTranslator(app._fa_translator)
     app.setApplicationName(APP_NAME)
     app.setWindowIcon(QIcon(str(asset_path("icon/darspack.ico"))))
+    # After QApplication exists: platform integration may stamp its own
+    # process identity at construction, so the explicit ID must be the
+    # last word before any window is created.
+    _set_app_user_model_id()
     app.setLayoutDirection(
         Qt.RightToLeft if i18n.language() == "fa" else Qt.LeftToRight)
     app.setStyle("Fusion")          # one predictable base before the QSS
@@ -428,5 +495,10 @@ def run() -> None:
             i18n.tr("library_open_failed_msg").format(
                 path=settings["library"], err=exc.__class__.__name__))
         return
+    # Explicitly stamp the icon on the main window itself (not only the
+    # application): the taskbar reads the window icon for apps that have
+    # no shortcut registration to take one from.
+    window.setWindowIcon(app.windowIcon())
+    _set_window_class_icon(int(window.winId()))
     window.show()
     sys.exit(app.exec())
