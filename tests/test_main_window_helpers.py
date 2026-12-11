@@ -848,6 +848,45 @@ def test_import_finished_clears_progress_before_review_dialog(window, monkeypatc
     assert "در حال وارد کردن" not in window.statusBar().currentMessage()
 
 
+def test_import_progress_dialog_cancel_reaches_worker(window, monkeypatch):
+    """Starting an import shows a progress dialog whose Cancel button
+    calls cancel() on the import worker — the worker always had the flag,
+    but no UI could reach it. Finishing the import closes the dialog."""
+    from PySide6.QtWidgets import QPushButton
+
+    from darspack.i18n import tr
+
+    monkeypatch.setattr(mw_module.QMessageBox, "information",
+                        lambda *args, **kwargs: None)
+    cancelled = []
+
+    class _Signal:
+        def connect(self, slot):
+            pass
+
+    class FakeWorker:
+        def __init__(self, root, paths, keep, **kwargs):
+            self.progress = _Signal()
+            self.done = _Signal()
+            self.result_prefills = {}
+
+        def cancel(self):
+            cancelled.append(True)
+
+    monkeypatch.setattr(mw_module, "ImportWorker", FakeWorker)
+    monkeypatch.setattr(mw_module, "start_worker",
+                        lambda worker, parent=None: None)
+    window.run_import_worker(["x.pdf"])
+    dlg = window._import_progress_dlg
+    assert dlg is not None
+    buttons = dlg.findChildren(QPushButton)
+    cancel_btn = next(b for b in buttons if b.text() == tr("cancel"))
+    cancel_btn.click()
+    assert cancelled == [True]
+    window._import_finished(0, 0, 0, [], [])
+    assert window._import_progress_dlg is None
+
+
 def test_open_selected_file_empty_selection_nudge(tmp_path, qapp):
     """Enter / open_selected_file with empty selection shows status bar message, no modal."""
     from darspack.i18n import tr

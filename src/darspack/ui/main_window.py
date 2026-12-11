@@ -1722,10 +1722,33 @@ class MainWindow(QMainWindow):
         self._worker.progress.connect(self._import_progress)
         self._worker.done.connect(self._import_finished)
         self._worker_thread = start_worker(self._worker, parent=self)
+        # A visible progress dialog with a real Cancel (the worker checks
+        # its cancel flag between files). Modeless on purpose: the import
+        # has always run behind the main window with status-bar progress,
+        # and _import_finished closes the dialog when the worker is done.
+        progress = dialogs.PackageProgressDialog(
+            self, tr("import_title"), tr("import_title"), worker_attr="_worker")
+        self._import_progress_dlg = progress
+        progress.show()
 
     def _import_progress(self, done: int, total: int, name: str) -> None:
         self.statusBar().showMessage(
             tr("import_running").format(done, total, name))
+        dlg = getattr(self, "_import_progress_dlg", None)
+        if dlg is not None:
+            try:
+                dlg.set_progress(done, total, name)
+            except RuntimeError:       # dialog widget already deleted
+                self._import_progress_dlg = None
+
+    def _close_import_progress(self) -> None:
+        dlg = getattr(self, "_import_progress_dlg", None)
+        self._import_progress_dlg = None
+        if dlg is not None:
+            try:
+                dlg.accept()
+            except RuntimeError:       # C++ object already deleted
+                pass
 
     def _import_finished(self, imported, duplicates, errors, messages,
                          new_ids) -> None:
@@ -1735,23 +1758,41 @@ class MainWindow(QMainWindow):
             # done — before the review dialog — so «در حال وارد کردن 1/1» can
             # never outlive the import it describes.
             self.statusBar().clearMessage()
+            self._close_import_progress()
+            # The user may have pressed Cancel in the progress dialog; the
+            # worker then stopped between files and whatever it already
+            # imported is still reviewed below. Read the flag now — the
+            # finally block drops the worker reference.
+            import_cancelled = bool(
+                getattr(getattr(self, "_worker", None), "_cancelled", False))
             self.reload_filters()
             self.refresh()
             # Categorizing is the app's main job ? ask for the new files' info
             # right away, pre-filled with the filename suggestions (and, for a
             # ?????? import, the manifest's subject/tags as pre-fill ? A5).
+            classify_dlg = None
             if new_ids:
                 prefills = getattr(self._worker, "result_prefills", {})
-                dialogs.ClassifyDialog(self, self.lib, new_ids,
-                                       prefills=prefills).exec()
+                classify_dlg = dialogs.ClassifyDialog(
+                    self, self.lib, new_ids, prefills=prefills)
+                classify_dlg.exec()
                 self.reload_filters()
                 self.refresh()
-            text = tr("import_done").format(imported, duplicates, errors)
-            if messages:
-                text += "\n" + "\n".join(messages[:5])
-            QMessageBox.information(self, APP_NAME, text)
-            self.statusBar().showMessage(
-                tr("import_done_status").format(i18n.num(imported)), 5000)
+            if getattr(classify_dlg, "import_cancelled", False):
+                # The review dialog undid the batch (files trashed) — a
+                # normal "imported" summary would contradict that.
+                self.statusBar().showMessage(
+                    tr("import_cancelled_status").format(
+                        i18n.num(classify_dlg.cancelled_count)), 5000)
+            elif import_cancelled:
+                self.statusBar().showMessage(tr("pkg_cancelled"), 5000)
+            else:
+                text = tr("import_done").format(imported, duplicates, errors)
+                if messages:
+                    text += "\n" + "\n".join(messages[:5])
+                QMessageBox.information(self, APP_NAME, text)
+                self.statusBar().showMessage(
+                    tr("import_done_status").format(i18n.num(imported)), 5000)
         finally:
             # The worker deletes itself when its thread finishes — drop
             # the references now, while the object is still alive, so

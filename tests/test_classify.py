@@ -375,3 +375,72 @@ def test_classify_dialog_skips_missing_ids(lib, qapp):
     dlg_empty = ClassifyDialog(None, lib, [999999])
     assert dlg_empty.table.rowCount() == 0
     assert dlg_empty.rows == []
+
+
+def test_classify_table_top_corners_are_cut_to_the_frame(lib, qapp):
+    """The header's square top corners used to poke out past the table's
+    rounded frame. The corner pixels must now be repainted in the table
+    surface colour — following the frame arc instead of the header rect."""
+    from PySide6.QtGui import QColor
+
+    from darspack.ui import theme
+    from darspack.ui.dialogs import ClassifyDialog
+    file_id = lib.conn.execute(
+        "SELECT id FROM files LIMIT 1").fetchone()["id"]
+    dlg = ClassifyDialog(None, lib, [file_id])
+    dlg.show()
+    qapp.processEvents()
+    image = dlg.grab().toImage()
+    top_left = dlg.table.pos()
+    corner = image.pixelColor(top_left.x() + 1, top_left.y() + 1)
+    assert corner == QColor(theme.PALETTE["surface"])
+    top_right_x = top_left.x() + dlg.table.width() - 2
+    assert image.pixelColor(top_right_x, top_left.y() + 1) == QColor(
+        theme.PALETTE["surface"])
+
+
+def test_classify_table_never_scrolls_horizontally(lib, qapp):
+    """The name column looked pushed against the right edge as if the
+    table were scrolled sideways. The columns are sized to fit (name
+    stretches), so the horizontal scrollbar is disabled outright."""
+    from PySide6.QtCore import Qt
+
+    from darspack.ui.dialogs import ClassifyDialog
+    file_id = lib.conn.execute(
+        "SELECT id FROM files LIMIT 1").fetchone()["id"]
+    dlg = ClassifyDialog(None, lib, [file_id])
+    assert dlg.table.horizontalScrollBarPolicy() == Qt.ScrollBarAlwaysOff
+
+
+def test_classify_cancel_import_trashes_the_batch(lib, qapp, monkeypatch):
+    """«لغو ورود فایل‌ها» undoes the import: the files move to the trash
+    (restorable), the catalog rows go, and the dialog reports the cancel
+    instead of a normal save — unlike «بعداً», which keeps the files."""
+    from PySide6.QtWidgets import QMessageBox
+
+    from darspack.core.search import search
+    from darspack.ui.dialogs import ClassifyDialog
+    ids = [r["id"] for r in lib.conn.execute("SELECT id FROM files")]
+    monkeypatch.setattr(QMessageBox, "question",
+                        staticmethod(lambda *a, **k: QMessageBox.Yes))
+    dlg = ClassifyDialog(None, lib, ids)
+    dlg._cancel_import()
+    assert dlg.import_cancelled is True
+    assert dlg.cancelled_count == len(ids)
+    assert search(lib.conn) == []                 # catalog rows gone
+    assert lib.list_trash()                       # …but restorable from trash
+
+
+def test_classify_cancel_import_declined_keeps_files(lib, qapp, monkeypatch):
+    """Answering No to the confirm dialog keeps every file imported."""
+    from PySide6.QtWidgets import QMessageBox
+
+    from darspack.core.search import unclassified_count
+    from darspack.ui.dialogs import ClassifyDialog
+    ids = [r["id"] for r in lib.conn.execute("SELECT id FROM files")]
+    monkeypatch.setattr(QMessageBox, "question",
+                        staticmethod(lambda *a, **k: QMessageBox.No))
+    dlg = ClassifyDialog(None, lib, ids)
+    dlg._cancel_import()
+    assert dlg.import_cancelled is False
+    assert unclassified_count(lib.conn) == len(ids)
