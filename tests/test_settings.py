@@ -665,3 +665,49 @@ def test_excepthook_without_app_never_creates_a_widget(qapp, monkeypatch):
         sys.excepthook(RuntimeError, RuntimeError("boom"), None)
     finally:
         sys.excepthook = old_hook
+
+
+def test_app_user_model_id_is_noop_off_windows(monkeypatch):
+    # The AppUserModelID call is win32-only; elsewhere run() must sail
+    # straight past it (no ctypes.windll access, no exception).
+    monkeypatch.setattr(sys, "platform", "linux")
+    app_module._set_app_user_model_id()
+
+
+@pytest.mark.skipif(sys.platform != "win32",
+                    reason="AppUserModelID is a Windows-only shell call")
+def test_app_user_model_id_calls_shell32_once(monkeypatch):
+    import ctypes
+
+    calls = []
+    monkeypatch.setattr(
+        ctypes.windll.shell32,
+        "SetCurrentProcessExplicitAppUserModelID",
+        lambda value: calls.append(value),
+        raising=False)
+    app_module._set_app_user_model_id()
+    assert calls == [app_module.APP_USER_MODEL_ID]
+
+
+def test_window_class_icon_is_noop_off_windows(monkeypatch):
+    monkeypatch.setattr(sys, "platform", "linux")
+    app_module._set_window_class_icon(12345)  # must not raise or call Win32
+
+
+@pytest.mark.skipif(sys.platform != "win32",
+                    reason="window-class icons are a Windows-only shell call")
+def test_window_class_icon_sets_big_and_small_from_ico(monkeypatch):
+    import ctypes
+
+    calls = []
+    user32 = ctypes.windll.user32
+    monkeypatch.setattr(user32, "LoadImageW", lambda *a: 777, raising=False)
+    monkeypatch.setattr(user32, "GetSystemMetrics", lambda i: 32,
+                        raising=False)
+    monkeypatch.setattr(
+        user32, "SetClassLongPtrW",
+        lambda hwnd, idx, hicon: calls.append((hwnd, idx, hicon)),
+        raising=False)
+    app_module._set_window_class_icon(4242)
+    # GCLP_HICON then GCLP_HICONSM, both with the loaded handle.
+    assert calls == [(4242, -14, 777), (4242, -34, 777)]
