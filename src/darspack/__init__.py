@@ -5,7 +5,7 @@ from pathlib import Path
 
 APP_NAME = "DarsPack"
 APP_NAME_FA = "درس‌پک"
-__version__ = "0.3.0"
+__version__ = "0.3.1"
 
 
 def asset_path(relative: str) -> Path:
