@@ -19,6 +19,7 @@ from .. import i18n
 from ..paths import default_library_path
 from . import theme
 from . import motion
+from .user_errors import atomic_write_text
 
 DEFAULT_LIBRARY = default_library_path()
 
@@ -240,8 +241,8 @@ def load_settings() -> tuple[dict, Path, bool]:
     settings.setdefault("detect_from_content", False)
     path = library / "settings.json"
     try:
-        path.write_text(json.dumps(settings, ensure_ascii=False, indent=2),
-                        encoding="utf-8")
+        atomic_write_text(
+            path, json.dumps(settings, ensure_ascii=False, indent=2))
     except OSError:
         pass  # read-only folder: keep running with in-memory settings
     return settings, path, damaged
@@ -275,7 +276,6 @@ def _install_excepthook() -> None:
     exception in the UI thread would close the app with no message.
     """
     import threading
-    import traceback
     from PySide6.QtCore import QObject, Signal
     from PySide6.QtWidgets import QMessageBox
 
@@ -310,8 +310,14 @@ def _install_excepthook() -> None:
             return
         showing = True
         try:
-            text = "".join(
-                traceback.format_exception(etype, value, tb))[-1500:]
+            # The dialog gets the localized sentence only; the full
+            # traceback still goes to the default hook (console/dev
+            # builds) and is never shown to the user.
+            try:
+                sys.__excepthook__(etype, value, tb)
+            except Exception:
+                pass
+            text = i18n.tr("err_unexpected")
             app = QApplication.instance()
             if app is not None and QThread.currentThread() != app.thread():
                 bridge.report.emit(text)
@@ -332,11 +338,8 @@ def _install_excepthook() -> None:
     def thread_hook(args):
         if args.exc_type is SystemExit:
             return
-        text = "".join(traceback.format_exception(
-            args.exc_type, args.exc_value, args.exc_traceback))[-1500:]
-        name = getattr(args.thread, "name", "?")
         try:
-            bridge.report.emit(f"[{name}]\n{text}")
+            bridge.report.emit(i18n.tr("err_unexpected"))
         except Exception:
             pass
         threading.__excepthook__(args)
@@ -372,6 +375,61 @@ def acquire_instance_lock(library: Path) -> QLockFile | None:
     """
     lock, _ = _try_acquire_instance_lock(library)
     return lock
+
+
+def release_instance_lock(app=None) -> None:
+    """Unlock the single-instance lock held by `app` (idempotent)."""
+    app = app or QApplication.instance()
+    lock = getattr(app, "_instance_lock", None) if app is not None else None
+    if lock is None:
+        return
+    try:
+        lock.unlock()
+    except Exception:
+        pass
+    try:
+        app._instance_lock = None
+    except Exception:
+        pass
+
+
+def spawn_detached() -> bool:
+    """Launch a fresh copy of the app as a detached process."""
+    from PySide6.QtCore import QProcess
+    # From source (`python -m darspack`), sys.argv[0] points directly at
+    # __main__.py whose relative imports fail unless invoked with -m.
+    launch_args = (sys.argv[1:] if getattr(sys, "frozen", False)
+                   else ["-m", "darspack", *sys.argv[1:]])
+    return bool(QProcess.startDetached(sys.executable, launch_args))
+
+
+def restart_application(spawn=None, release=None, quit_app=None) -> bool:
+    """Restart without racing the single-instance lock.
+
+    Order matters: the lock is released FIRST (a new process that
+    starts while the old one still holds it sees «already running»
+    and exits), then quit is requested, then the new process is
+    spawned. Each step is best-effort so a failure in one never
+    strands the user without a relaunch attempt. Steps are
+    injectable for tests.
+    """
+    app = QApplication.instance()
+    release = release or (lambda: release_instance_lock(app))
+    spawn = spawn or spawn_detached
+    if quit_app is None:
+        quit_app = (lambda: QApplication.quit()) if app is not None else (lambda: None)
+    try:
+        release()
+    except Exception:
+        pass
+    try:
+        quit_app()
+    except Exception:
+        pass
+    try:
+        return bool(spawn())
+    except Exception:
+        return False
 
 
 APP_USER_MODEL_ID = "ArianArvin.DarsPack"
@@ -459,6 +517,7 @@ def run() -> None:
                 i18n.tr("lock_open_failed").format(path=settings["library"]))
         return
     app._instance_lock = lock           # held until the app quits
+    app.aboutToQuit.connect(lambda: release_instance_lock(app))
     if damaged:
         # Plain warning, not a silent fallback: the user must know the
         # app did not open their usual library.
@@ -494,10 +553,11 @@ def run() -> None:
         # drive, a locked db) used to die with the raw Python traceback.
         # The library files are untouched — say so in Persian and exit
         # cleanly; the backup/restore guide is the recovery path.
+        from .user_errors import user_error_text
         QMessageBox.critical(
             None, APP_NAME,
             i18n.tr("library_open_failed_msg").format(
-                path=settings["library"], err=exc.__class__.__name__))
+                path=settings["library"], err=user_error_text(exc)))
         return
     # Explicitly stamp the icon on the main window itself (not only the
     # application): the taskbar reads the window icon for apps that have
