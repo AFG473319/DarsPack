@@ -409,7 +409,10 @@ def test_tools_list_marks_read_only_tools(mcp_server):
     by_name = {tool["name"]: tool for tool in resp["result"]["tools"]}
     assert by_name["darspack_search_files"]["annotations"] == {"readOnlyHint": True}
     assert by_name["darspack_get_stats"]["annotations"] == {"readOnlyHint": True}
-    assert "annotations" not in by_name["darspack_classify_file"]
+    assert by_name["darspack_classify_file"]["annotations"] == \
+        {"readOnlyHint": False, "destructiveHint": False}
+    assert by_name["darspack_verify_package"]["annotations"] == \
+        {"readOnlyHint": True}
 
 
 def test_selftest_report_is_side_effect_free(tmp_path):
