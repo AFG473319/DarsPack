@@ -115,10 +115,15 @@ def test_classify_save_clears_only_its_own_files_from_unclassified(lib, qapp):
     assert [r["original_name"] for r in remaining] == ["IMG_20260101.pdf"]
 
 
-def test_classify_later_writes_nothing(lib, qapp):
+def test_classify_later_writes_nothing(lib, qapp, monkeypatch):
     """«بعداً» is wired to reject: edits are discarded, the files stay
     unclassified and the «بدون درس» filter will find them again."""
+    from PySide6.QtWidgets import QMessageBox
+
     from darspack.ui.dialogs import ClassifyDialog
+    # dirty edits ask before discarding; the user confirms
+    monkeypatch.setattr(QMessageBox, "question",
+                        lambda *a, **k: QMessageBox.Yes)
     ids = [r["id"] for r in lib.conn.execute("SELECT id FROM files")]
     dlg = ClassifyDialog(None, lib, ids)
     dlg.rows[0][1].setCurrentText("فیزیک")    # user edits, then bails
