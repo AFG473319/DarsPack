@@ -401,6 +401,10 @@ def test_download_transfer_deadline_closes_short_body(tmp_path):
                 conn.request("GET",
                              f"/api/file/{result.file_id}?pin={share.pin}")
                 res = conn.getresponse()
+                # The deadline is already expired, so the exact-length
+                # body must arrive short — not as some other response.
+                assert res.status == 200
+                assert res.getheader("Content-Length") == "14"
                 with pytest.raises(http.client.IncompleteRead):
                     res.read()
             finally:
