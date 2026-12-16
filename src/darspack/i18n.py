@@ -415,6 +415,7 @@ STRINGS = {
         "kind_other": "سایر",
         "chapter_word": "فصل",
         "lesson_word": "درس",
+        "err_changed_elsewhere": "این اطلاعات از وقتی باز شد در جای دیگری تغییر کرده است؛ پنجره را ببندید و دوباره باز کنید.",
     },
     "en": {
         "app_title": "DarsPack",
@@ -818,6 +819,7 @@ STRINGS = {
         "kind_other": "Other",
         "chapter_word": "Chapter",
         "lesson_word": "Lesson",
+        "err_changed_elsewhere": "This info changed elsewhere since this window opened; close and reopen it.",
     },
 }
 
