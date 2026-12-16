@@ -391,8 +391,10 @@ def test_drop_pending_removes_only_first_match(tmp_path):
         assert len(removed) == 1 and removed[0]["mirrored"] is True
         remaining = load_pending(parent)
         assert len(remaining) == 1 and remaining[0]["mirrored"] is False
-        # Storage follows _feedback_dir (library root on this branch).
-        assert _feedback_dir(parent) == lib.root
+        # Storage is the per-user app-data folder, outside the library.
+        from darspack.feedback_config import feedback_storage_dir
+        assert _feedback_dir(parent) == feedback_storage_dir()
+        assert lib.root not in _feedback_dir(parent).parents
     finally:
         lib.close()
 
