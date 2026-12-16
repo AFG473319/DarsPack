@@ -488,7 +488,7 @@ def test_dark_palette_definitions_do_not_drift():
         "bg": "#14161b", "surface": "#1a1d24", "surface_2": "#22262f",
         "surface_3": "#2a2f39", "header": "#1e222a", "alt_row": "#171a20",
         "border": "#2e3440", "border_soft": "#242932", "text": "#e9e6df",
-        "muted": "#9aa0ab", "faint": "#6b7280", "primary": "#2d3f6e",
+        "muted": "#9aa0ab", "faint": "#808692", "primary": "#2d3f6e",
         "primary_hover": "#3a5290", "accent": "#e0a83c",
         "accent_hover": "#efb84f", "on_accent": "#1c1508",
         "accent_soft": "#3a2f18", "accent_text": "#f0c56a",

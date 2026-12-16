@@ -24,7 +24,10 @@ from pathlib import Path
 from . import db
 from . import detect as detect_mod
 from .hashing import sha256_file
-from .normalize import match_key
+from .library import _row_file_present, safe_member_path
+from .normalize import (MAX_NAME_LEN, MAX_SUBJECT_LEN, MAX_TAG_LEN,
+                        clean_int_value, match_key, sanitize_text,
+                        strip_controls)
 from .suggest import suggest
 from .schoolyear import current_school_year
 
@@ -40,6 +43,10 @@ class ImportResult:
     # {"subject": str, "tags": [str]} carried back from a package manifest.
     # The importer NEVER stores them itself — pre-fill only.
     prefill: dict | None = None
+    # Metadata fields this import filled into blanks on an existing
+    # duplicate row (chapter/lesson/school_year/kind), so callers that
+    # report applied metadata do not under-report them.
+    filled: list | None = None
 
 
 def _now() -> str:
@@ -69,21 +76,90 @@ def _write_tx(conn):
         raise
 
 
-def _duplicate_result(conn, sha, size, shown_name, prefill, src):
+def _fill_blank_metadata(conn, row, fill) -> list:
+    """Fill blank metadata fields on an existing row from package data.
+
+    Fill-blanks only: a non-blank stored value is never overwritten and
+    the original name never merges. Subject/tags are not in `fill` —
+    classification stays with the user.
+    """
+    filled = []
+    if not fill:
+        return filled
+    for field in ("chapter", "lesson", "school_year", "kind"):
+        value = fill.get(field)
+        if value is None:
+            continue
+        current = row[field]
+        if current is None or current == "":
+            conn.execute(
+                f"UPDATE files SET {field}=? WHERE id=?", (value, row["id"]))
+            filled.append(field)
+    return filled
+
+
+def _duplicate_result(conn, sha, size, shown_name, prefill, src,
+                      files_dir=None, fill=None):
     """The duplicate path, run inside the caller's short transaction:
-    record the skip (E5 stats) and report the twin by name (C4)."""
-    dup = conn.execute(
-        "SELECT id, original_name FROM files WHERE sha256=?", (sha,)
-    ).fetchone()
-    if not dup:
+    record the skip (E5 stats) and report the twin by name (C4).
+
+    Only a row whose file really is present in files/ counts as a
+    duplicate. A same-hash row whose file is missing must not block
+    healing — the caller proceeds and re-import restores that row.
+    """
+    rows = conn.execute(
+        """SELECT id, original_name, stored_name, size_bytes, chapter,
+                  lesson, school_year, kind
+             FROM files WHERE sha256=? ORDER BY id""", (sha,)
+    ).fetchall()
+    if not rows:
         return None
+    dup = None
+    for row in rows:
+        if files_dir is None or _row_file_present(files_dir, row):
+            dup = row
+            break
+    if dup is None:
+        return None             # every twin lost its file: heal, don't skip
+    filled = _fill_blank_metadata(conn, dup, fill)
     conn.execute(
         """INSERT INTO import_skips(ts, sha256, size_bytes, original_name)
            VALUES (?,?,?,?)""", (_now(), sha, size, shown_name))
     return ImportResult(
         "duplicate",
         f"«{shown_name}» تکرارِ «{dup['original_name']}» است",
-        path=src, existing_id=dup["id"], prefill=prefill)
+        path=src, existing_id=dup["id"], prefill=prefill, filled=filled)
+
+
+def _heal_missing_row(conn, files_dir, sha, shown_name, tmp, fill):
+    """Restore a missing file into its same-hash catalog row.
+
+    Returns the healed row id, or None when no missing row can take
+    the copy. The copy's hash is the row's hash, so this restores the
+    row's own content; a destination that is present with the right
+    size is left alone (that row was already a duplicate, handled by
+    the caller).
+    """
+    rows = conn.execute(
+        """SELECT id, stored_name, size_bytes, chapter, lesson,
+                  school_year, kind
+             FROM files WHERE sha256=? ORDER BY id""", (sha,)
+    ).fetchall()
+    for row in rows:
+        if _row_file_present(files_dir, row):
+            continue
+        try:
+            dest = safe_member_path(files_dir, row["stored_name"])
+        except ValueError:
+            continue
+        _fill_blank_metadata(conn, row, fill)
+        conn.execute(
+            "UPDATE files SET available=1, size_bytes=? WHERE id=?",
+            (tmp.stat().st_size, row["id"]))
+        db.log(conn, "heal", f"{shown_name} → {dest.name}")
+        os.replace(tmp, dest)     # last: a failure here rolls the row back
+        return row["id"]
+    return None
 
 
 def _clean_meta(meta: dict) -> dict:
@@ -96,20 +172,19 @@ def _clean_meta(meta: dict) -> dict:
     """
     clean: dict = {}
     for key in ("chapter", "lesson"):
-        value = meta.get(key)
-        if isinstance(value, bool) or value is None:
-            continue          # bools are ints in Python; never a chapter
-        try:
-            number = int(value)
-        except (TypeError, ValueError, OverflowError):
-            # OverflowError: json turns 1e400 into float("inf") and
-            # int(inf) raises it, like the font-size settings bug.
-            continue
-        if 0 <= number <= 40:             # school books have ≤ 40 فصل/درس
+        # Strict: bools/floats/junk are rejected, never truncated into
+        # a plausible chapter number (3.9 must not become 3).
+        number = clean_int_value(meta.get(key))
+        if number is not None:
             clean[key] = number
     year = meta.get("school_year")
-    if isinstance(year, str) and year.strip():
-        clean["school_year"] = year.strip()
+    if isinstance(year, str):
+        try:
+            cleaned_year = sanitize_text(year, 64, field="school_year").strip()
+        except ValueError:
+            cleaned_year = ""
+        if cleaned_year:
+            clean["school_year"] = cleaned_year
     tags = meta.get("tags")
     if isinstance(tags, (list, tuple)):
         clean["tags"] = list(tags)
@@ -124,8 +199,15 @@ def _build_prefill(meta: dict, clean: dict, detected: dict | None) -> dict | Non
     `confidence` / `source` let the dialog say where a value came from
     and how sure the detector was.
     """
-    subject = meta.get("subject")
-    tags = [str(t) for t in clean.get("tags", [])]
+    raw_subject = meta.get("subject")
+    subject = (strip_controls(raw_subject).strip()[:MAX_SUBJECT_LEN]
+               if isinstance(raw_subject, str) else None) or None
+    tags = []
+    for t in clean.get("tags", []):
+        if isinstance(t, str):
+            cleaned_tag = strip_controls(t).strip()
+            if cleaned_tag and len(cleaned_tag) <= MAX_TAG_LEN:
+                tags.append(cleaned_tag)
     # A detection that found nothing ("none") is not evidence: keep the
     # manifest-only prefill (or None) instead of an empty shell.
     found = detected if detected and detected.get("source") != "none" else None
@@ -161,6 +243,47 @@ def _confident_fields(detected: dict | None) -> dict:
             and scores.get(field, 0.0) >= STORE_CONFIDENCE}
 
 
+def _stored_suffix(shown_name: str, src: Path) -> str:
+    """Extension for the stored file, following the display name.
+
+    Web/MCP uploads arrive under random temp names; the catalogued
+    name's suffix is the real one. Only a short, plain suffix (letters,
+    digits, '_', '-') is kept — anything exotic falls back to the
+    source suffix, then to no suffix.
+    """
+    for candidate in (Path(shown_name).suffix, src.suffix):
+        if not candidate:
+            continue
+        tail = candidate[1:] if candidate.startswith(".") else ""
+        if (tail and len(candidate) <= 17
+                and all(ch.isalnum() or ch in "._-" for ch in tail)):
+            return candidate
+    return ""
+
+
+def _is_library_internal(lib, src: Path) -> bool:
+    """True when `src` resolves inside the library's own files/ store
+    or is the catalog database itself (incl. WAL/SHM sidecars)."""
+    try:
+        resolved = src.resolve()
+    except OSError:
+        return False
+    files_dir = getattr(lib, "files_dir", None)
+    if files_dir is not None:
+        try:
+            if resolved.is_relative_to(Path(files_dir).resolve()):
+                return True
+        except (OSError, ValueError):
+            pass
+    root = getattr(lib, "root", None)
+    if root is not None:
+        root_p = Path(root).resolve()
+        if resolved.parent == root_p and resolved.name in {
+                "catalog.db", "catalog.db-wal", "catalog.db-shm"}:
+            return True
+    return False
+
+
 def _subject_names(conn) -> list[str] | None:
     """The library's own subject vocabulary, or None for the defaults.
 
@@ -175,7 +298,8 @@ def _subject_names(conn) -> list[str] | None:
 def import_file(lib, src, meta: dict | None = None,
                 keep_duplicate: bool = False, progress=None,
                 display_name: str | None = None,
-                detect: bool = False) -> ImportResult:
+                detect: bool = False, subject_names=None,
+                cancel=None) -> ImportResult:
     """Import one file into the library. See the module docstring.
 
     display_name: what the file should be called in the catalog. It
@@ -203,6 +327,13 @@ def import_file(lib, src, meta: dict | None = None,
         return ImportResult("error", f"{src.name}: {exc.__class__.__name__}", path=src)
     if not is_file:
         return ImportResult("error", f"فایل پیدا نشد: {src}")
+    if _is_library_internal(lib, src):
+        # The library folder itself is never import material: its
+        # catalog, trash and stored files would poison the catalog.
+        return ImportResult(
+            "error",
+            f"«{src.name}» داخل پوشه‌ی کتابخانه است و وارد نمی‌شود",
+            path=src)
     conn = lib.conn
     try:
         # the ONLY stat: hashing reuses it — but the file can vanish or
@@ -215,17 +346,36 @@ def import_file(lib, src, meta: dict | None = None,
         return ImportResult("error", f"{src.name}: {exc.__class__.__name__}",
                             path=src)
 
-    shown_name = display_name or src.name
+    raw_shown = display_name or src.name
+    try:
+        shown_name = sanitize_text(
+            raw_shown, MAX_NAME_LEN, field="file name").strip()
+    except ValueError:
+        return ImportResult(
+            "error", "نام فایل بیش از حد طولانی است", path=src)
+    if not shown_name:
+        shown_name = sanitize_text(
+            src.name, MAX_NAME_LEN, field="file name").strip() or "file"
     # Same vocabulary as detect() below, so the two paths agree on what a
     # subject is (the subject itself is still never stored here).
-    suggestion = suggest(Path(shown_name).stem, subjects=_subject_names(conn))
+    subjects_vocab = (subject_names if subject_names is not None
+                      else _subject_names(conn))
+    suggestion = suggest(Path(shown_name).stem, subjects=subjects_vocab)
     meta = meta if isinstance(meta, dict) else {}
     clean = _clean_meta(meta)
     # Resolve any incoming kind through the canonical CHECK list so an
     # external package manifest with an unknown kind cannot trigger
     # sqlite3.IntegrityError.
     raw_kind = meta.get("kind")
-    kind = db.resolve_kind(raw_kind) or suggestion["kind"]
+    meta_kind = db.resolve_kind(raw_kind)
+    kind = meta_kind or suggestion["kind"]
+    # Package metadata for an already-present twin: blanks on the
+    # existing row are filled from the manifest (never overwritten,
+    # names never merge, subject/tags stay pre-fill only).
+    fill_meta = {field: clean[field] for field in
+                 ("chapter", "lesson", "school_year") if field in clean}
+    if meta_kind:
+        fill_meta["kind"] = meta_kind
     # The SUBJECT is deliberately NOT auto-applied: categorizing is the
     # app's main job and belongs to the user. Suggestions only pre-fill
     # the classification dialog; until then the file counts as
@@ -244,7 +394,8 @@ def import_file(lib, src, meta: dict | None = None,
         # — this only avoids wasted copies.
         with _write_tx(conn):
             dup_result = _duplicate_result(
-                conn, sha, size, shown_name, prefill, src)
+                conn, sha, size, shown_name, prefill, src,
+                files_dir=lib.files_dir, fill=fill_meta)
             if dup_result is not None:
                 return dup_result
 
@@ -256,7 +407,7 @@ def import_file(lib, src, meta: dict | None = None,
         try:
             detected = detect_mod.detect(
                 detect_mod.sample_text(src), Path(shown_name).stem,
-                subjects=_subject_names(conn))
+                subjects=subjects_vocab)
         except Exception:
             detected = None
         else:
@@ -271,57 +422,99 @@ def import_file(lib, src, meta: dict | None = None,
                 elif field not in clean:
                     clean[field] = value
 
+    if cancel is not None:
+        try:
+            cancelled = bool(cancel())
+        except Exception:
+            cancelled = False
+        if cancelled:
+            return ImportResult("error", f"{shown_name}: لغو شد", path=src)
+
     # Copy outside any transaction. The name is random — the file id
     # only exists after the INSERT — and a crash leaves a tmp_* file
     # the next library open sweeps, exactly as before.
-    tmp = lib.files_dir / f"tmp_{uuid.uuid4().hex}{src.suffix}"
+    suffix = _stored_suffix(shown_name, src)
+    tmp = lib.files_dir / f"tmp_{uuid.uuid4().hex}{suffix}"
     try:
         shutil.copy2(src, tmp)
+        # copy2 preserves the SOURCE's timestamps, which would defeat
+        # the sweep's in-flight freshness guard (an old source file
+        # would make its fresh copy look stale and sweepable mid-import).
+        # Stamp the copy with its completion time, and flush it to disk
+        # before the atomic rename that publishes it.
+        try:
+            fd = os.open(tmp, os.O_RDONLY)
+            try:
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+        except OSError:
+            pass            # durability is best-effort here; the copy is complete
+        try:
+            os.utime(tmp, None)
+        except OSError:
+            pass
     except OSError as exc:
         # Disk filled mid-copy, the source vanished between hashing and
         # copying, antivirus locked it — a batch caller converts this to
         # an error row itself, but the direct callers (web upload, MCP)
-        # must not see a raw OSError either.
+        # must not see a raw OSError either. Remove the partial copy so
+        # a failed import never leaves a tmp_* behind.
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
         return ImportResult("error", f"{shown_name}: {exc.__class__.__name__}",
                             path=src)
+    healed = False
     try:
         with _write_tx(conn):
             # Authoritative re-check (M2): another importer may have
             # landed the same content while we were copying.
             if not keep_duplicate:
                 dup_result = _duplicate_result(
-                    conn, sha, size, shown_name, prefill, src)
+                    conn, sha, size, shown_name, prefill, src,
+                    files_dir=lib.files_dir, fill=fill_meta)
                 if dup_result is not None:
                     return dup_result
+                # No present twin — but a same-hash row may have lost
+                # its file. Re-importing then heals that row (restores
+                # the file in place) instead of reporting a duplicate
+                # that could never be opened.
+                healed_id = _heal_missing_row(
+                    conn, lib.files_dir, sha, shown_name, tmp, fill_meta)
+                if healed_id is not None:
+                    file_id = healed_id
+                    healed = True
+            if not healed:
+                cur = conn.execute(
+                    """INSERT INTO files(stored_name, original_name, name_norm,
+                       size_bytes, sha256, imported_at, subject_id, chapter,
+                       lesson, school_year, kind)
+                       VALUES ('', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    (shown_name, match_key(shown_name), size, sha, _now(),
+                     subject_id,
+                     clean.get("chapter", suggestion["chapter"]),
+                     clean.get("lesson", suggestion["lesson"]),
+                     clean.get("school_year", current_school_year()),
+                     kind))
+                file_id = cur.lastrowid
 
-            cur = conn.execute(
-                """INSERT INTO files(stored_name, original_name, name_norm,
-                   size_bytes, sha256, imported_at, subject_id, chapter,
-                   lesson, school_year, kind)
-                   VALUES ('', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                (shown_name, match_key(shown_name), size, sha, _now(),
-                 subject_id,
-                 clean.get("chapter", suggestion["chapter"]),
-                 clean.get("lesson", suggestion["lesson"]),
-                 clean.get("school_year", current_school_year()),
-                 kind))
-            file_id = cur.lastrowid
-
-            # Restored trash files keep their historic stored_name, so a
-            # newly assigned rowid could collide with an existing filename
-            # in files/. Never overwrite an occupied stored_name.
-            stem = f"{file_id:06d}"
-            final = lib.files_dir / f"{stem}{src.suffix}"
-            n = 0
-            while final.exists() or conn.execute(
-                "SELECT 1 FROM files WHERE stored_name=?", (final.name,)
-            ).fetchone():
-                n += 1
-                final = lib.files_dir / f"{stem}~{n}{src.suffix}"
-            os.replace(tmp, final)  # atomic rename on the same volume
-            conn.execute("UPDATE files SET stored_name=? WHERE id=?",
-                         (final.name, file_id))
-            db.log(conn, "import", f"{shown_name} → {final.name}")
+                # Restored trash files keep their historic stored_name, so a
+                # newly assigned rowid could collide with an existing filename
+                # in files/. Never overwrite an occupied stored_name.
+                stem = f"{file_id:06d}"
+                final = lib.files_dir / f"{stem}{suffix}"
+                n = 0
+                while final.exists() or conn.execute(
+                    "SELECT 1 FROM files WHERE stored_name=?", (final.name,)
+                ).fetchone():
+                    n += 1
+                    final = lib.files_dir / f"{stem}~{n}{suffix}"
+                os.replace(tmp, final)  # atomic rename on the same volume
+                conn.execute("UPDATE files SET stored_name=? WHERE id=?",
+                             (final.name, file_id))
+                db.log(conn, "import", f"{shown_name} → {final.name}")
     finally:
         try:
             tmp.unlink(missing_ok=True)
@@ -330,16 +523,64 @@ def import_file(lib, src, meta: dict | None = None,
             # moment. Swallow it — the next open's sweep removes strays —
             # and never mask the clean result this finally belongs to.
             pass
+    if healed:
+        return ImportResult(
+            "imported",
+            f"«{shown_name}» دوباره وارد شد (فایلِ گم‌شده بازیابی شد)",
+            path=src, file_id=file_id, prefill=prefill)
     return ImportResult("imported", f"«{shown_name}» وارد شد",
                         path=src, file_id=file_id, prefill=prefill)
 
 
-def _walk_dir_files(folder: Path) -> list[Path]:
-    """Collect regular files inside `folder`, skipping unreadable folders."""
+def _walk_dir_files(folder: Path, lib=None) -> list[Path]:
+    """Collect regular files inside `folder`, skipping unreadable folders.
+
+    When `lib` is given, the library's own internals are excluded from
+    the walk: its files/ store (with .trash/.trash_meta inside it) is
+    pruned outright, and the catalog database plus its WAL/SHM sidecars
+    under the library root are skipped — importing the library folder
+    itself must never ingest the catalog as content.
+    """
+    lib_files = None
+    lib_root = None
+    if lib is not None:
+        try:
+            lib_files = Path(lib.files_dir).resolve()
+            lib_root = Path(lib.root).resolve()
+        except (OSError, AttributeError, TypeError, ValueError):
+            lib_files = lib_root = None
     found: list[Path] = []
-    for root, _dirs, names in os.walk(folder, onerror=lambda _exc: None):
+    for root, dirs, names in os.walk(folder, onerror=lambda _exc: None):
         root_p = Path(root)
+        if lib_files is not None:
+            try:
+                resolved_root = root_p.resolve()
+            except OSError:
+                resolved_root = None
+            if resolved_root is not None and (
+                    resolved_root == lib_files
+                    or resolved_root.is_relative_to(lib_files)):
+                dirs[:] = []
+                continue
+            kept_dirs = []
+            for dirname in dirs:
+                try:
+                    resolved_dir = (root_p / dirname).resolve()
+                except OSError:
+                    resolved_dir = None
+                if resolved_dir is not None and resolved_dir == lib_files:
+                    continue
+                kept_dirs.append(dirname)
+            dirs[:] = kept_dirs
+        else:
+            resolved_root = None
         for name in names:
+            if (lib_root is not None and resolved_root is not None
+                    and (resolved_root == lib_root
+                         or resolved_root.is_relative_to(lib_root))
+                    and name in {"catalog.db", "catalog.db-wal",
+                                 "catalog.db-shm"}):
+                continue
             candidate = root_p / name
             try:
                 if candidate.is_file():
@@ -350,8 +591,12 @@ def _walk_dir_files(folder: Path) -> list[Path]:
     return found
 
 
-def iter_files(paths):
-    """Expand a mix of files and folders into individual files (sorted)."""
+def iter_files(paths, lib=None):
+    """Expand a mix of files and folders into individual files (sorted).
+
+    `lib` (optional) makes folder walks skip the library's internals;
+    import_paths passes it, other callers keep the plain walk.
+    """
     for raw in paths:
         if raw is None:
             continue
@@ -367,23 +612,38 @@ def iter_files(paths):
             yield p
             continue
         if is_dir:
-            yield from _walk_dir_files(p)
+            yield from _walk_dir_files(p, lib=lib)
         else:
             yield p
 
 
 def import_paths(lib, paths, keep_duplicates=False, progress=None,
-                 detect: bool = False) -> list[ImportResult]:
+                 detect: bool = False, cancel=None) -> list[ImportResult]:
     """Import many files/folders; one ImportResult per file.
 
     A file that raises (locked by another program, unreadable) becomes
     an 'error' result — one bad file must not abort the whole batch.
+    `cancel`, when given, is called before each file; a truthy return
+    stops the batch with the results collected so far. The subject
+    vocabulary is queried once for the whole batch, not per file.
     """
+    try:
+        subjects_vocab = _subject_names(lib.conn)
+    except Exception:
+        subjects_vocab = None
     results: list[ImportResult] = []
-    for p in iter_files(paths):
+    for p in iter_files(paths, lib=lib):
+        if cancel is not None:
+            try:
+                cancelled = bool(cancel())
+            except Exception:
+                cancelled = False
+            if cancelled:
+                break
         try:
-            results.append(import_file(lib, p, keep_duplicate=keep_duplicates,
-                                       progress=progress, detect=detect))
+            results.append(import_file(
+                lib, p, keep_duplicate=keep_duplicates, progress=progress,
+                detect=detect, subject_names=subjects_vocab))
         except Exception as exc:   # report and keep going — never crash the batch
             results.append(ImportResult(
                 "error", f"{p.name}: {exc.__class__.__name__}", path=p))

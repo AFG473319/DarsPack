@@ -27,6 +27,7 @@ exit /b 1
 
 :have_iscc
 
+if exist dist\DarsPack-Setup.exe del /q dist\DarsPack-Setup.exe
 "%ISCC%" /Q installer\DarsPack.iss || exit /b 1
 echo.
 echo Build output: dist\DarsPack-Setup.exe

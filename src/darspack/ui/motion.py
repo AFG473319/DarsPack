@@ -30,14 +30,42 @@ DURATION_SLOW = 220
 _MAX_HEIGHT = 16777215  # QWIDGETSIZE_MAX
 
 
+def _win32_reduced_motion() -> bool:
+    """True when Windows client-area animation is turned off.
+
+    SystemParametersInfoW with SPI_GETCLIENTAREAANIMATION (0x1042)
+    reports whether animation effects are enabled in the OS settings;
+    a user who switched them off gets no fades/slides from this app
+    either. Best-effort: any failure means "no preference known".
+    """
+    import sys
+    if sys.platform != "win32":
+        return False
+    try:
+        import ctypes
+        enabled = ctypes.c_bool(False)
+        ok = ctypes.windll.user32.SystemParametersInfoW(
+            0x1042, 0, ctypes.byref(enabled), 0)
+        return bool(ok and not enabled.value)
+    except Exception:
+        return False
+
+
+def reduced_motion() -> bool:
+    """The user's motion preference: env override or the OS setting."""
+    if os.environ.get("DARSPACK_NO_MOTION"):
+        return True
+    return _win32_reduced_motion()
+
+
 def animations_enabled() -> bool:
     """Whether motion should run in this process.
 
     Offscreen/minimal Qt platforms have no frames to show (tests, the
-    screenshot harness), and DARSPACK_NO_MOTION is the explicit escape
-    hatch for a user who prefers no motion.
+    screenshot harness), and DARSPACK_NO_MOTION / the OS animation
+    setting are the user's own no-motion preference.
     """
-    if os.environ.get("DARSPACK_NO_MOTION"):
+    if reduced_motion():
         return False
     app = QApplication.instance()
     if app is None:
@@ -61,20 +89,47 @@ def animate(widget: QWidget, prop: bytes, start, end,
     anim.setEndValue(end)
     anim.setEasingCurve(easing)
     if on_finished is not None:
-        anim.finished.connect(on_finished)
+        fired = []
+
+        def _once() -> None:
+            if fired:
+                return
+            fired.append(True)
+            on_finished()
+
+        anim.finished.connect(_once)
+        # Safety net: an animation that is stopped/deleted without a
+        # finished signal (widget torn down mid-fade) must not strand
+        # its widget half-faded — the callback still runs, once.
+        from PySide6.QtCore import QTimer
+        QTimer.singleShot(duration + 100, _once)
     anim.start(QAbstractAnimation.DeletionPolicy.DeleteWhenStopped)
     return anim
 
 
+def _restore_window_opacity(widget: QWidget) -> None:
+    try:
+        widget.setWindowOpacity(1.0)
+    except RuntimeError:
+        pass        # widget already destroyed; nothing to restore
+
+
 def fade_in(widget: QWidget, duration: int = DURATION) -> None:
-    """Fade a top-level popup/window in from transparent."""
+    """Fade a top-level popup/window in from transparent.
+
+    The settled state (opacity 1.0) is restored by the animation's
+    finish callback — and by animate()'s fallback timer if the
+    animation never reports finished — so a window can never be
+    stranded invisible.
+    """
     if not animations_enabled():
         widget.setWindowOpacity(1.0)
         return
     widget.setWindowOpacity(0.0)
-    anim = animate(widget, b"windowOpacity", 0.0, 1.0, duration)
+    anim = animate(widget, b"windowOpacity", 0.0, 1.0, duration,
+                   on_finished=lambda: _restore_window_opacity(widget))
     if anim is None:
-        widget.setWindowOpacity(1.0)
+        _restore_window_opacity(widget)
 
 
 def reveal_height(widget: QWidget, duration: int = DURATION) -> None:
@@ -128,8 +183,13 @@ def fade_widget(widget: QWidget, visible: bool,
     start, end = effect.opacity(), (1.0 if visible else 0.0)
 
     def _finish() -> None:
-        if not visible:
-            widget.setVisible(False)
+        try:
+            if visible:
+                effect.setOpacity(1.0)
+            if not visible:
+                widget.setVisible(False)
+        except RuntimeError:
+            return          # widget already destroyed
         # The effect is the animation's parent: drop it on the next turn
         # of the event loop, never inside its own finished signal.
         QTimer.singleShot(0, lambda: widget.setGraphicsEffect(None))

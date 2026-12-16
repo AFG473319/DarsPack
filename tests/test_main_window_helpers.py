@@ -813,7 +813,7 @@ def test_import_finished_clears_progress_status(window, monkeypatch):
     monkeypatch.setattr(mw_module.QMessageBox, "information",
                         lambda *args, **kwargs: None)
     window._import_progress(1, 1, "foo.pdf")
-    assert tr("import_running").format(1, 1, "foo.pdf") in (
+    assert tr("import_running").format(i18n.num(1), i18n.num(1), "foo.pdf") in (
         window.statusBar().currentMessage())
 
     window._import_finished(1, 0, 0, [], [])

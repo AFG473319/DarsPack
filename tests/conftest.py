@@ -67,12 +67,70 @@ def qapp():
 
 
 @pytest.fixture(autouse=True)
+def _no_modal_message_boxes(monkeypatch):
+    """A real QMessageBox modal blocks forever under the offscreen
+    platform — there is no user to click it, so any code path that
+    reaches one hangs the whole suite until the CI job times out.
+    Stub the static helpers (and instance exec) to answer at once;
+    tests that care about a specific answer monkeypatch their own,
+    which replaces these stubs for that test."""
+    from PySide6.QtWidgets import QMessageBox
+    monkeypatch.setattr(QMessageBox, "question",
+                        staticmethod(lambda *a, **k: QMessageBox.Yes))
+    for name in ("information", "warning", "critical", "about"):
+        monkeypatch.setattr(QMessageBox, name,
+                            staticmethod(lambda *a, **k: QMessageBox.Ok))
+    monkeypatch.setattr(QMessageBox, "exec",
+                        lambda self, *a, **k: QMessageBox.Ok)
+
+
+@pytest.fixture(autouse=True)
+def _destroy_top_level_widgets(_no_modal_message_boxes):
+    """Destroy every top-level widget a test created, right after it.
+
+    Leaked windows/dialogs stay alive for the whole session: each
+    MainWindow leaves an event filter on the application and every
+    widget is re-polished by each apply_theme/setStyleSheet call, so
+    the suite slows quadratically and eventually blows the CI job
+    timeout. Closing also stops share servers and background workers
+    a bare library close never did. Depends on the message-box stub
+    so a dirty dialog's discard confirmation cannot block teardown.
+    """
+    from PySide6.QtWidgets import QApplication
+    app = QApplication.instance()
+    # Widgets that already exist belong to wider-scoped fixtures
+    # (e.g. a module-scoped driver window) — only destroy the ones
+    # this test itself created.
+    before = {id(w) for w in app.topLevelWidgets()} if app else set()
+    yield
+    from PySide6.QtCore import QEvent
+    app = QApplication.instance()
+    if app is None:
+        return
+    for widget in list(app.topLevelWidgets()):
+        if id(widget) in before:
+            continue
+        try:
+            widget.close()
+        except Exception:
+            pass
+        widget.deleteLater()
+    app.sendPostedEvents(None, QEvent.DeferredDelete)
+    app.processEvents()
+
+
+@pytest.fixture(autouse=True)
 def _isolated_default_library(tmp_path, monkeypatch):
     """Keep every test away from the user's real default library: the
     settings dialog also writes the bootstrap settings.json there."""
     from darspack.ui import app as app_module
     monkeypatch.setattr(app_module, "DEFAULT_LIBRARY",
                         tmp_path / "default-lib")
+    # The feedback queue/draft live in the per-user app-data folder;
+    # point both platform env vars at tmp so tests never read or
+    # write the real one (or each other's entries).
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "LocalAppData"))
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "xdg-data"))
 
 
 @pytest.fixture()

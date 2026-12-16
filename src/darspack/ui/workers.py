@@ -20,11 +20,18 @@ that never comes (the "stuck on importing" bug, 2026-10-24).
 from __future__ import annotations
 
 import shutil
+import tempfile
 import traceback
+import zipfile
 from datetime import datetime
 from pathlib import Path
 
 from PySide6.QtCore import QObject, QThread, Signal, Slot
+
+from .user_errors import (
+    NotEnoughSpaceError, check_package_space, not_enough_space_text,
+    strip_package_prefix, user_error_text,
+)
 
 from .. import __version__          # for the FeedbackPoster User-Agent
 from ..core.dedup import duplicate_groups, rename_hints, version_conflicts
@@ -139,7 +146,7 @@ class ImportWorker(QObject):
                                          detect=self.detect)
                 except Exception as exc:      # one bad file ≠ a dead batch
                     errors += 1
-                    messages.append(f"{path.name}: {exc.__class__.__name__}")
+                    messages.append(f"{path.name}: {user_error_text(exc)}")
                     continue
                 if result.status == "imported":
                     imported += 1
@@ -153,7 +160,7 @@ class ImportWorker(QObject):
                     messages.append(result.message_fa)
         except Exception as exc:              # catastrophic — still report
             errors += 1
-            messages.append(f"خطای غیرمنتظره: {exc.__class__.__name__}")
+            messages.append(user_error_text(exc))
             self._write_error_log()
         finally:
             if lib is not None:
@@ -251,7 +258,7 @@ class PackageWorker(QObject):
             self.done.emit({"cancelled": True})
         except Exception as exc:
             self._discard_partial()
-            self.done.emit({"error": f"{exc.__class__.__name__}: {exc}"})
+            self.done.emit({"error": user_error_text(exc)})
         finally:
             if lib is not None:
                 try:
@@ -290,8 +297,11 @@ class StatsWorker(QObject):
             lib = Library.for_background(self.library_root)
             if not self._cancelled:
                 stats = library_stats(lib.conn)
-        except Exception:
-            stats = None                      # cancelled or failed: no dialog
+        except Exception as exc:
+            if not self._cancelled:
+                # A failure is not a cancellation: the UI shows the
+                # localized error instead of silently closing.
+                stats = {"error": user_error_text(exc)}
         finally:
             if lib is not None:
                 try:
@@ -332,8 +342,9 @@ class DuplicatesWorker(QObject):
                     "conflicts": version_conflicts(lib.conn),
                     "renames": rename_hints(lib.conn),
                 }
-        except Exception:
-            report = None                     # cancelled or failed: no dialog
+        except Exception as exc:
+            if not self._cancelled:
+                report = {"error": user_error_text(exc)}
         finally:
             if lib is not None:
                 try:
@@ -384,3 +395,192 @@ class FeedbackPoster(QObject):
         except Exception:
             ok = False
         self.done.emit(ok)
+
+
+class PackageExtractWorker(QObject):
+    """Extract a درس‌پک ZIP off the UI thread, with a space check first.
+
+    `done` carries {"tmp": str, "metas": {...}} on success (ownership
+    of the temp folder passes to the caller/import worker),
+    {"cancelled": True}, or {"error": localized text}. The total
+    uncompressed size is compared with the free disk space BEFORE any
+    member is written, and members that would land outside the temp
+    folder are refused. Extracted files lose their ``NNN - `` package
+    numbering (metas keys are remapped to match).
+    """
+
+    progress = Signal(int, int, str)   # done, total, current name
+    done = Signal(object)
+
+    def __init__(self, zip_path, metas=None):
+        super().__init__()
+        self.zip_path = str(zip_path)
+        self.metas = dict(metas or {})
+        self._cancelled = False
+
+    def cancel(self) -> None:
+        self._cancelled = True
+
+    @Slot()
+    def run(self) -> None:
+        tmp = None
+        try:
+            tmp = tempfile.mkdtemp(prefix="darspack-pkg-")
+            try:
+                check_package_space(self.zip_path, tmp)
+            except NotEnoughSpaceError as exc:
+                shutil.rmtree(tmp, ignore_errors=True)
+                self.done.emit({"error": not_enough_space_text(exc)})
+                return
+            root = Path(tmp).resolve()
+            with zipfile.ZipFile(self.zip_path) as zf:
+                members = zf.infolist()
+                for i, info in enumerate(members, start=1):
+                    if self._cancelled:
+                        shutil.rmtree(tmp, ignore_errors=True)
+                        self.done.emit({"cancelled": True})
+                        return
+                    dest = (root / info.filename).resolve()
+                    if not dest.is_relative_to(root):
+                        raise zipfile.BadZipFile(info.filename)
+                    self.progress.emit(i, len(members), info.filename)
+                    zf.extract(info, tmp)
+            metas = self._strip_numbering(Path(tmp))
+            self.done.emit({"tmp": tmp, "metas": metas})
+        except Exception as exc:
+            if tmp is not None:
+                shutil.rmtree(tmp, ignore_errors=True)
+            self.done.emit({"error": user_error_text(exc)})
+
+    def _strip_numbering(self, tmp: Path) -> dict:
+        """Rename extracted files without their ``NNN - `` prefix and
+        remap the manifest meta keys to the new relative paths."""
+        files_dir = tmp / "files"
+        remapped: dict = {}
+        if not files_dir.is_dir():
+            return dict(self.metas)
+        # Deepest paths first so renamed parents cannot stale children.
+        paths = sorted(files_dir.rglob("*"), key=lambda p: len(str(p)),
+                       reverse=True)
+        rename_map: dict[Path, Path] = {}
+        for path in paths:
+            if not path.is_file():
+                continue
+            clean = strip_package_prefix(path.name)
+            if clean == path.name:
+                continue
+            target = path.with_name(clean)
+            if target.exists():
+                continue          # collision: keep the numbered name
+            try:
+                path.rename(target)
+            except OSError:
+                continue
+            rename_map[path] = target
+        for key, meta in self.metas.items():
+            old = files_dir / key
+            new_path = rename_map.get(old, old)
+            try:
+                new_key = str(new_path.relative_to(files_dir))
+            except ValueError:
+                new_key = key
+            remapped[new_key] = meta
+        return remapped
+
+
+class BackupWorker(QObject):
+    """Write the full-library backup ZIP off the UI thread.
+
+    `done` carries {"info": {...}} on success, {"cancelled": True}
+    (checked between progress callbacks), or {"error": localized}.
+    """
+
+    progress = Signal(int, int, str)
+    done = Signal(object)
+
+    def __init__(self, library_root, out_path):
+        super().__init__()
+        self.library_root = str(library_root)
+        self.out_path = str(out_path)
+        self._cancelled = False
+
+    def cancel(self) -> None:
+        self._cancelled = True
+
+    def _progress(self, done: int, total: int) -> None:
+        if self._cancelled:
+            raise _PackageCancelled()
+        self.progress.emit(done, total, "")
+
+    @Slot()
+    def run(self) -> None:
+        from ..core.backup import backup_library
+
+        lib = None
+        try:
+            lib = Library.for_background(self.library_root)
+            info = backup_library(lib, self.out_path,
+                                  progress=self._progress)
+            self.done.emit({"info": info})
+        except _PackageCancelled:
+            self.done.emit({"cancelled": True})
+        except Exception as exc:
+            self.done.emit({"error": user_error_text(exc)})
+        finally:
+            if lib is not None:
+                try:
+                    lib.close()
+                except Exception:
+                    pass
+
+
+class SearchWorker(QObject):
+    """Run the catalog search off the UI thread for refresh().
+
+    `done` carries (rows, total, generation): rows as plain dicts
+    (safe to read after the worker connection closes) and the full
+    filtered total from search_total, so the status bar can say when
+    the displayed list hit its cap. The generation echoes the
+    caller's snapshot counter so stale results can be dropped.
+    """
+
+    done = Signal(object, int, int)    # rows, total, generation
+
+    def __init__(self, library_root, generation: int, query: str = "",
+                 subject_id=None, kind=None, school_year=None,
+                 unclassified_only: bool = False, limit: int = 2000):
+        super().__init__()
+        self.library_root = str(library_root)
+        self.generation = generation
+        self.query = query
+        self.subject_id = subject_id
+        self.kind = kind
+        self.school_year = school_year
+        self.unclassified_only = unclassified_only
+        self.limit = limit
+
+    @Slot()
+    def run(self) -> None:
+        from ..core.search import search, search_total
+
+        lib = None
+        rows: list = []
+        total = 0
+        try:
+            lib = Library.for_background(self.library_root)
+            kwargs = dict(
+                subject_id=self.subject_id, kind=self.kind,
+                school_year=self.school_year,
+                unclassified_only=self.unclassified_only)
+            total = search_total(lib.conn, self.query, **kwargs)
+            rows = [dict(r) for r in search(
+                lib.conn, self.query, limit=self.limit, **kwargs)]
+        except Exception:
+            rows, total = [], 0
+        finally:
+            if lib is not None:
+                try:
+                    lib.close()
+                except Exception:
+                    pass
+            self.done.emit(rows, total, self.generation)

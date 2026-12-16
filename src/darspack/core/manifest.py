@@ -11,6 +11,13 @@ A package is a plain ZIP with three parts:
 verify_package() re-hashes every member and reports exactly what is
 missing or changed. It never repairs anything — the recipient decides
 what to do.
+
+Importing a package must not trust an earlier verify verdict: the ZIP
+may have changed since it was checked. import_package() therefore
+re-verifies the archive, stages its members, re-hashes the staged
+copies against the manifest, and only then hands files to the importer.
+Any mismatch aborts the whole import before anything reaches the
+library, and the staged copies are discarded.
 """
 from __future__ import annotations
 
@@ -20,6 +27,8 @@ import html
 import json
 import os
 import re
+import shutil
+import sqlite3
 import tempfile
 import zipfile
 import zlib
@@ -36,34 +45,119 @@ KNOWN_EXTRA_MEMBERS = {"catalog.db", "RESTORE-راهنما.txt"}
 
 _UNSAFE_CHARS = re.compile(r'[\\/:*?"<>|\r\n]+')
 
+# Windows reserved device names, matched on the part before the first
+# dot (CON, con.txt and CON .log are all the same device to Windows).
+_RESERVED_NAMES = (
+    {"CON", "PRN", "AUX", "NUL"}
+    | {f"COM{i}" for i in range(1, 10)}
+    | {f"LPT{i}" for i in range(1, 10)}
+)
+# Characters Windows forbids in a file name. The colon entry also covers
+# drive separators and NTFS alternate data streams (file.txt:stream).
+_WINDOWS_ILLEGAL = set('<>:"|?*')
+_DRIVE_PREFIX = re.compile(r"^[A-Za-z]:")
+
 
 def safe_name(name: str) -> str:
     """Turn a filename into a safe ZIP member name (Persian kept)."""
     return _UNSAFE_CHARS.sub("_", name).strip() or "file"
 
 
+def normalize_member_path(path) -> str:
+    """Posix form of a ZIP member path: forward slashes everywhere.
+
+    ZIP member names are defined with '/' separators, but a package
+    built by hand on Windows may carry '\\' instead. Both the manifest
+    side and the extracted-file side are normalized through here before
+    they are compared, so a nested member's metadata cannot be lost to
+    a separator mismatch.
+    """
+    if not isinstance(path, str):
+        return ""
+    return path.replace("\\", "/")
+
+
+def member_path_problem(path) -> str | None:
+    """Why `path` cannot be extracted/created on Windows, or None.
+
+    Rejects absolute, drive and UNC paths, '..' traversal, backslash
+    separators, control and Windows-illegal characters (including the
+    ADS colon), reserved device names, and components ending in a dot
+    or a space (which Windows silently strips, breaking the round
+    trip to the manifest's own spelling).
+    """
+    if not isinstance(path, str) or not path:
+        return "مسیر خالی است"
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in path):
+        return "نویسه‌ی کنترلی دارد"
+    if "\\" in path:
+        return "جداکننده‌ی بک‌اسلش دارد"
+    if path.startswith("/"):
+        return "مسیر مطلق است"
+    if _DRIVE_PREFIX.match(path):
+        return "مسیر درایو دارد"
+    if _WINDOWS_ILLEGAL & set(path):
+        return "نویسه‌ی نامعتبر در نام فایل دارد"
+    for part in path.split("/"):
+        if part in ("", ".", ".."):
+            return "بخش خالی یا نقطه‌ای در مسیر دارد"
+        if part.endswith(".") or part.endswith(" "):
+            return "بخش مسیر با نقطه یا فاصله تمام می‌شود"
+        stem = part.split(".", 1)[0].rstrip(" .").upper()
+        if stem in _RESERVED_NAMES:
+            return "نام دستگاه رزرو ویندوز است"
+    return None
+
+
 def _now() -> str:
     return _dt.datetime.now().isoformat(timespec="seconds")
+
+
+def _has_column(conn, table: str, column: str) -> bool:
+    return column in {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
 
 
 def _fetch_entries(conn, file_ids) -> list[dict]:
     """Manifest entries for `file_ids`, in the order given (B13).
 
     Chunked IN queries stay well below SQLite's variable limit even when
-    exporting thousands of files at once.
+    exporting thousands of files at once. Duplicate ids in the input are
+    collapsed (order preserved) so the manifest can never carry the
+    same file twice under two member names.
     """
-    ids = list(file_ids)
+    ids = list(dict.fromkeys(file_ids))
     if not ids:
         return []
     rows = {}
     tags: dict[int, list[str]] = {}
+    # Older catalogs may lack the newer columns; export what exists
+    # instead of failing the whole package over a missing optional one.
+    has_note = _has_column(conn, "files", "note")
+    has_imported = _has_column(conn, "files", "imported_at")
+    has_teacher = _has_column(conn, "files", "teacher_id")
+    has_teachers = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='teachers'"
+    ).fetchone()
+    note_expr = "f.note" if has_note else "''"
+    imported_expr = "f.imported_at" if has_imported else "''"
+    teacher_expr = "f.teacher_id" if has_teacher else "NULL"
+    teacher_name_expr = (
+        "t.name" if has_teachers and has_teacher else "NULL")
+    teacher_join = (
+        "LEFT JOIN teachers t ON t.id = f.teacher_id"
+        if has_teachers and has_teacher else "")
     chunk_size = 500
     for start in range(0, len(ids), chunk_size):
         chunk = ids[start:start + chunk_size]
         marks = ",".join("?" * len(chunk))
         for row in conn.execute(
-                f"""SELECT f.*, s.name AS subject_name
+                f"""SELECT f.*, s.name AS subject_name,
+                           {note_expr} AS note_value,
+                           {imported_expr} AS imported_value,
+                           {teacher_expr} AS teacher_value,
+                           {teacher_name_expr} AS teacher_name_value
                     FROM files f LEFT JOIN subjects s ON s.id = f.subject_id
+                    {teacher_join}
                     WHERE f.id IN ({marks})""", chunk):
             rows[row["id"]] = row
         for tag in conn.execute(
@@ -86,9 +180,31 @@ def _fetch_entries(conn, file_ids) -> list[dict]:
             "school_year": row["school_year"],
             "kind": row["kind"],
             "tags": tags.get(file_id, []),
+            # Additive reader-compatible fields (older readers ignore
+            # unknown keys; the version stays 1).
+            "note": row["note_value"] or "",
+            "imported_at": row["imported_value"] or "",
+            "teacher_id": row["teacher_value"],
+            "teacher": row["teacher_name_value"],
             "stored_name": row["stored_name"],   # internal; removed from manifest
         })
     return entries
+
+
+def _verify_written_zip(path, required) -> bool:
+    """Reopen a just-written ZIP: CRC self-test plus required members.
+
+    An export must not report success for an archive it never read
+    back — a full disk or a dying USB stick can leave a file whose
+    directory looks fine but whose members decompress to garbage.
+    """
+    try:
+        with zipfile.ZipFile(path) as zf:
+            if zf.testzip() is not None:
+                return False
+            return set(required) <= set(zf.namelist())
+    except (zipfile.BadZipFile, OSError, zlib.error, EOFError, RuntimeError):
+        return False
 
 
 def export_package(conn, files_dir, file_ids, out_path, progress=None,
@@ -105,6 +221,8 @@ def export_package(conn, files_dir, file_ids, out_path, progress=None,
     The ZIP is staged into a temporary file next to ``out_path`` and moved
     into place atomically only on success, so an interrupted export never
     destroys an existing file or leaves a half-written archive behind.
+    The staged file is reopened and CRC-checked before the move; a file
+    that fails the check raises and the destination is left untouched.
     """
     # By default each member is filed under a friendly «NNN - name» label,
     # which keeps a shipped package browsable. A full-library backup passes
@@ -113,13 +231,21 @@ def export_package(conn, files_dir, file_ids, out_path, progress=None,
     # a catalog.db snapshot whose rows point at those stored names — with
     # friendly labels a restore leaves the copied files unreferenced, and the
     # next startup's orphan sweep deletes them (data loss). Fixed 2026-11-17.
+    out_path = Path(out_path)
+    files_root = Path(files_dir).resolve()
+    resolved_out = out_path.resolve()
+    if resolved_out == (files_root.parent / "catalog.db").resolve() or \
+            resolved_out.is_relative_to(files_root):
+        raise ValueError(
+            "مقصد بسته داخل پوشه‌ی فایل‌های کتابخانه است و "
+            "نمی‌تواند جای کاتالوگ یا فایل‌های آن باشد")
     entries = _fetch_entries(conn, file_ids)
     manifest = {"format": FORMAT, "version": VERSION, "created": _now(),
                 "files": []}
-    out_path = Path(out_path)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     missing: list[str] = []
     kept = 0
+    manifest_bytes = b""
     fd, tmp_name = tempfile.mkstemp(
         prefix=out_path.stem + ".", suffix=".tmp.zip",
         dir=str(out_path.parent))
@@ -163,6 +289,12 @@ def export_package(conn, files_dir, file_ids, out_path, progress=None,
                 manifest, ensure_ascii=False, indent=2).encode("utf-8")
             zf.writestr("manifest.json", manifest_bytes)
             zf.writestr("index.html", make_index_html(manifest).encode("utf-8"))
+        required = {"manifest.json", "index.html"} | {
+            e["path"] for e in manifest["files"]}
+        if not _verify_written_zip(tmp_path, required):
+            raise RuntimeError(
+                "بسته‌ی نوشته‌شده سالم نیست و تحویل داده نشد؛ "
+                "دیسک یا رسانه‌ی مقصد را بررسی کنید")
         os.replace(tmp_path, out_path)
         tmp_path = None
     finally:
@@ -177,6 +309,12 @@ def export_package(conn, files_dir, file_ids, out_path, progress=None,
     }
 
 
+def _index_text(value) -> str:
+    """Text for the HTML index: a hostile manifest value can never crash
+    html.escape, which requires a real string."""
+    return "" if value is None else str(value)
+
+
 def make_index_html(manifest: dict) -> str:
     """Small RTL HTML table so any browser can list the package contents."""
     rows = []
@@ -184,10 +322,10 @@ def make_index_html(manifest: dict) -> str:
         chapter = f"فصل {e['chapter']}" if e.get("chapter") else "—"
         rows.append(
             "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>".format(
-                html.escape(e.get("name") or ""),
-                html.escape(e.get("subject") or "—"),
-                html.escape(chapter),
-                html.escape(e.get("kind") or "—")))
+                html.escape(_index_text(e.get("name"))),
+                html.escape(_index_text(e.get("subject")) or "—"),
+                html.escape(_index_text(chapter)),
+                html.escape(_index_text(e.get("kind")) or "—")))
     return f"""<!doctype html>
 <html lang="fa" dir="rtl"><head><meta charset="utf-8">
 <title>درس‌پک — فهرست بسته</title>
@@ -197,29 +335,124 @@ def make_index_html(manifest: dict) -> str:
  td, th {{ border: 1px solid #ccc; padding: 0.4rem 0.6rem; text-align: right; }}
 </style></head><body>
 <h1>درس‌پک</h1>
-<p>{len(rows)} فایل — ساخته‌شده در {html.escape(manifest['created'])}</p>
+<p>{len(rows)} فایل — ساخته‌شده در {html.escape(_index_text(manifest.get('created')))}</p>
 <table><tr><th>نام فایل</th><th>درس</th><th>فصل</th><th>نوع</th></tr>
 {''.join(rows)}</table></body></html>"""
+
+
+def _clean_text(value) -> str | None:
+    """A manifest text field: real strings pass; other scalars become
+    their text form; containers (dict/list) become None — a crafted
+    manifest must never hand the UI a value it cannot render."""
+    if value is None or isinstance(value, (dict, list, tuple, set)):
+        return None
+    if isinstance(value, bool):
+        return None
+    text = value if isinstance(value, str) else str(value)
+    return text
+
+
+def _clean_int(value) -> int | None:
+    """An int-coerced manifest number: ints and digit strings only."""
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, str) and re.fullmatch(r"-?\d+", value.strip()):
+        try:
+            return int(value.strip())
+        except ValueError:
+            return None
+    return None
+
+
+def _sanitize_entry(raw) -> dict | None:
+    """One manifest entry with every field type-checked at the boundary.
+
+    Returns None for entries that cannot be used safely (no usable
+    path or hash). Text fields accept only scalars, numbers accept
+    only ints/digit strings, and tags become a flat list of strings,
+    so nothing downstream — the classify dialog included — ever sees
+    a dict where a name was promised.
+    """
+    if not isinstance(raw, dict):
+        return None
+    arc_raw = raw.get("path")
+    if not isinstance(arc_raw, str) or not arc_raw.strip():
+        return None
+    arc = normalize_member_path(arc_raw.strip())
+    if member_path_problem(arc) is not None:
+        return None
+    sha = raw.get("sha256")
+    if not isinstance(sha, str) or not sha.strip():
+        return None
+    name = _clean_text(raw.get("name"))
+    if name is not None:
+        name = name.strip() or None
+    if not name:
+        name = arc.rsplit("/", 1)[-1] or "file"
+    size = _clean_int(raw.get("size"))
+    tags_raw = raw.get("tags")
+    tags: list[str] = []
+    if isinstance(tags_raw, (list, tuple)):
+        for tag in tags_raw:
+            text = _clean_text(tag)
+            if text:
+                tags.append(text)
+    chapter = _clean_int(raw.get("chapter"))
+    lesson = _clean_int(raw.get("lesson"))
+    teacher_id = _clean_int(raw.get("teacher_id"))
+    return {
+        "name": name,
+        "path": arc,
+        "sha256": sha.strip().lower(),
+        "size": size if size is not None and size >= 0 else 0,
+        "subject": _clean_text(raw.get("subject")),
+        "chapter": chapter if chapter is None or chapter >= 0 else None,
+        "lesson": lesson if lesson is None or lesson >= 0 else None,
+        "school_year": _clean_text(raw.get("school_year")),
+        "kind": _clean_text(raw.get("kind")),
+        "tags": tags,
+        "note": _clean_text(raw.get("note")) or "",
+        "imported_at": _clean_text(raw.get("imported_at")) or "",
+        "teacher": _clean_text(raw.get("teacher")),
+        "teacher_id": teacher_id if teacher_id is not None and teacher_id > 0 else None,
+    }
 
 
 def read_manifest(zip_path) -> list[dict]:
     """Parse a package's manifest.json back into its entry list (A5).
 
-    Pure function: it touches nothing outside the ZIP. The caller (the
-    package-import dialog) matches entries to extracted files by the arc
-    `path` — unique even when two files share a display name — and feeds
-    each entry to the importer as `meta`, with subject/tags kept as
-    pre-fill only. Raises KeyError on a ZIP without a manifest; callers
-    verify the package first.
+    Every entry is type-sanitized at this boundary (see
+    _sanitize_entry): unusable entries are dropped, duplicate member
+    paths keep only their first occurrence, and member paths are
+    normalized to posix form. Pure function: it touches nothing
+    outside the ZIP and does not hash members — callers that import
+    must use import_package(), which re-verifies before committing.
+    Raises KeyError on a ZIP without a usable manifest.
     """
     with zipfile.ZipFile(zip_path) as zf:
+        info = zf.getinfo("manifest.json")
+        if info.file_size > 10 * 1024 * 1024:
+            raise KeyError("manifest.json is abnormally large")
         manifest = json.loads(zf.read("manifest.json").decode("utf-8"))
     if not isinstance(manifest, dict) or manifest.get("format") != FORMAT:
         raise KeyError("not a darspack package manifest")
     files = manifest.get("files")
     if not isinstance(files, list):
         raise KeyError("invalid darspack manifest file list")
-    return list(files)
+    entries: list[dict] = []
+    seen: set[str] = set()
+    seen_lower: set[str] = set()
+    for raw in files:
+        entry = _sanitize_entry(raw)
+        if entry is None or entry["path"] in seen \
+                or entry["path"].lower() in seen_lower:
+            continue
+        seen.add(entry["path"])
+        seen_lower.add(entry["path"].lower())
+        entries.append(entry)
+    return entries
 
 
 @dataclass
@@ -228,8 +461,47 @@ class VerifyReport:
     problems: list = field(default_factory=list)   # Persian messages
 
 
+def _catalog_db_problems(zf) -> list[str]:
+    """Sanity-check a backup's catalog.db member (M7).
+
+    The member is streamed to a temp file and opened read-only: it
+    must pass SQLite's integrity_check and carry a readable files
+    table. Garbage bytes in place of a database are a problem, not a
+    pass — a restore built on them would fail at the worst moment.
+    """
+    try:
+        with tempfile.TemporaryDirectory(prefix="darspack-catalog-") as td:
+            target = Path(td) / "catalog.db"
+            with zf.open("catalog.db") as src, open(target, "wb") as dst:
+                shutil.copyfileobj(src, dst)
+            conn = sqlite3.connect(f"{target.as_uri()}?mode=ro", uri=True)
+            try:
+                rows = conn.execute("PRAGMA integrity_check").fetchall()
+                if rows != [("ok",)]:
+                    return ["catalog.db خراب است — پایگاه داده‌ی داخل بسته سالم نیست"]
+                has_files = conn.execute(
+                    "SELECT 1 FROM sqlite_master "
+                    "WHERE type='table' AND name='files'").fetchone()
+                if has_files is None:
+                    return ["catalog.db خراب است — جدول فایل‌ها در پایگاه داده نیست"]
+                conn.execute("SELECT COUNT(*) FROM files").fetchone()
+            finally:
+                conn.close()
+    except (sqlite3.Error, OSError, zipfile.BadZipFile, zlib.error,
+            EOFError, RuntimeError):
+        return ["catalog.db خراب است — پایگاه داده‌ی داخل بسته خوانا نیست"]
+    return []
+
+
 def verify_package(zip_path, progress=None) -> VerifyReport:
-    """Check a package against its manifest: missing / size / SHA-256."""
+    """Check a package against its manifest: missing / size / SHA-256.
+
+    Also rejects members whose names cannot exist on Windows
+    (reserved device names, trailing dot/space, illegal characters,
+    absolute/drive/UNC paths, backslash separators), duplicate
+    members (exact or case-insensitive) and duplicate manifest
+    entries, and — for backups — an unreadable catalog.db.
+    """
     problems: list[str] = []
     try:
         zf_cm = zipfile.ZipFile(zip_path)
@@ -237,11 +509,12 @@ def verify_package(zip_path, progress=None) -> VerifyReport:
         return VerifyReport(False, ["فایل بسته معتبر نیست یا باز نشد"])
     with zf_cm as zf:
         try:
-            names = set(zf.namelist())
+            member_names = zf.namelist()
         except (zipfile.BadZipFile, OSError):
             # a truncated central directory can surface here instead of
             # at construction time
             return VerifyReport(False, ["فایل بسته معتبر نیست یا باز نشد"])
+        names = set(member_names)
         try:
             info = zf.getinfo("manifest.json")
             if info.file_size > 10 * 1024 * 1024:
@@ -264,7 +537,31 @@ def verify_package(zip_path, progress=None) -> VerifyReport:
         if not isinstance(files, list):
             return VerifyReport(False, ["فهرست فایل‌ها در manifest.json معتبر نیست"])
 
-        listed = set()
+        # Member-name hygiene over the archive itself (M2): duplicates
+        # are ambiguous on case-insensitive filesystems, and a name
+        # Windows cannot represent can never round-trip.
+        invalid_members: set[str] = set()
+        seen_lower: dict[str, str] = {}
+        seen_exact: set[str] = set()
+        for member in member_names:
+            probe = member[:-1] if member.endswith("/") else member
+            if member_path_problem(probe) is not None:
+                problems.append(f"نام فایل در ویندوز معتبر نیست: {member}")
+                invalid_members.add(member)
+            if member in seen_exact:
+                problems.append(f"عضو تکراری در بسته: {member}")
+                invalid_members.add(member)
+            seen_exact.add(member)
+            lowered = member.lower()
+            if lowered in seen_lower and seen_lower[lowered] != member:
+                problems.append(f"عضو تکراری (بدون حساسیت به حروف) در بسته: {member}")
+                invalid_members.add(member)
+            else:
+                seen_lower[lowered] = member
+
+        listed = set(invalid_members)
+        seen_entries: set[str] = set()
+        seen_arc_lower: set[str] = set()
         for entry in files:
             if not isinstance(entry, dict):
                 problems.append("رکورد نامعتبر در فهرست بسته")
@@ -275,6 +572,15 @@ def verify_package(zip_path, progress=None) -> VerifyReport:
                 progress(name, arc if isinstance(arc, str) else "")
             if not isinstance(arc, str) or not arc or arc not in names:
                 problems.append(f"گم‌شده: {name} ({arc})")
+                continue
+            if arc in seen_entries or arc.lower() in seen_arc_lower:
+                problems.append(f"رکورد تکراری در فهرست بسته: {name}")
+                continue
+            seen_entries.add(arc)
+            seen_arc_lower.add(arc.lower())
+            if member_path_problem(arc) is not None:
+                problems.append(f"نام فایل در ویندوز معتبر نیست: {arc}")
+                listed.add(arc)
                 continue
             listed.add(arc)
             if zf.getinfo(arc).file_size != entry.get("size"):
@@ -291,7 +597,176 @@ def verify_package(zip_path, progress=None) -> VerifyReport:
             if digest.hexdigest() != entry.get("sha256"):
                 problems.append(f"خراب یا تغییرکرده: {name}")
 
+        if "catalog.db" in names:
+            problems.extend(_catalog_db_problems(zf))
+
         for extra in sorted(names - listed - {"manifest.json", "index.html"}
                             - KNOWN_EXTRA_MEMBERS):
             problems.append(f"فایل اضافه در بسته: {extra}")
     return VerifyReport(ok=not problems, problems=problems)
+
+
+def verify_extracted(entries, base_dir) -> VerifyReport:
+    """Re-hash staged (extracted) files against sanitized manifest entries.
+
+    `base_dir` is the extraction root; each entry's posix `path`
+    (including its files/ prefix) is resolved under it component by
+    component, so the lookup is identical on every OS. This is the
+    check that closes the verify-then-import gap for files that were
+    extracted by a caller: a staged copy that no longer matches the
+    manifest is reported here, before any of it reaches the library.
+    """
+    problems: list[str] = []
+    base = Path(base_dir)
+    for entry in entries:
+        if not isinstance(entry, dict):
+            problems.append("رکورد نامعتبر در فهرست بسته")
+            continue
+        arc = normalize_member_path(entry.get("path") or "")
+        name = str(entry.get("name") or arc or "؟")
+        reason = member_path_problem(arc)
+        if reason is not None:
+            problems.append(f"نام فایل در ویندوز معتبر نیست: {arc}")
+            continue
+        staged = base.joinpath(*arc.split("/"))
+        try:
+            if not staged.is_file():
+                problems.append(f"گم‌شده: {name} ({arc})")
+                continue
+            expected_size = entry.get("size")
+            if expected_size is not None and staged.stat().st_size != expected_size:
+                problems.append(f"اندازه‌ی فایل متفاوت است: {name}")
+                continue
+            digest = hashlib.sha256()
+            with open(staged, "rb") as f:
+                for chunk in iter(lambda: f.read(1 << 20), b""):
+                    digest.update(chunk)
+        except OSError:
+            problems.append(f"خراب یا ناخوانا: {name}")
+            continue
+        if digest.hexdigest() != entry.get("sha256"):
+            problems.append(f"خراب یا تغییرکرده: {name}")
+    return VerifyReport(ok=not problems, problems=problems)
+
+
+def _restore_package_fields(conn, entry: dict, file_id: int) -> None:
+    """Write a freshly imported row's package-only fields (note, the
+    sender's import date, teacher by name). The importer itself never
+    stores these; the package import applies them after the insert."""
+    from . import db as dbmod
+    if _has_column(conn, "files", "note") and entry.get("note"):
+        conn.execute("UPDATE files SET note=? WHERE id=?",
+                     (entry["note"], file_id))
+    if _has_column(conn, "files", "imported_at") and entry.get("imported_at"):
+        conn.execute("UPDATE files SET imported_at=? WHERE id=?",
+                     (entry["imported_at"], file_id))
+    teacher = entry.get("teacher")
+    if teacher and _has_column(conn, "files", "teacher_id"):
+        teacher_id = dbmod.get_or_create(conn, "teachers", teacher)
+        if teacher_id is not None:
+            conn.execute("UPDATE files SET teacher_id=? WHERE id=?",
+                         (teacher_id, file_id))
+    conn.commit()
+
+
+def _fill_blank_fields(conn, entry: dict, file_id: int) -> None:
+    """Fill only the blank fields of an already-present file from the
+    package (note, subject, teacher, tags). A non-empty local value
+    is never overwritten, and file names never merge."""
+    from . import db as dbmod
+    row = conn.execute(
+        "SELECT subject_id, teacher_id FROM files WHERE id=?",
+        (file_id,)).fetchone()
+    if row is None:
+        return
+    if _has_column(conn, "files", "note") and entry.get("note"):
+        current = conn.execute("SELECT note FROM files WHERE id=?",
+                               (file_id,)).fetchone()
+        if current is not None and not (current["note"] or "").strip():
+            conn.execute("UPDATE files SET note=? WHERE id=?",
+                         (entry["note"], file_id))
+    if row["subject_id"] is None and entry.get("subject"):
+        subject_id = dbmod.get_or_create(conn, "subjects", entry["subject"])
+        if subject_id is not None:
+            conn.execute("UPDATE files SET subject_id=? WHERE id=?",
+                         (subject_id, file_id))
+    teacher = entry.get("teacher")
+    if teacher and row["teacher_id"] is None \
+            and _has_column(conn, "files", "teacher_id"):
+        teacher_id = dbmod.get_or_create(conn, "teachers", teacher)
+        if teacher_id is not None:
+            conn.execute("UPDATE files SET teacher_id=? WHERE id=?",
+                         (teacher_id, file_id))
+    if entry.get("tags"):
+        existing = {r["name"] for r in conn.execute(
+            """SELECT t.name FROM tags t JOIN file_tags ft
+               ON ft.tag_id = t.id WHERE ft.file_id=?""", (file_id,))}
+        for tag in entry["tags"]:
+            if tag not in existing:
+                tag_id = dbmod.get_or_create(conn, "tags", tag)
+                if tag_id is not None:
+                    conn.execute(
+                        "INSERT OR IGNORE INTO file_tags(file_id, tag_id) "
+                        "VALUES (?,?)", (file_id, tag_id))
+    conn.commit()
+
+
+def import_package(lib, zip_path, keep_duplicate: bool = False,
+                   progress=None, detect: bool = False) -> list:
+    """Import a verified درس‌پک into `lib` in one safe pass.
+
+    Steps, in order: re-verify the archive against its manifest
+    (Windows member names included); stage each manifest member into
+    a temp folder keyed by its normalized posix path; re-hash every
+    staged file and compare it with the manifest — a mismatch aborts
+    the whole import (ValueError) with nothing imported and the
+    staging folder discarded; then import each staged file through
+    the normal importer with its manifest metadata (subject/tags as
+    pre-fill only for new files; note/import date/teacher restored).
+    A file whose content is already in the library is reported as a
+    duplicate and only its blank fields are filled from the package.
+    """
+    from .importer import import_file
+    report = verify_package(zip_path)
+    if not report.ok:
+        raise ValueError(
+            "بسته معتبر نیست و وارد نشد: " + "؛ ".join(report.problems))
+    entries = read_manifest(zip_path)
+    if not entries:
+        return []
+    results = []
+    with tempfile.TemporaryDirectory(prefix="darspack-pkg-") as td:
+        root = Path(td)
+        with zipfile.ZipFile(zip_path) as zf:
+            actual = {normalize_member_path(n): n for n in zf.namelist()}
+            for entry in entries:
+                member = actual.get(entry["path"])
+                if member is None:
+                    raise ValueError(
+                        f"بسته معتبر نیست و وارد نشد: گم‌شده: "
+                        f"{entry['name']} ({entry['path']})")
+                staged = root.joinpath(*entry["path"].split("/"))
+                staged.parent.mkdir(parents=True, exist_ok=True)
+                with zf.open(member) as src, open(staged, "wb") as dst:
+                    shutil.copyfileobj(src, dst)
+        staged_report = verify_extracted(entries, root)
+        if not staged_report.ok:
+            raise ValueError(
+                "بسته معتبر نیست و وارد نشد: "
+                + "؛ ".join(staged_report.problems))
+        for entry in entries:
+            staged = root.joinpath(*entry["path"].split("/"))
+            meta = {"kind": entry.get("kind"), "chapter": entry.get("chapter"),
+                    "lesson": entry.get("lesson"),
+                    "school_year": entry.get("school_year"),
+                    "subject": entry.get("subject"), "tags": entry.get("tags")}
+            result = import_file(lib, staged, meta=meta,
+                                 keep_duplicate=keep_duplicate,
+                                 progress=progress, display_name=entry["name"],
+                                 detect=detect)
+            if result.status == "imported" and result.file_id is not None:
+                _restore_package_fields(lib.conn, entry, result.file_id)
+            elif result.status == "duplicate" and result.existing_id is not None:
+                _fill_blank_fields(lib.conn, entry, result.existing_id)
+            results.append(result)
+    return results

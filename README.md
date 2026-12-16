@@ -34,13 +34,15 @@ Get the latest version from the [**Releases page**](https://github.com/AFG473319
 Versions marked **Latest** are stable. Versions marked **Pre-release** (`vX.Y.Z-beta.N`) are test builds and never replace the stable version.
 
 > **Note:** Windows SmartScreen may warn you the first time you run the installer, because it is not code-signed. Known limitations are listed in [`docs/limitations.md`](docs/limitations.md).
+>
+> **Linux:** the portable tarball links your distribution's Qt libraries, which PySide6 does not bundle. On a clean Debian/Ubuntu machine install them first (`libegl1 libgl1 libxkbcommon0 libfontconfig1 libdbus-1-3`) or the app will not start — see [`docs/dependencies.md`](docs/dependencies.md).
 
 ## Features
 
 **Organize**
 - Add files by drag-and-drop or with the file/folder picker. Files are copied into a library the app manages, with a SHA-256 hash, and the copy survives a crash part-way through.
 - After every import, a review dialog asks for each file's subject, chapter and kind. The app pre-fills a suggestion but never sets the subject without you.
-- **Optional content detection** (off by default): import reads the first page or two of each new file and pre-fills subject, chapter and kind from the text itself, with a confidence hint on every guessed value. It only fills the review dialog — nothing is applied without your save.
+- **Optional content detection** (off by default): import reads the first page or two of each new file and pre-fills subject, chapter and kind from the text itself, with a confidence hint on every guessed value. High-confidence chapter/lesson/kind guesses are stored at import (the review dialog still shows them for correction); the subject is only ever pre-filled, never applied without your save.
 - Tags, notes, school year (Jalali calendar), bulk editing, and a sortable table with keyboard shortcuts.
 
 **Find**
@@ -172,7 +174,7 @@ The bundled assets have their own licences: the [Vazirmatn](src/darspack/assets/
 
 - **کاملاً آفلاین:** اینترنت لازم نیست و کتابخانه روی کامپیوتر خودتان است.
 - **دسته‌بندی با تأیید شما:** بعد از هر بار افزودن فایل، درس و فصل و نوع هر فایل را بررسی و تأیید می‌کنید. برنامه فقط پیشنهاد می‌دهد.
-- **تشخیص از متن (اختیاری):** اگر روشن‌ش کنید، هنگام افزودن فایل صفحه‌ی اول و دوم آن خوانده می‌شود و درس و فصل و نوع حدس زده می‌شود — با نمایش میزان اطمینان. پیش‌فرض خاموش است و چیزی بدون ذخیره‌ی شما اعمال نمی‌شود.
+- **تشخیص از متن (اختیاری):** اگر روشن‌ش کنید، هنگام افزودن فایل صفحه‌ی اول و دوم آن خوانده می‌شود و درس و فصل و نوع حدس زده می‌شود — با نمایش میزان اطمینان. فصل/درس/نوع با اطمینان بالا هنگام ورود ذخیره می‌شوند و درس فقط به‌عنوان پیشنهاد نمایش داده می‌شود؛ پیش‌فرض خاموش است.
 - **جستو‌جوی فارسی واقعی:** «فصل ۳» و «فصل 3» یک نتیجه می‌دهند و حروف عربی و فارسی (ی/ي، ک/ك) و نیم‌فاصله درست شناخته می‌شوند.
 - **بدون حذف خودکار:** فایل‌های تکراری و نسخه‌های متفاوت فقط علامت می‌خورند و تصمیم با شماست. فایل‌های حذف‌شده به سطل زباله می‌روند و برمی‌گردند.
 - **بسته‌ی قابل‌حمل:** از کتابخانه یک بسته‌ی «درسپک» (ZIP) بسازید. روی هر کامپیوتری، حتی بدون نصب درسپک، می‌شود بررسی کرد که بسته کامل و سالم است.

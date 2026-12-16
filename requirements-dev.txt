@@ -5,6 +5,8 @@
 pytest==9.1.1
 pytest-cov==7.1.0
 ruff==0.17.5
+# tests/test_audit_tooling.py parses the workflow YAML with it
+PyYAML==6.0.4
 
 # Packaging (installer/build.bat expects pyinstaller on .venv's Scripts/)
 pyinstaller==6.22.3

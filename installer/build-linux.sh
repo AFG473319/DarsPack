@@ -8,6 +8,11 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
+# Fixed hash seed so identical inputs build identical artifacts, and a
+# clean slate so files removed from the app cannot linger in dist/.
+export PYTHONHASHSEED=0
+rm -rf dist/DarsPack build
+
 if [ -x .venv-linux/bin/pyinstaller ]; then
     PYINSTALLER=.venv-linux/bin/pyinstaller
 elif [ -x .venv/bin/pyinstaller ]; then

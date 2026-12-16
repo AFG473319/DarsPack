@@ -10,6 +10,7 @@ normal importer — hash, duplicate check, suggestions, activity log.
 """
 from __future__ import annotations
 
+import hashlib
 import hmac
 import ipaddress
 import json
@@ -31,6 +32,7 @@ from pathlib import Path
 from .. import asset_path
 from ..core.library import Library
 from ..core.normalize import latin_digits
+from .sync import clean_text, safe_stored_path
 
 _ICON_TYPES = {
     "icon-192.png": "image/png",
@@ -70,6 +72,17 @@ SEARCH_LIMIT = 300          # phone search page (M30: the API also reports
 SHARE_TTL_SECONDS = 30 * 60  # H2: sharing stops by itself after 30 min —
                             # a PIN left alive overnight is a PIN left on
                             # the school network
+MAX_SESSION_UPLOADS = 2_000
+MAX_SESSION_UPLOAD_BYTES = 4 * 1024 * 1024 * 1024
+WRITE_RATE_LIMIT = 300          # write requests per WRITE_WINDOW_SECONDS
+WRITE_WINDOW_SECONDS = 60.0     # per client IP
+MAX_CONCURRENT_HANDLERS = 64
+REQUEST_TIMEOUT_SECONDS = 5.0
+TRANSFER_TIMEOUT_SECONDS = 30 * 60.0
+SYNC_META_REPLAY_SECONDS = 120.0
+MAX_SYNC_META_BYTES = 65_536
+MAX_META_HEADER_BYTES = 8_192
+MAX_SUBJECTS_RESPONSE = 1_000
 _DISK_RESERVE = 10 * 1024 * 1024   # M10: keep 10 MB free besides the
                             # upload itself (temp staging + catalog growth).
                             # Deliberately small: a big reserve would refuse
@@ -170,6 +183,65 @@ def _flag_param(query: dict, key: str) -> bool:
     return (query.get(key) or ["0"])[0].lower() in ("1", "true")
 
 
+def _validate_sync_meta_payload(payload: dict) -> dict:
+    """Strict shape check for /api/sync-meta bodies. Returns the meta
+    dict to hand to apply_fill; raises ValueError on any wrong type or
+    overlong/control-bearing string, so hostile JSON is a plain 400
+    and never reaches the merge logic half-parsed."""
+    if len(payload) > 20:
+        raise ValueError("too many keys")
+    meta: dict = {}
+    limits = {"subject": 200, "school_year": 50, "kind": 100}
+    for field, limit in limits.items():
+        if field in payload:
+            value = payload[field]
+            if value is not None and not isinstance(value, str):
+                raise ValueError(field)
+            if isinstance(value, str):
+                cleaned = clean_text(value, limit)
+                if len(value.strip()) > limit or cleaned != value.strip():
+                    raise ValueError(field)
+                meta[field] = cleaned or None
+    for field in ("chapter", "lesson"):
+        if field in payload:
+            value = payload[field]
+            if value is not None and type(value) is not int:
+                raise ValueError(field)
+            if isinstance(value, int) and not 0 <= value <= 40:
+                raise ValueError(field)
+            meta[field] = value
+    if "note" in payload:
+        value = payload["note"]
+        if value is not None and not isinstance(value, str):
+            raise ValueError("note")
+        if isinstance(value, str):
+            cleaned = clean_text(value, 2_000, multiline=True)
+            if len(value.strip()) > 2_000 or cleaned != value.strip():
+                raise ValueError("note")
+            meta["note"] = cleaned
+    if "tags" in payload:
+        value = payload["tags"]
+        if value is not None:
+            if not isinstance(value, list) or len(value) > 50:
+                raise ValueError("tags")
+            tags = []
+            for tag in value:
+                if not isinstance(tag, str):
+                    raise ValueError("tags")
+                cleaned = clean_text(tag, 100)
+                if len(tag.strip()) > 100 or cleaned != tag.strip():
+                    raise ValueError("tags")
+                if cleaned:
+                    tags.append(cleaned)
+            meta["tags"] = tags
+    if "file_id" in payload:
+        value = payload["file_id"]
+        if value is not None and (type(value) is not int or value <= 0):
+            raise ValueError("file_id")
+        meta["file_id"] = value
+    return meta
+
+
 def local_ips() -> list[str]:
     """Best-effort list of this machine's LAN addresses for the QR/URL box."""
     ips = {"127.0.0.1"}
@@ -187,9 +259,34 @@ def local_ips() -> list[str]:
 class ShareServer:
     """Owns the HTTPServer thread and the PIN; start()/stop() from the UI."""
 
-    def __init__(self, library_root: str):
+    def __init__(self, library_root: str, *, read_only: bool = False,
+                 session_upload_limit: int | None = None,
+                 session_upload_byte_limit: int | None = None,
+                 write_rate_limit: int | None = None,
+                 request_timeout: float | None = None,
+                 transfer_timeout_seconds: float | None = None,
+                 max_concurrent_handlers: int | None = None):
         self.library_root = library_root
         self.pin = f"{secrets.randbelow(1_000_000):06d}"
+        self.read_only = bool(read_only)
+        self.session_upload_limit = (
+            MAX_SESSION_UPLOADS if session_upload_limit is None
+            else session_upload_limit)
+        self.session_upload_byte_limit = (
+            MAX_SESSION_UPLOAD_BYTES if session_upload_byte_limit is None
+            else session_upload_byte_limit)
+        self.write_rate_limit = (
+            WRITE_RATE_LIMIT if write_rate_limit is None
+            else write_rate_limit)
+        self.request_timeout = (
+            REQUEST_TIMEOUT_SECONDS if request_timeout is None
+            else float(request_timeout))
+        self.transfer_timeout_seconds = (
+            TRANSFER_TIMEOUT_SECONDS if transfer_timeout_seconds is None
+            else float(transfer_timeout_seconds))
+        self.max_concurrent_handlers = (
+            MAX_CONCURRENT_HANDLERS if max_concurrent_handlers is None
+            else max(1, int(max_concurrent_handlers)))
         self.port = 0                       # assigned by bind()
         self._httpd: ThreadingHTTPServer | None = None
         self._thread: threading.Thread | None = None
@@ -199,6 +296,65 @@ class ShareServer:
         self._stop_lock = threading.Lock()  # stop() runs from the UI thread
         # AND the TTL timer — both must not interleave server_close()
         self._ttl_timer: threading.Timer | None = None
+        self._quota_lock = threading.Lock()
+        self._upload_count = 0
+        self._upload_bytes = 0
+        self._write_stamps: dict[str, list[float]] = {}
+        self._sync_meta_cache: dict[bytes, tuple[float, dict]] = {}
+        self._sync_meta_cache_lock = threading.Lock()
+
+    def _reset_session_counters(self) -> None:
+        with self._quota_lock:
+            self._upload_count = 0
+            self._upload_bytes = 0
+            self._write_stamps.clear()
+        with self._sync_meta_cache_lock:
+            self._sync_meta_cache.clear()
+
+    def admit_write(self, ip: str, upload_bytes: int = 0) -> str | None:
+        """Gate one write request. Returns None to admit (and records
+        it), else "rate" (per-IP write window) or "quota" (session
+        upload count/bytes). Check-and-record is atomic, so parallel
+        clients cannot slip past the bounds together."""
+        now = time.time()
+        with self._quota_lock:
+            stamps = [t for t in self._write_stamps.get(ip, [])
+                      if now - t < WRITE_WINDOW_SECONDS]
+            self._write_stamps[ip] = stamps
+            # Prune idle IPs so the window map cannot grow without bound.
+            for other in [k for k, v in self._write_stamps.items()
+                          if k != ip and not v]:
+                del self._write_stamps[other]
+            if len(stamps) >= self.write_rate_limit:
+                return "rate"
+            if upload_bytes:
+                if self._upload_count >= self.session_upload_limit:
+                    return "quota"
+                if self._upload_bytes + upload_bytes > \
+                        self.session_upload_byte_limit:
+                    return "quota"
+                self._upload_count += 1
+                self._upload_bytes += upload_bytes
+            stamps.append(now)
+            return None
+
+    def _sync_meta_replay_get(self, key: bytes) -> dict | None:
+        now = time.time()
+        with self._sync_meta_cache_lock:
+            expired = [k for k, (ts, _) in self._sync_meta_cache.items()
+                       if now - ts >= SYNC_META_REPLAY_SECONDS]
+            for stale in expired:
+                del self._sync_meta_cache[stale]
+            hit = self._sync_meta_cache.get(key)
+            return dict(hit[1]) if hit else None
+
+    def _sync_meta_replay_put(self, key: bytes, payload: dict) -> None:
+        with self._sync_meta_cache_lock:
+            if len(self._sync_meta_cache) > 512:
+                oldest = min(self._sync_meta_cache,
+                             key=lambda k: self._sync_meta_cache[k][0])
+                del self._sync_meta_cache[oldest]
+            self._sync_meta_cache[key] = (time.time(), dict(payload))
 
     def rotate_pin(self) -> str:
         """H2: a fresh random PIN — every link carrying the old one stops
@@ -207,6 +363,8 @@ class ShareServer:
         self.pin = f"{secrets.randbelow(1_000_000):06d}"
         with self._fails_lock:
             self._fails.clear()
+        with self._sync_meta_cache_lock:
+            self._sync_meta_cache.clear()
         return self.pin
 
     def is_running(self) -> bool:
@@ -214,6 +372,7 @@ class ShareServer:
 
     def start(self, ttl_seconds: float | None = None) -> list[str]:
         self._stopping = False
+        self._reset_session_counters()
         handler = _make_handler(self)
         self._httpd = ThreadingHTTPServer(("0.0.0.0", self.port), handler)
         # Non-daemon handler threads (fixes limitations #18): daemon
@@ -284,10 +443,17 @@ class ShareServer:
         if self._locked_out(ip):
             return False
         # compare_digest refuses non-ASCII str with a TypeError, so the
-        # PIN is compared as bytes: any percent-decoded oddity (Persian
-        # digits, an RTL mark picked up through a messenger) is simply a
-        # wrong PIN, never an exception.
-        given_b = str(given or "").encode("ascii", "ignore")
+        # PIN is compared as strict UTF-8 bytes: any percent-decoded
+        # oddity (Persian digits, an RTL mark picked up through a
+        # messenger) is simply a wrong PIN, never an exception — and
+        # never silently dropped either, which would let "correct PIN
+        # plus an invisible mark" authenticate.
+        try:
+            given_b = str(given or "").encode("utf-8")
+        except UnicodeEncodeError:
+            given_b = b""
+        if len(given_b) > 64:
+            given_b = given_b[:64] + b"!"
         ok = hmac.compare_digest(given_b, self.pin.encode("ascii"))
         if ok:
             self._clear_fails(ip)
@@ -315,21 +481,48 @@ def _make_handler(server: ShareServer):
     # SQLite connections must stay on the thread that created them, so each
     # HTTP worker thread gets its own Library. They are closed in stop().
     local = threading.local()
-    registry: list[Library] = []
+    registry: list[tuple[threading.Thread, Library]] = []  # (owner, lib)
     registry_lock = threading.Lock()
     idle_conns: set[socket.socket] = set()
     all_conns: set[socket.socket] = set()   # M12: every live connection,
     # idle or mid-transfer — stop() shuts them all down at once
     live_handlers: set = set()  # Handler objects, so stop() can close
     # their rfile/wfile too (see _close_all_conns)
+    handler_semaphore = threading.BoundedSemaphore(
+        server.max_concurrent_handlers)
+
+    def _prune_registries() -> None:
+        """Drop entries whose owner is gone: libraries of finished
+        handler threads (their sqlite connections would otherwise sit
+        registered for the whole share session) and sockets/handlers
+        whose connection is already closed."""
+        alive = set(threading.enumerate())
+        with registry_lock:
+            dead_libs = [lib for owner, lib in registry
+                         if owner not in alive and not owner.is_alive()]
+            registry[:] = [(owner, lib) for owner, lib in registry
+                           if owner in alive or owner.is_alive()]
+            for dead_set in (idle_conns, all_conns):
+                for conn in [c for c in dead_set if c.fileno() == -1]:
+                    dead_set.discard(conn)
+            live_handlers.difference_update(
+                [h for h in live_handlers
+                 if getattr(h, "connection", None) is None
+                 or h.connection.fileno() == -1])
+        for lib in dead_libs:
+            try:
+                lib.close()
+            except Exception:  # noqa: BLE001 - thread already gone
+                pass
 
     def _library() -> Library:
         lib = getattr(local, "library", None)
         if lib is None:
+            _prune_registries()
             lib = _open_server_library(server.library_root)
             local.library = lib
             with registry_lock:
-                registry.append(lib)
+                registry.append((threading.current_thread(), lib))
         return lib
 
     def _close_all_conns() -> None:
@@ -372,15 +565,18 @@ def _make_handler(server: ShareServer):
     def _close_all_libs() -> None:
         import sqlite3 as _sq
         with registry_lock:
-            for lib in registry:
-                try:
-                    lib.close()
-                except _sq.Error:
-                    pass   # thread already gone — nothing to save
+            libs = [lib for _, lib in registry]
             registry.clear()
+        for lib in libs:
+            try:
+                lib.close()
+            except _sq.Error:
+                pass   # thread already gone — nothing to save
 
     server._close_all_connections = _close_all_conns
     server._close_libraries = _close_all_libs
+    server._prune_library_registry = _prune_registries
+    server._library_registry_count = lambda: len(registry)
 
     class Handler(BaseHTTPRequestHandler):
         # HTTP/1.1 keep-alive (F1): a phone reuses one connection for its
@@ -389,7 +585,7 @@ def _make_handler(server: ShareServer):
         # carries an exact Content-Length — _send, _json and _serve_file
         # must keep that invariant.
         protocol_version = "HTTP/1.1"
-        timeout = 5.0
+        timeout = server.request_timeout
 
         def log_message(self, *args) -> None:   # silence per-request noise
             pass
@@ -401,11 +597,15 @@ def _make_handler(server: ShareServer):
                 # has to wait out — the socket just closes.
                 self.close_connection = True
                 return
+            if not handler_semaphore.acquire(blocking=False):
+                self.close_connection = True
+                return
             with registry_lock:
                 idle_conns.add(self.connection)
                 all_conns.add(self.connection)
                 live_handlers.add(self)
             try:
+                _prune_registries()
                 super().handle_one_request()
             except (TimeoutError, ConnectionError, OSError, ValueError,
                     HTTPException):
@@ -414,6 +614,7 @@ def _make_handler(server: ShareServer):
                 # raises it instead of OSError. Same "client gone".
                 self.close_connection = True
             finally:
+                handler_semaphore.release()
                 with registry_lock:
                     idle_conns.discard(self.connection)
                     all_conns.discard(self.connection)
@@ -451,8 +652,13 @@ def _make_handler(server: ShareServer):
             ip = self.client_address[0]
             if server.check_pin(ip, given):
                 return True
-            err = "lockout" if server._locked_out(ip) else "pin"
-            self._json({"error": err}, 403)
+            # One uniform shape while locked out: correct and wrong PINs
+            # alike get the same 429, so the reply reveals nothing about
+            # the attempt that triggered it (or attempts remaining).
+            if server._locked_out(ip):
+                self._json({"error": "lockout"}, 429)
+            else:
+                self._json({"error": "pin"}, 403)
             return False
 
         # ---- routes ---------------------------------------------------
@@ -502,7 +708,8 @@ def _make_handler(server: ShareServer):
                          "size": item["size"],
                          "deleted_at": item["deleted_at"]}
                         for item in lib.list_trash() if item.get("sha256")]
-                    self._json(sync_manifest(lib.conn, trashed))
+                    self._json(sync_manifest(lib.conn, trashed,
+                                             files_dir=lib.files_dir))
             elif route == "/api/search":
                 if self._pin_ok():
                     from ..core.search import search, search_total
@@ -544,12 +751,15 @@ def _make_handler(server: ShareServer):
                         "SELECT s.id, s.name, COUNT(f.id) AS n "
                         "FROM subjects s LEFT JOIN files f "
                         "ON f.subject_id = s.id "
-                        "GROUP BY s.id ORDER BY s.name").fetchall()
+                        "GROUP BY s.id ORDER BY s.name LIMIT ?",
+                        (MAX_SUBJECTS_RESPONSE + 1,)).fetchall()
                     from ..core.search import unclassified_count
                     self._json({
                         "subjects": [{"id": r["id"], "name": r["name"],
-                                      "count": r["n"]} for r in rows],
-                        "unclassified": unclassified_count(_library().conn)})
+                                      "count": r["n"]}
+                                     for r in rows[:MAX_SUBJECTS_RESPONSE]],
+                        "unclassified": unclassified_count(_library().conn),
+                        "truncated": len(rows) > MAX_SUBJECTS_RESPONSE})
             elif route.startswith("/api/file/"):
                 if self._pin_ok():
                     self._serve_file(route.rsplit("/", 1)[-1], query)
@@ -584,10 +794,14 @@ def _make_handler(server: ShareServer):
                 # so this connection must not be reused
                 self.close_connection = True
                 return
+            if server.read_only:
+                self.close_connection = True
+                self._json({"error": "readonly"}, 403)
+                return
             query = urllib.parse.parse_qs(
                 urllib.parse.urlparse(self.path).query)
             name = (query.get("name") or ["upload.bin"])[0]
-            name = Path(name).name or "upload.bin"       # strip any path part
+            name = clean_text(Path(name).name, 255) or "upload.bin"
             # M10: executables and scripts never reach the library — a
             # classmate taps "download" once and runs it. Checked before
             # the body is read, so the rejected bytes never arrive.
@@ -602,6 +816,11 @@ def _make_handler(server: ShareServer):
             if not 0 < length <= MAX_UPLOAD:
                 self.close_connection = True   # body (partly) unread
                 self._json({"error": "size"}, 413)
+                return
+            denied = server.admit_write(self.client_address[0], length)
+            if denied is not None:
+                self.close_connection = True   # body unread
+                self._json({"error": denied}, 429)
                 return
             # M10: a full disk must fail fast with a clear error, not
             # halfway through the copy — the staging temp plus the final
@@ -620,25 +839,78 @@ def _make_handler(server: ShareServer):
             # library root — a crash between create and import leaves at
             # worst a stray temp file nobody sees, and nothing that the
             # orphan sweep or a library listing can mistake for library data.
-            # G4: optional pre-fill hints on the upload URL. kind/lesson
-            # are the uploader's explicit choice, so they are stored the
-            # same way a درس‌پک import stores them. subject is NEVER
-            # stored (classification-first: only the desktop classify
-            # dialog may set it) — it travels back on the response as
-            # `prefill`, and the file lands in «بدون درس».
+            # G4: optional pre-fill hints. On a PLAIN upload kind/lesson
+            # are ignored entirely — a LAN uploader does not classify;
+            # the desktop classify dialog does that later. subject is
+            # NEVER stored on a plain upload either (classification-
+            # first) — it travels back as `prefill` and the file lands
+            # in «بدون درس». Sync-upload is the owner's other device:
+            # its already-confirmed metadata is stored (see below), and
+            # may ride in an X-DarsPack-Meta JSON header (preferred) or
+            # in the legacy query parameters the v1 client sends.
             from ..core import db
             meta: dict = {}
-            kind_hint = (query.get("kind") or [None])[0]
-            lesson_hint = _int_param(query, "lesson")
-            subject_hint = (query.get("subject") or [None])[0]
-            if kind_hint:
+            header_meta: dict = {}
+            if is_sync:
+                raw_header = self.headers.get("X-DarsPack-Meta")
+                if raw_header:
+                    if len(raw_header.encode("utf-8", "ignore")) > \
+                            MAX_META_HEADER_BYTES:
+                        self.close_connection = True
+                        self._json({"error": "meta"}, 400)
+                        return
+                    try:
+                        parsed_header = json.loads(raw_header)
+                    except (ValueError, RecursionError):
+                        self.close_connection = True
+                        self._json({"error": "meta"}, 400)
+                        return
+                    if not isinstance(parsed_header, dict):
+                        self.close_connection = True
+                        self._json({"error": "meta"}, 400)
+                        return
+                    header_meta = parsed_header
+                    for field in ("subject", "kind", "school_year",
+                                  "note", "sha256"):
+                        if field in header_meta and \
+                                not isinstance(header_meta[field], str):
+                            self.close_connection = True
+                            self._json({"error": "meta"}, 400)
+                            return
+                    for field in ("chapter", "lesson"):
+                        if field in header_meta and \
+                                header_meta[field] is not None and \
+                                type(header_meta[field]) is not int:
+                            self.close_connection = True
+                            self._json({"error": "meta"}, 400)
+                            return
+                    if "tags" in header_meta and not (
+                            isinstance(header_meta["tags"], list)
+                            and all(isinstance(t, str)
+                                    for t in header_meta["tags"])):
+                        self.close_connection = True
+                        self._json({"error": "meta"}, 400)
+                        return
+
+            def _hint_str(key, param):
+                if key in header_meta:
+                    return header_meta[key]
+                return (query.get(param) or [None])[0]
+
+            kind_hint = _hint_str("kind", "kind")
+            lesson_hint = header_meta["lesson"] if "lesson" in header_meta \
+                else _int_param(query, "lesson")
+            subject_hint = _hint_str("subject", "subject")
+            if isinstance(subject_hint, str):
+                subject_hint = clean_text(subject_hint, 200) or None
+            if is_sync and kind_hint:
                 resolved_kind = db.resolve_kind(kind_hint)
                 if resolved_kind is None:
                     self.close_connection = True   # body unread
                     self._json({"error": "kind"}, 400)
                     return
                 meta["kind"] = resolved_kind
-            if lesson_hint is not None:
+            if is_sync and lesson_hint is not None:
                 meta["lesson"] = lesson_hint
             if subject_hint:
                 meta["subject"] = subject_hint
@@ -646,10 +918,13 @@ def _make_handler(server: ShareServer):
             # the other hints; sha256 is required and must be 64 hex
             # (checked again against the staged bytes below — a sync
             # client always knows the hash it is sending).
-            chapter_hint = _int_param(query, "chapter")
-            school_year_hint = (query.get("school_year") or [None])[0]
-            note_hint = (query.get("note") or [None])[0]
-            expected_sha = ((query.get("sha256") or [""])[0] or "")
+            chapter_hint = header_meta["chapter"] \
+                if "chapter" in header_meta else _int_param(query, "chapter")
+            school_year_hint = _hint_str("school_year", "school_year")
+            note_hint = _hint_str("note", "note")
+            tags_list = header_meta["tags"] if "tags" in header_meta \
+                else (query.get("tag") or [])
+            expected_sha = _hint_str("sha256", "sha256") or ""
             expected_sha = expected_sha.strip().lower()
             if is_sync:
                 if not re.fullmatch(r"[0-9a-f]{64}", expected_sha):
@@ -658,9 +933,11 @@ def _make_handler(server: ShareServer):
                     return
                 if chapter_hint is not None:
                     meta["chapter"] = chapter_hint
-                if school_year_hint:
-                    meta["school_year"] = school_year_hint.strip()
-                meta["tags"] = query.get("tag") or []
+                cleaned_year = clean_text(school_year_hint, 50)
+                if cleaned_year:
+                    meta["school_year"] = cleaned_year
+                meta["tags"] = [clean_text(t, 100) for t in tags_list]
+                meta["tags"] = [t for t in meta["tags"] if t][:50]
             safe_suffix = re.sub(r"[^A-Za-z0-9._-]", "", Path(name).suffix)[:16]
             try:
                 fd, tmp_name = tempfile.mkstemp(prefix="darspack-upload-",
@@ -674,12 +951,16 @@ def _make_handler(server: ShareServer):
                 try:
                     with os.fdopen(fd, "wb") as f:
                         remaining = length
+                        started_at = time.monotonic()
                         while remaining:
                             if server._stopping:
                                 # M12: sharing was stopped mid-upload — stop
                                 # reading now; the partial temp file is removed
                                 # by the finally below, nothing is imported.
                                 break
+                            if time.monotonic() - started_at >= \
+                                    server.transfer_timeout_seconds:
+                                break   # total-transfer deadline
                             chunk = self.rfile.read(min(1 << 20, remaining))
                             if not chunk:
                                 break
@@ -760,7 +1041,7 @@ def _make_handler(server: ShareServer):
                     "subject": subject_hint, "chapter": chapter_hint,
                     "lesson": lesson_hint, "kind": kind_hint,
                     "school_year": school_year_hint, "note": note_hint,
-                    "tags": query.get("tag") or []})
+                    "tags": tags_list})
                 try:
                     if result.status == "imported" and result.file_id:
                         applied = apply_full_meta(
@@ -769,10 +1050,14 @@ def _make_handler(server: ShareServer):
                                       "meta_applied": applied,
                                       "meta_conflicts": [], "rows": 1})
                     elif result.status == "duplicate":
-                        merged = apply_fill(_library().conn,
-                                            expected_sha, clean)
+                        merged = apply_fill(
+                            _library().conn, expected_sha, clean,
+                            file_id=result.existing_id,
+                            files_dir=_library().files_dir)
                         reply.update({"sha256": expected_sha,
-                                      "meta_applied": merged["applied"],
+                                      "meta_applied": sorted(
+                                          set(merged["applied"])
+                                          | set(result.filled or [])),
                                       "meta_conflicts": merged["conflicts"],
                                       "rows": merged["rows"]})
                     else:
@@ -804,11 +1089,20 @@ def _make_handler(server: ShareServer):
             if not self._pin_ok():
                 self.close_connection = True   # body unread
                 return
+            if server.read_only:
+                self.close_connection = True
+                self._json({"error": "readonly"}, 403)
+                return
+            denied = server.admit_write(self.client_address[0])
+            if denied is not None:
+                self.close_connection = True
+                self._json({"error": denied}, 429)
+                return
             try:
                 length = int(self.headers.get("Content-Length") or 0)
             except ValueError:
                 length = -1
-            if not 0 < length <= 65536:
+            if not 0 < length <= MAX_SYNC_META_BYTES:
                 self.close_connection = True
                 self._json({"error": "size"}, 413)
                 return
@@ -830,7 +1124,7 @@ def _make_handler(server: ShareServer):
                 return
             try:
                 payload = json.loads(body.decode("utf-8"))
-            except (UnicodeDecodeError, json.JSONDecodeError):
+            except (UnicodeDecodeError, ValueError, RecursionError):
                 self._json({"error": "json"}, 400)
                 return
             if not isinstance(payload, dict):
@@ -841,26 +1135,46 @@ def _make_handler(server: ShareServer):
             if not re.fullmatch(r"[0-9a-f]{64}", sha):
                 self._json({"error": "sha"}, 400)
                 return
+            # Idempotent replay: a flaky-Wi-Fi retry of a request this
+            # session already applied gets the recorded answer back
+            # instead of a second apply (and a second log row).
+            replay_key = hashlib.sha256(body).digest()
+            cached = server._sync_meta_replay_get(replay_key)
+            if cached is not None:
+                self._json(cached)
+                return
+            try:
+                meta = _validate_sync_meta_payload(payload)
+            except (ValueError, TypeError, RecursionError):
+                self._json({"error": "meta"}, 400)
+                return
+            file_id = meta.pop("file_id", None)
             from ..core import db as _db
             from ..web.sync import apply_fill
-            meta = {k: v for k, v in payload.items() if k != "sha256"}
             try:
-                result = apply_fill(_library().conn, sha, meta)
+                result = apply_fill(_library().conn, sha, meta,
+                                    file_id=file_id,
+                                    files_dir=_library().files_dir)
             except sqlite3.OperationalError as exc:
                 if "locked" not in str(exc) and "busy" not in str(exc):
                     raise
                 self._json({"error": "busy"}, 503)
                 return
+            except Exception:  # noqa: BLE001 - hostile input, plain 400
+                self._json({"error": "meta"}, 400)
+                return
             if result["rows"] == 0:
                 self._json({"error": "not found", "sha256": sha}, 404)
                 return
+            response = {"sha256": sha, **result}
+            server._sync_meta_replay_put(replay_key, response)
             try:
                 with _library().conn:
                     _db.log(_library().conn, "sync_meta",
                             f"{sha[:12]} applied={','.join(result['applied'])}")
             except sqlite3.OperationalError:
                 pass  # the JSON answer below is already decided
-            self._json({"sha256": sha, **result})
+            self._json(response)
 
         # ---- file routes ----------------------------------------------
 
@@ -917,14 +1231,51 @@ def _make_handler(server: ShareServer):
             if row is None:
                 self._json({"error": "not found"}, 404)
                 return
-            path = _library().stored_path(row)
+            # The catalog row is data, not a trusted path: only a plain
+            # stored name contained in files/ may be served.
+            path = safe_stored_path(_library().files_dir,
+                                    row["stored_name"])
+            if path is None:
+                self._json({"error": "file missing"}, 404)
+                return
             try:
                 if not path.is_file():
                     self._json({"error": "file missing"}, 404)
                     return
-                size = path.stat().st_size
+                stat = path.stat()
+                size = stat.st_size
             except OSError:
                 self._json({"error": "file missing"}, 404)
+                return
+            row_sha = row["sha256"] or ""
+            if re.fullmatch(r"[0-9a-f]{64}", row_sha):
+                etag = f'"{row_sha}-{size}"'
+            else:
+                etag = f'"{size}-{stat.st_mtime_ns}"'
+
+            def _etag_matches(header_value: str) -> bool:
+                for candidate in header_value.split(","):
+                    candidate = candidate.strip()
+                    if candidate.startswith("W/"):
+                        candidate = candidate[2:]
+                    if candidate in (etag, "*"):
+                        return True
+                return False
+
+            def _file_security_headers() -> None:
+                self.send_header("X-Content-Type-Options", "nosniff")
+                self.send_header("Cache-Control", "private, no-store")
+                self.send_header(
+                    "Content-Security-Policy",
+                    "default-src 'none'; sandbox")
+                self.send_header("ETag", etag)
+
+            if_none_match = self.headers.get("If-None-Match")
+            if if_none_match is not None and _etag_matches(if_none_match):
+                self.send_response(304)
+                _file_security_headers()
+                self.send_header("Content-Length", "0")
+                self.end_headers()
                 return
             # M11: a phone on flaky school Wi-Fi resumes a failed download
             # instead of restarting from zero. Single ranges only — a
@@ -932,10 +1283,15 @@ def _make_handler(server: ShareServer):
             start, end = 0, size - 1
             status = 200
             range_header = self.headers.get("Range")
+            if_range = self.headers.get("If-Range")
+            if range_header is not None and if_range is not None and \
+                    not _etag_matches(if_range):
+                range_header = None      # stale validator: serve in full
             if range_header is not None:
                 parsed = _parse_range(range_header, size)
                 if parsed is None:
                     self.send_response(416)
+                    _file_security_headers()
                     self.send_header("Content-Range", f"bytes */{size}")
                     self.send_header("Content-Length", "0")
                     self.end_headers()
@@ -964,22 +1320,27 @@ def _make_handler(server: ShareServer):
             self.send_header("Content-Type", ctype)
             self.send_header("Content-Disposition",
                              f"{disposition}; filename*=UTF-8''{name}")
+            _file_security_headers()
             self.send_header("Accept-Ranges", "bytes")
             if status == 206:
                 self.send_header("Content-Range",
                                  f"bytes {start}-{end}/{size}")
             self.send_header("Content-Length", str(length))
             self.end_headers()
+            remaining = length
             try:
                 with open(path, "rb") as f:
                     f.seek(start)
-                    remaining = length
+                    began = time.monotonic()
                     while remaining > 0:
                         if server._stopping:
                             # M12: sharing was stopped mid-download — stop
                             # sending; the client just sees a cut-off
                             # download it can resume with Range.
                             break
+                        if time.monotonic() - began >= \
+                                server.transfer_timeout_seconds:
+                            break           # total-transfer deadline
                         chunk = f.read(min(1 << 20, remaining))
                         if not chunk:
                             break
@@ -989,13 +1350,18 @@ def _make_handler(server: ShareServer):
                 # M11: the phone went away mid-download (walked out of
                 # Wi-Fi range, closed the tab) — that is normal here, not
                 # a crash: swallow it and let the handler close quietly.
-                pass
+                self.close_connection = True
+                remaining = 1               # body is short either way
             except OSError:
                 # The file was deleted or locked between the stat above
                 # and this open/read. Headers with an exact
                 # Content-Length are already on the wire, so the body
                 # will be short — this connection must not be reused
                 # (keep-alive would misparse the next response).
+                self.close_connection = True
+            if remaining > 0:
+                # Short body under an exact Content-Length: reuse would
+                # desync keep-alive, so this connection ends here.
                 self.close_connection = True
             if server._stopping:
                 self.close_connection = True

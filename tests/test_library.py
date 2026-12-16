@@ -565,7 +565,7 @@ def test_empty_trash_meta_matching_is_json_aware(tmp_path, monkeypatch):
 def test_health_check_returns_count_and_logs(tmp_path):
     """health_check's return value is the UI's «n فایل مشکل دارد» number,
     and the healthcheck log row is the audit trail — both pinned here.
-    The healing pass counts the cleared flag too."""
+    Healing a cleared flag does not count as a missing file."""
     root = tmp_path / "lib"
     src1 = tmp_path / "doc1.pdf"
     src1.write_bytes(b"data1")
@@ -583,9 +583,9 @@ def test_health_check_returns_count_and_logs(tmp_path):
             "SELECT detail FROM activity_log WHERE action='healthcheck'"
             " ORDER BY id DESC").fetchone()["detail"]
         assert "missing=1" in detail
-        # restore the file: the heal (clearing the flag) also counts
+        # restore the file: healing the flag is not a missing file
         (lib.files_dir / stored).write_bytes(b"data1")
-        assert lib.health_check() == 1
+        assert lib.health_check() == 0
         assert lib.conn.execute(
             "SELECT available FROM files WHERE stored_name=?",
             (stored,)).fetchone()["available"] == 1

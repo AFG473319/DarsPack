@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import datetime as _dt
 import sqlite3
+import threading
 
 # Keep in lockstep with SCHEMA's CHECK constraint on files.kind.
 ALLOWED_KINDS = ("جزوه", "نمونه‌سوال", "کاربرگ", "تکلیف", "سایر")
@@ -70,6 +71,8 @@ CREATE TABLE IF NOT EXISTS files (
 );
 CREATE INDEX IF NOT EXISTS idx_files_sha       ON files(sha256);
 CREATE INDEX IF NOT EXISTS idx_files_name_norm ON files(name_norm);
+CREATE INDEX IF NOT EXISTS idx_files_subject   ON files(subject_id);
+CREATE INDEX IF NOT EXISTS idx_files_available ON files(available);
 CREATE TABLE IF NOT EXISTS tags (
   id         INTEGER PRIMARY KEY,
   name       TEXT NOT NULL,
@@ -86,6 +89,7 @@ CREATE TABLE IF NOT EXISTS activity_log (
   action TEXT NOT NULL,                      -- import / export / verify / share …
   detail TEXT DEFAULT ''
 );
+CREATE INDEX IF NOT EXISTS idx_log_ts ON activity_log(ts);
 CREATE TABLE IF NOT EXISTS hint_rules (
   token      TEXT PRIMARY KEY,               -- one normalized token from a filename stem
   subject_id INTEGER REFERENCES subjects(id),
@@ -125,11 +129,18 @@ def connect(db_path) -> sqlite3.Connection:
     return conn
 
 
+# Serializes first-open schema setup between threads of this process;
+# cross-process races rely on IF NOT EXISTS / guarded ALTERs below and
+# SQLite's busy timeout.
+_SCHEMA_LOCK = threading.Lock()
+
+
 def init_schema(conn: sqlite3.Connection) -> None:
     """Create all tables if missing, then migrate; safe to call on every open."""
-    conn.executescript(SCHEMA)
-    conn.commit()
-    migrate(conn)
+    with _SCHEMA_LOCK:
+        conn.executescript(SCHEMA)
+        conn.commit()
+        migrate(conn)
 
 
 # --- schema migrations (INF-1) ---------------------------------------------
@@ -139,7 +150,10 @@ def init_schema(conn: sqlite3.Connection) -> None:
 # each inside a transaction, and the version is bumped only after success,
 # so an interrupted migration simply re-runs on the next open.
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
+
+#: activity_log rows kept; the oldest are trimmed past this bound.
+MAX_ACTIVITY_LOG_ROWS = 10000
 
 
 def _has_column(conn: sqlite3.Connection, table: str, column: str) -> bool:
@@ -161,7 +175,27 @@ def migrate(conn: sqlite3.Connection) -> None:
     for target in range(version + 1, SCHEMA_VERSION + 1):
         with conn:                      # one transaction per migration step
             if target == 1 and not _has_column(conn, "files", "lesson"):
-                conn.execute("ALTER TABLE files ADD COLUMN lesson INTEGER")
+                try:
+                    conn.execute("ALTER TABLE files ADD COLUMN lesson INTEGER")
+                except sqlite3.OperationalError:
+                    # a concurrent first-open in another process may have
+                    # added it between the check and the ALTER
+                    if not _has_column(conn, "files", "lesson"):
+                        raise
+            if target == 3:
+                # Indexes also live in SCHEMA (created on every open);
+                # repeating them here keeps an old catalog that skipped
+                # straight to migrate() covered, and trims the log.
+                conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_files_subject"
+                    " ON files(subject_id)")
+                conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_files_available"
+                    " ON files(available)")
+                conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_log_ts"
+                    " ON activity_log(ts)")
+                _trim_activity_log(conn)
             if target == 2:
                 # Carry the old single-winner rules over as votes; the
                 # hint_votes table itself comes from SCHEMA above.
@@ -173,11 +207,23 @@ def migrate(conn: sqlite3.Connection) -> None:
             log(conn, "migrate", f"schema v{target}")
 
 
+def _trim_activity_log(conn: sqlite3.Connection) -> None:
+    """Drop the oldest activity rows beyond MAX_ACTIVITY_LOG_ROWS."""
+    count = conn.execute("SELECT COUNT(*) c FROM activity_log").fetchone()["c"]
+    excess = count - MAX_ACTIVITY_LOG_ROWS
+    if excess > 0:
+        conn.execute(
+            """DELETE FROM activity_log WHERE id IN
+                 (SELECT id FROM activity_log ORDER BY id LIMIT ?)""",
+            (excess,))
+
+
 def log(conn: sqlite3.Connection, action: str, detail: str = "") -> None:
-    """Append one row to the user-activity log."""
+    """Append one row to the user-activity log (bounded, oldest trimmed)."""
     now = _dt.datetime.now().isoformat(timespec="seconds")
     conn.execute("INSERT INTO activity_log(ts, action, detail) VALUES (?,?,?)",
                  (now, action, detail))
+    _trim_activity_log(conn)
 
 
 def get_or_create(conn: sqlite3.Connection, table: str, name: str) -> int | None:
@@ -188,7 +234,15 @@ def get_or_create(conn: sqlite3.Connection, table: str, name: str) -> int | None
     constants, but an assert here closes the SQL-injection question forever.
     """
     assert table in {"subjects", "teachers", "tags"}, f"unknown table {table!r}"
-    from .normalize import match_key  # local import avoids a cycle at import time
+    if not isinstance(name, str):
+        return None
+    # local import avoids a cycle at import time
+    from .normalize import (MAX_SUBJECT_LEN, MAX_TAG_LEN, match_key,
+                            sanitize_text)
+    # Stored names pass through the ingress sanitizer: control/bidi
+    # characters are stripped and overlong names fail loudly.
+    cap = MAX_TAG_LEN if table == "tags" else MAX_SUBJECT_LEN
+    name = sanitize_text(name, cap, field="name")
     key = match_key(name)
     if not key:
         return None

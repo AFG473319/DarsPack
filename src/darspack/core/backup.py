@@ -18,6 +18,11 @@ Fixed 2026-11-17 for NEW backups (stored_names=True); for backups made
 BEFORE that day, Library.sweep_orphans()'s rescue pass re-homes the
 friendly-labelled copies by SHA-256 on the next open, so the manual
 restore below is safe for them too. See tests/test_backup.py.
+
+The ZIP is NOT encrypted: anyone who can read the file can read the
+catalog and every backed-up lesson. Keep the backup media somewhere
+trusted (the flash drive the restore guide recommends), not in a
+shared folder.
 """
 from __future__ import annotations
 
@@ -29,7 +34,7 @@ from pathlib import Path
 
 import jdatetime
 
-from .manifest import export_package
+from .manifest import _verify_written_zip, export_package
 
 _RESTORE_GUIDE = """بازگردانی پشتیبان درس‌پک — راهنما
 =================================
@@ -84,6 +89,27 @@ def backup_filename(today=None, directory=None) -> str:
     return name
 
 
+def _claim_backup_path(out_path) -> Path:
+    """Atomically reserve `out_path` with O_EXCL, suffixing -2, -3, …
+    until a free name is claimed. The caller replaces the empty
+    placeholder on success and removes it on failure, so two backups
+    started at the same moment can never claim the same file."""
+    out_path = Path(out_path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    candidate = out_path
+    n = 2
+    while True:
+        try:
+            fd = os.open(candidate, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+        except FileExistsError:
+            stem = out_path.stem
+            candidate = out_path.with_name(f"{stem}-{n}{out_path.suffix}")
+            n += 1
+            continue
+        os.close(fd)
+        return candidate
+
+
 def backup_library(lib, out_path, progress=None) -> dict:
     """Write the one-click backup ZIP; returns the export info dict.
 
@@ -95,12 +121,25 @@ def backup_library(lib, out_path, progress=None) -> dict:
     The ZIP is built as a temp file next to the destination and moved into
     place only on success, so a failed backup never leaves a half-written
     ZIP with a valid-looking name, and a file that already sits at
-    out_path is never destroyed by a failed run. Files the catalog lists
+    out_path is never destroyed by a failed run. The destination name is
+    claimed atomically (O_EXCL, with a counter suffix when taken), so a
+    second backup can never overwrite the first — including a same-day
+    retry racing the first run. The destination may not live inside the
+    library itself or on top of catalog.db. The finished ZIP is reopened
+    and CRC-checked before success is reported. Files the catalog lists
     but whose disk copy is gone are skipped (reported as ``missing`` in
     the returned info) instead of aborting the whole backup.
     """
     out_path = Path(out_path)
-    out_path.parent.mkdir(parents=True, exist_ok=True)
+    resolved_out = out_path.resolve()
+    root = Path(lib.root).resolve()
+    if resolved_out == Path(lib.db_path).resolve() \
+            or resolved_out.is_relative_to(root):
+        raise ValueError(
+            "مقصد پشتیبان داخل پوشه‌ی کتابخانه است؛ یک جای دیگر "
+            "(مثلاً فلش) برای فایل پشتیبان انتخاب کنید")
+    claimed: Path | None = _claim_backup_path(out_path)
+    out_path = claimed
     tmp_zip: Path | None = None
     try:
         with tempfile.TemporaryDirectory() as td:
@@ -152,12 +191,24 @@ def backup_library(lib, out_path, progress=None) -> dict:
                     zf.writestr("RESTORE-راهنما.txt", _RESTORE_GUIDE)
             finally:
                 snap_conn.close()
+        # Reopen the finished archive (both halves included) before
+        # reporting success: a backup that cannot be read back is a
+        # failure, however good the first half looked.
+        if not _verify_written_zip(
+                tmp_zip, {"manifest.json", "index.html", "catalog.db",
+                          "RESTORE-راهنما.txt"}):
+            raise RuntimeError(
+                "پشتیبان نوشته‌شده سالم نیست و تحویل داده نشد؛ "
+                "دیسک یا رسانه‌ی مقصد را بررسی کنید")
         os.replace(tmp_zip, out_path)
         tmp_zip = None
+        claimed = None        # the placeholder was replaced by the ZIP
         info["path"] = str(out_path)
         return info
     finally:
-        # Only ever remove the temp file this run created; a pre-existing
-        # file at out_path is left exactly as it was.
+        # Only ever remove files this run created; a pre-existing
+        # file at the requested destination is left exactly as it was.
         if tmp_zip is not None and tmp_zip.exists():
             tmp_zip.unlink(missing_ok=True)
+        if claimed is not None and claimed.exists():
+            claimed.unlink(missing_ok=True)

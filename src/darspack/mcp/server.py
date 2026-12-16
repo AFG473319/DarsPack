@@ -12,6 +12,7 @@ import argparse
 import json
 import os
 import sys
+import zipfile
 from pathlib import Path
 
 from ..core import db
@@ -25,6 +26,7 @@ from ..core.search import search
 from ..core.stats import library_stats
 from ..core.suggest import suggest, learn_hint, load_hints
 from ..paths import default_library_path, user_documents_dir
+from ..web.sync import safe_stored_path
 from .extractor import extract_preview
 
 DEFAULT_LIBRARY_PATH = default_library_path()
@@ -60,14 +62,89 @@ READ_ONLY_TOOLS = frozenset({
 LIMIT_MIN, LIMIT_MAX = 1, 200
 MAX_CHARS_MIN, MAX_CHARS_MAX = 100, 10_000
 
+#: Work bounds for the expensive/write tools. An agent-supplied batch or
+#: export list is untrusted input size; verify hashes every member of a
+#: zip before answering, so its package size/member count are bounded
+#: before the core verifier starts.
+MAX_BATCH_ITEMS = 200
+MAX_EXPORT_FILES = 200
+MAX_EXPORT_BYTES = 512 * 1024 * 1024
+MAX_VERIFY_PACKAGE_BYTES = 1024 * 1024 * 1024
+MAX_VERIFY_MEMBERS = 10_000
+MAX_VERIFY_TOTAL_UNCOMPRESSED = 2 * 1024 * 1024 * 1024
+MAX_STDIO_LINE_BYTES = 1_000_000
+MAX_BATCH_REQUESTS = 100
+MAX_BATCH_DEPTH = 3
+MAX_SUBJECT_CHARS = 200
+MAX_TAG_CHARS = 100
+MAX_TAGS = 50
+MAX_NOTE_CHARS = 2_000
+MAX_SCHOOL_YEAR_CHARS = 50
+MAX_QUERY_CHARS = 500
+MAX_PATH_CHARS = 4_096
+MAX_LISTED_ITEMS = 1_000
+
+_SQLITE_INT_MAX = (1 << 63) - 1
+_BIDI_CONTROLS = frozenset(
+    "\u200e\u200f\u202a\u202b\u202c\u202d\u202e"
+    "\u2066\u2067\u2068\u2069\ufeff"
+)
+
 
 def _clamp_int(value, default: int, lo: int, hi: int) -> int:
     """Coerce an agent-supplied int into [lo, hi]; fall back to default."""
+    if isinstance(value, bool) or isinstance(value, float):
+        return default
     try:
         number = int(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return default
     return max(lo, min(hi, number))
+
+
+def _strict_int_id(value) -> int | None:
+    """A file id exactly as JSON integers arrive: type int (never bool,
+    float or digit-string), within SQLite's range, non-negative."""
+    if type(value) is not int:
+        return None
+    return value if 0 <= value <= _SQLITE_INT_MAX else None
+
+
+def _strip_controls(text: str, *, multiline: bool = False) -> str:
+    kept = []
+    for ch in text:
+        code = ord(ch)
+        if ch in _BIDI_CONTROLS:
+            continue
+        if code < 32 or 127 <= code <= 159:
+            if multiline and ch in ("\n", "\t"):
+                kept.append(ch)
+            continue
+        kept.append(ch)
+    return "".join(kept)
+
+
+def _batch_depth_exceeds(req) -> bool:
+    """True when lists nest (a batch inside a batch…) deeper than
+    MAX_BATCH_DEPTH. Iterative: the check itself must not recurse."""
+    stack = [(req, 0)]
+    while stack:
+        node, depth = stack.pop()
+        if isinstance(node, list):
+            if depth > MAX_BATCH_DEPTH:
+                return True
+            stack.extend((item, depth + 1) for item in node)
+    return False
+
+
+def _bounded_text(value, max_chars: int, *,
+                  multiline: bool = False) -> str | None:
+    """Cleaned text, or None when the value is not a string or the
+    cleaned text exceeds ``max_chars``."""
+    if not isinstance(value, str):
+        return None
+    cleaned = _strip_controls(value, multiline=multiline).strip()
+    return cleaned if len(cleaned) <= max_chars else None
 
 
 def _is_valid_chapter_lesson(value) -> bool:
@@ -364,12 +441,24 @@ class DarsPackMcpServer:
     # --- Tool handlers ---
 
     def tool_list_subjects(self, args: dict) -> dict:
-        rows = self.lib.conn.execute("SELECT id, name FROM subjects ORDER BY name").fetchall()
-        return {"subjects": [{"id": r["id"], "name": r["name"]} for r in rows]}
+        rows = self.lib.conn.execute(
+            "SELECT id, name FROM subjects ORDER BY name LIMIT ?",
+            (MAX_LISTED_ITEMS + 1,)).fetchall()
+        return {"subjects": [{"id": r["id"], "name": r["name"]}
+                             for r in rows[:MAX_LISTED_ITEMS]],
+                "truncated": len(rows) > MAX_LISTED_ITEMS}
 
     def tool_add_subject(self, args: dict) -> dict:
-        name = args.get("name", "").strip()
+        raw = args.get("name")
+        name = _bounded_text(raw, MAX_SUBJECT_CHARS) if \
+            isinstance(raw, str) else None
+        if raw is not None and not isinstance(raw, str):
+            return {"error": "Subject name must be a string"}
         if not name:
+            if isinstance(raw, str) and \
+                    len(_strip_controls(raw).strip()) > MAX_SUBJECT_CHARS:
+                return {"error": "Subject name is too long "
+                                 f"(max {MAX_SUBJECT_CHARS} characters)"}
             return {"error": "Subject name cannot be empty"}
         with self.lib.conn:
             sid = db.get_or_create(self.lib.conn, "subjects", name)
@@ -403,14 +492,30 @@ class DarsPackMcpServer:
 
     def tool_search_files(self, args: dict) -> dict:
         query = args.get("query", "")
+        if query is not None and not isinstance(query, str):
+            return {"error": "query must be a string"}
+        if isinstance(query, str):
+            query = _bounded_text(query, MAX_QUERY_CHARS)
+            if query is None:
+                return {"error": "query is too long"}
         subject_name = args.get("subject")
         kind = args.get("kind")
+        if kind is not None:
+            if not isinstance(kind, str):
+                return {"error": "kind must be a string"}
+            kind = _bounded_text(kind, 100)
+            if kind is None:
+                return {"error": "kind is too long"}
+            kind = kind or None
         limit = _clamp_int(args.get("limit", 20), 20, LIMIT_MIN, LIMIT_MAX)
 
         subject_id = None
         if subject_name:
             if not isinstance(subject_name, str):
                 return {"error": "subject must be a string"}
+            subject_name = _bounded_text(subject_name, MAX_SUBJECT_CHARS)
+            if subject_name is None:
+                return {"error": "subject is too long"}
             s_row = self.lib.conn.execute(
                 "SELECT id FROM subjects WHERE normalized=?", (match_key(subject_name),)
             ).fetchone()
@@ -437,20 +542,19 @@ class DarsPackMcpServer:
         return {"results": items}
 
     def tool_preview_file(self, args: dict) -> dict:
-        raw_fid = args.get("file_id")
-        if isinstance(raw_fid, bool):
+        fid = _strict_int_id(args.get("file_id"))
+        if fid is None:
             return {"error": "file_id is required and must be an integer"}
-        try:
-            fid = int(raw_fid)
-        except (TypeError, ValueError):
-            return {"error": "file_id is required and must be an integer"}
-        if fid < 0 or fid > (1 << 63) - 1:
-            return {"error": f"File with id {fid} not found"}
         row = self.lib.conn.execute("SELECT * FROM files WHERE id=?", (fid,)).fetchone()
         if not row:
             return {"error": f"File with id {fid} not found"}
 
-        stored_file = self.lib.stored_path(row)
+        # A crafted catalog row must not turn the preview into a read
+        # of a file outside the library's files/ folder.
+        stored_file = safe_stored_path(self.lib.files_dir,
+                                       row["stored_name"])
+        if stored_file is None:
+            return {"error": "stored file is unavailable"}
         max_chars = _clamp_int(
             args.get("max_chars", 1500), 1500, MAX_CHARS_MIN, MAX_CHARS_MAX
         )
@@ -466,12 +570,16 @@ class DarsPackMcpServer:
         }
 
     def tool_classify_file(self, args: dict) -> dict:
-        try:
-            fid = int(args["file_id"])
-        except (KeyError, TypeError, ValueError):
+        fid = _strict_int_id(args.get("file_id"))
+        if fid is None:
             return {"error": "file_id is required and must be an integer"}
-        subject = args.get("subject")
-        subject = subject.strip() if isinstance(subject, str) else ""
+        raw_subject = args.get("subject")
+        subject = _bounded_text(raw_subject, MAX_SUBJECT_CHARS) \
+            if isinstance(raw_subject, str) else ""
+        if isinstance(raw_subject, str) and not subject and \
+                _strip_controls(raw_subject).strip():
+            return {"error": "Subject name is too long "
+                             f"(max {MAX_SUBJECT_CHARS} characters)"}
         if not subject:
             return {"error": "Subject name cannot be empty"}
         chapter = args.get("chapter")
@@ -482,6 +590,8 @@ class DarsPackMcpServer:
             return {"error": "Lesson must be an integer between 1 and 40"}
         kind = args.get("kind")
         resolved_kind = None
+        if kind is not None and not isinstance(kind, str):
+            return {"error": "kind must be a string"}
         if kind is not None and kind != "":
             resolved_kind = db.resolve_kind(kind)
             if resolved_kind is None:
@@ -492,15 +602,32 @@ class DarsPackMcpServer:
                     )
                 }
         school_year = args.get("school_year")
-        if school_year is not None and not isinstance(school_year, str):
-            return {"error": "school_year must be a string"}
+        if school_year is not None:
+            if not isinstance(school_year, str):
+                return {"error": "school_year must be a string"}
+            school_year = _bounded_text(school_year, MAX_SCHOOL_YEAR_CHARS)
+            if school_year is None:
+                return {"error": "school_year is too long"}
         raw_tags = args.get("tags")
         if raw_tags is not None and not isinstance(raw_tags, list):
             return {"error": "tags must be a list of strings"}
-        tags = raw_tags or []
+        if raw_tags is not None and len(raw_tags) > MAX_TAGS:
+            return {"error": f"tags exceeds the maximum of {MAX_TAGS}"}
+        tags = []
+        for raw_t in raw_tags or []:
+            if not isinstance(raw_t, str):
+                return {"error": "tags must be a list of strings"}
+            cleaned_tag = _bounded_text(raw_t, MAX_TAG_CHARS)
+            if cleaned_tag is None:
+                return {"error": "tag is too long"}
+            tags.append(cleaned_tag)
         note = args.get("note")
-        if note is not None and not isinstance(note, str):
-            return {"error": "note must be a string"}
+        if note is not None:
+            if not isinstance(note, str):
+                return {"error": "note must be a string"}
+            note = _bounded_text(note, MAX_NOTE_CHARS, multiline=True)
+            if note is None:
+                return {"error": "note is too long"}
 
         conn = self.lib.conn
         # Fetch the file FIRST: creating the subject before this check used
@@ -531,10 +658,7 @@ class DarsPackMcpServer:
             # Update tags if provided
             if tags:
                 conn.execute("DELETE FROM file_tags WHERE file_id=?", (fid,))
-                for raw_t in tags:
-                    if not isinstance(raw_t, str):
-                        continue
-                    t = raw_t.strip()
+                for t in tags:
                     if t:
                         tag_id = db.get_or_create(conn, "tags", t)
                         if tag_id is not None:
@@ -565,6 +689,9 @@ class DarsPackMcpServer:
             items = []
         if not isinstance(items, list):
             return {"error": "items must be a list"}
+        if len(items) > MAX_BATCH_ITEMS:
+            return {"error": f"items exceeds the maximum batch size "
+                             f"of {MAX_BATCH_ITEMS}"}
         results = []
         for it in items:
             if not isinstance(it, dict):
@@ -580,7 +707,12 @@ class DarsPackMcpServer:
 
     def tool_import_file(self, args: dict) -> dict:
         src_path = args.get("path")
+        if not isinstance(src_path, str) or not src_path.strip() or \
+                len(src_path) > MAX_PATH_CHARS:
+            return {"error": "path is required and must be a string"}
         keep_dup = args.get("keep_duplicate", False)
+        if not isinstance(keep_dup, bool):
+            return {"error": "keep_duplicate must be a boolean"}
         res = import_file(self.lib, src_path, keep_duplicate=keep_dup)
         return {
             "status": res.status,
@@ -590,12 +722,8 @@ class DarsPackMcpServer:
         }
 
     def tool_trash_file(self, args: dict) -> dict:
-        raw_fid = args.get("file_id")
-        if isinstance(raw_fid, bool):
-            return {"error": "file_id is required and must be an integer"}
-        try:
-            file_id = int(raw_fid)
-        except (TypeError, ValueError):
+        file_id = _strict_int_id(args.get("file_id"))
+        if file_id is None:
             return {"error": "file_id is required and must be an integer"}
         res = self.lib.move_to_trash(file_id)
         return {
@@ -606,13 +734,18 @@ class DarsPackMcpServer:
 
     def tool_list_trash(self, args: dict) -> dict:
         items = self.lib.list_trash()
-        return {"count": len(items), "items": items}
+        return {"count": len(items),
+                "items": items[:MAX_LISTED_ITEMS],
+                "truncated": len(items) > MAX_LISTED_ITEMS}
 
     def tool_restore_trash_file(self, args: dict) -> dict:
         raw_name = args.get("trash_name")
         if not isinstance(raw_name, str) or not raw_name.strip():
             return {"error": "trash_name is required and must be a non-empty string"}
-        trash_name = raw_name.strip()
+        trash_name = _bounded_text(raw_name, 255)
+        if not trash_name or "/" in trash_name or "\\" in trash_name or \
+                trash_name in (".", ".."):
+            return {"error": "trash_name must be a plain file name"}
         res = self.lib.restore_trash_file(trash_name)
         return {
             "status": "success",
@@ -642,28 +775,48 @@ class DarsPackMcpServer:
             }
 
         return {
-            "exact_duplicates": [serialize_group(g) for g in r1_groups],
-            "version_conflicts": [serialize_group(g) for g in r2_groups],
+            "exact_duplicates": [serialize_group(g) for g in
+                                 r1_groups[:MAX_LISTED_ITEMS]],
+            "version_conflicts": [serialize_group(g) for g in
+                                  r2_groups[:MAX_LISTED_ITEMS]],
+            "truncated": len(r1_groups) > MAX_LISTED_ITEMS
+            or len(r2_groups) > MAX_LISTED_ITEMS,
         }
 
     def tool_export_package(self, args: dict) -> dict:
         raw_ids = args.get("file_ids")
         if not isinstance(raw_ids, list):
             return {"error": "file_ids must be a list of integers"}
+        if len(raw_ids) > MAX_EXPORT_FILES:
+            return {"error": f"file_ids exceeds the maximum of "
+                             f"{MAX_EXPORT_FILES}"}
         file_ids = []
         for fid in raw_ids:
-            if isinstance(fid, bool):
+            strict = _strict_int_id(fid)
+            if strict is None:
                 return {"error": "file_ids must contain integers"}
-            try:
-                file_ids.append(int(fid))
-            except (TypeError, ValueError):
-                return {"error": "file_ids must contain integers"}
+            file_ids.append(strict)
         raw_out = args.get("output_path")
-        if not isinstance(raw_out, str) or not raw_out.strip():
+        if not isinstance(raw_out, str) or not raw_out.strip() or \
+                len(raw_out) > MAX_PATH_CHARS:
             return {"error": "output_path is required"}
         out_path = Path(raw_out)
         if not file_ids:
             return {"error": "file_ids cannot be empty"}
+        # Bounds before any zip is written: catalogued bytes, and only
+        # plain contained stored names may be packed.
+        marks = ",".join("?" * len(file_ids))
+        total_bytes = 0
+        for row in self.lib.conn.execute(
+                f"SELECT stored_name, size_bytes FROM files "
+                f"WHERE id IN ({marks})", file_ids):
+            if safe_stored_path(self.lib.files_dir,
+                                row["stored_name"]) is None:
+                return {"error": "a selected file is unavailable"}
+            total_bytes += row["size_bytes"] or 0
+        if total_bytes > MAX_EXPORT_BYTES:
+            return {"error": f"export exceeds the maximum of "
+                             f"{MAX_EXPORT_BYTES} bytes"}
 
         out_path.parent.mkdir(parents=True, exist_ok=True)
         info = export_package(self.lib.conn, self.lib.files_dir, file_ids, out_path)
@@ -678,11 +831,34 @@ class DarsPackMcpServer:
 
     def tool_verify_package(self, args: dict) -> dict:
         raw_pkg = args.get("package_path")
-        if not isinstance(raw_pkg, str) or not raw_pkg.strip():
+        if not isinstance(raw_pkg, str) or not raw_pkg.strip() or \
+                len(raw_pkg) > MAX_PATH_CHARS:
             return {"error": "package_path is required"}
         pkg_path = Path(raw_pkg)
         if not pkg_path.is_file():
             return {"error": f"Package file not found: {pkg_path}"}
+        try:
+            if pkg_path.stat().st_size > MAX_VERIFY_PACKAGE_BYTES:
+                return {"error": "package exceeds the maximum size "
+                                 f"of {MAX_VERIFY_PACKAGE_BYTES} bytes"}
+        except OSError:
+            return {"error": f"Package file not found: {pkg_path}"}
+        # Cheap central-directory bounds before the core verifier
+        # hashes every member: a crafted zip must not turn one
+        # auto-approved read-only call into unbounded work.
+        try:
+            with zipfile.ZipFile(pkg_path) as zf:
+                infos = zf.infolist()
+        except (zipfile.BadZipFile, OSError, RuntimeError):
+            infos = None          # the core verifier reports it
+        if infos is not None:
+            if len(infos) > MAX_VERIFY_MEMBERS:
+                return {"error": "package has too many members "
+                                 f"(max {MAX_VERIFY_MEMBERS})"}
+            if sum(i.file_size for i in infos) > \
+                    MAX_VERIFY_TOTAL_UNCOMPRESSED:
+                return {"error": "package expands beyond the maximum "
+                                 f"of {MAX_VERIFY_TOTAL_UNCOMPRESSED} bytes"}
         report = verify_package(pkg_path)
         return {
             "ok": report.ok,
@@ -690,7 +866,11 @@ class DarsPackMcpServer:
         }
 
     def tool_backup_library(self, args: dict) -> dict:
-        out_dir = Path(args.get("output_dir") or user_documents_dir())
+        raw_dir = args.get("output_dir")
+        if raw_dir is not None and (not isinstance(raw_dir, str)
+                                    or len(raw_dir) > MAX_PATH_CHARS):
+            return {"error": "output_dir must be a string path"}
+        out_dir = Path(raw_dir or user_documents_dir())
         out_dir.mkdir(parents=True, exist_ok=True)
         out_file = out_dir / backup_filename(directory=out_dir)
         info = backup_library(self.lib, out_file)
@@ -721,11 +901,22 @@ class DarsPackMcpServer:
 
     # --- Dispatch JSON-RPC methods ---
 
-    def handle_request(self, req: dict | list) -> dict | list | None:
+    def handle_request(self, req: dict | list,
+                       _depth: int = 0) -> dict | list | None:
         """Handle one JSON-RPC message (or a batch array) and return a reply."""
         if isinstance(req, list):
+            # Bounded batches: item count capped, and list nesting
+            # measured iteratively at the top level so a recursively
+            # nested array is one error reply instead of recursion.
+            if len(req) > MAX_BATCH_REQUESTS or _depth > MAX_BATCH_DEPTH \
+                    or (_depth == 0 and _batch_depth_exceeds(req)):
+                return {
+                    "jsonrpc": "2.0",
+                    "id": None,
+                    "error": {"code": -32600, "message": "Invalid Request"},
+                }
             # JSON-RPC 2.0 batches are rare but legal; answer them in order.
-            replies = [self.handle_request(item) for item in req]
+            replies = [self.handle_request(item, _depth + 1) for item in req]
             non_null = [r for r in replies if r is not None]
             return non_null or None
 
@@ -789,6 +980,11 @@ class DarsPackMcpServer:
                 }
                 if name in READ_ONLY_TOOLS:
                     entry["annotations"] = {"readOnlyHint": True}
+                else:
+                    entry["annotations"] = {
+                        "readOnlyHint": False,
+                        "destructiveHint": name == "darspack_trash_file",
+                    }
                 tools_list.append(entry)
             return {"jsonrpc": "2.0", "id": msg_id, "result": {"tools": tools_list}}
 
@@ -970,6 +1166,22 @@ def _write_json_line(payload: dict) -> None:
         sys.stdout.flush()
 
 
+def _read_limited_line(stream, limit: int) -> tuple[bytes, bool]:
+    """One line from a binary stream, bounded: returns (line, False),
+    (b"", True) when the line exceeds ``limit`` bytes (the rest of the
+    line is discarded so the next read starts at a line boundary), or
+    (b"", False) at EOF."""
+    first = stream.readline(limit + 1)
+    if not first:
+        return b"", False
+    if len(first) > limit:
+        # No newline within the limit: drain to the newline (or EOF).
+        while first and not first.endswith(b"\n"):
+            first = stream.readline(65536)
+        return b"", True
+    return first, False
+
+
 def run_stdio_server(library_path: Path | str | None = None) -> None:
     """Run MCP server over standard input/output (line-delimited JSON-RPC)."""
     # Either stream can be None (launched under pythonw or with closed
@@ -989,7 +1201,14 @@ def run_stdio_server(library_path: Path | str | None = None) -> None:
 
     try:
         while True:
-            line = stdin.readline()
+            line, oversized = _read_limited_line(stdin, MAX_STDIO_LINE_BYTES)
+            if oversized:
+                resp = {"jsonrpc": "2.0", "id": None, "error": {
+                    "code": -32700, "message": "Parse error"}}
+                out_data = (json.dumps(resp) + "\n").encode("utf-8")
+                stdout.write(out_data)
+                stdout.flush()
+                continue
             if not line:
                 break
             # A client writing with an utf-8-sig codec prefixes the first

@@ -283,10 +283,12 @@ def test_lockout_after_five_failures(server):
     base = f"http://127.0.0.1:{share.port}"
     for _ in range(5):
         status, body = _get(f"{base}/api/search?q=x&pin=000000")
-        assert status == 403
-    # even the CORRECT pin is refused while locked out
+        assert status in (403, 429)
+    # even the CORRECT pin is refused while locked out, with the same
+    # uniform 429 shape a wrong PIN gets there
     status, body = _get(f"{base}/api/search?q=x&pin={share.pin}")
-    assert status == 403
+    assert status == 429
+    assert json.loads(body) == {"error": "lockout"}
 
 
 def test_upload_imports_into_library(server, tmp_path):
@@ -479,16 +481,16 @@ def test_search_filter_params_through_http(server):
 
 
 def test_upload_hints_stored_and_prefill(server):
-    """G4: kind/lesson hints from the uploader's phone are explicit
-    choices and are stored; the subject hint is NEVER stored (only the
-    desktop classify dialog may set a subject) — it comes back on the
-    response as `prefill`, and the file lands in «بدون درس»."""
+    """G4: a plain LAN upload stores NO classification hints — kind and
+    lesson are ignored and the subject hint is NEVER stored (only the
+    desktop classify dialog may set them) — the subject comes back on
+    the response as `prefill`, and the file lands in «بدون درس»."""
     share, lib = server
     base = f"http://127.0.0.1:{share.port}"
     before = unclassified_count(lib.conn)
     _, data = _post(
         f"{base}/api/upload?name="
-        + urllib.parse.quote("کاربرگ جدید.pdf")
+        + urllib.parse.quote("یادداشت جدید.pdf")
         + "&kind=" + urllib.parse.quote("کاربرگ")
         + "&lesson=3&subject=" + urllib.parse.quote("ریاضی")
         + f"&pin={share.pin}", b"hinted")
@@ -496,8 +498,8 @@ def test_upload_hints_stored_and_prefill(server):
     assert data["prefill"] == {"subject": "ریاضی", "tags": []}
     row = lib.conn.execute(
         "SELECT kind, lesson, subject_id FROM files "
-        "WHERE original_name='کاربرگ جدید.pdf'").fetchone()
-    assert row["kind"] == "کاربرگ" and row["lesson"] == 3
+        "WHERE original_name='یادداشت جدید.pdf'").fetchone()
+    assert row["kind"] is None and row["lesson"] is None
     assert row["subject_id"] is None
     assert unclassified_count(lib.conn) == before + 1
 
@@ -679,10 +681,10 @@ def test_rotate_pin_clears_lockout(server):
     wrong = "000000" if share.pin != "000000" else "111111"
     for _ in range(5):
         status, _ = _get(f"{base}/api/search?q=x&pin={wrong}")
-        assert status == 403
+        assert status in (403, 429)
     # even the CORRECT pin is refused while locked out
     status, _ = _get(f"{base}/api/search?q=x&pin={share.pin}")
-    assert status == 403
+    assert status == 429
     share.rotate_pin()
     status, _ = _get(f"{base}/api/search?q=x&pin={share.pin}")
     assert status == 200
@@ -933,7 +935,7 @@ def test_open_server_library_opens_a_connection_without_maintenance(tmp_path):
 
 
 def test_malformed_query_params_file_ids_and_kind_do_not_drop_connection(ro_server):
-    share, _ = ro_server
+    share, lib = ro_server
     base = f"http://127.0.0.1:{share.port}"
 
     # Superscript digit '²' passes str.isdigit() in Python, and >64-bit ints
@@ -951,12 +953,17 @@ def test_malformed_query_params_file_ids_and_kind_do_not_drop_connection(ro_serv
         assert status == 400
         assert json.loads(body)["error"] == "id"
 
+    # a plain upload simply ignores kind/lesson hints, valid or not —
+    # classification happens later, in the desktop app
     status, reply = _post(
         f"{base}/api/upload?pin={share.pin}&name=x.pdf&kind=badkind",
         b"payload",
     )
-    assert status == 400
-    assert reply == {"error": "kind"}
+    assert status == 200
+    assert reply["status"] == "imported"
+    row = lib.conn.execute(
+        "SELECT kind FROM files WHERE original_name='x.pdf'").fetchone()
+    assert row["kind"] is None
 
 
 def test_empty_trash_before_upload_does_not_busy_lock_server(server):
@@ -1083,7 +1090,7 @@ def test_upload_pin_lockout_body_and_close(server):
         status, reply = _post(url, b"data")
         assert status == 403 and reply == {"error": "pin"}
     status, reply = _post(url, b"data")
-    assert status == 403 and reply == {"error": "lockout"}
+    assert status == 429 and reply == {"error": "lockout"}
 
 
 def test_post_to_a_non_upload_route_is_404(server):

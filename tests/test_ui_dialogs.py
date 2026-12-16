@@ -324,7 +324,8 @@ def test_duplicates_dialog_jump_searches_first_name(qapp):
     parent.search_box = QLineEdit()
     group = SimpleNamespace(
         label_fa="تکراری کامل",
-        rows=[{"original_name": "نخست.pdf"}, {"original_name": "دوم.pdf"}],
+        rows=[{"id": 1, "original_name": "نخست.pdf"},
+              {"id": 2, "original_name": "دوم.pdf"}],
         detail_fa="۲ نسخه‌ی یکسان")
     dlg = DuplicatesDialog(parent, {"tab": [group]})
     text = (f"[{group.label_fa}] "
@@ -715,7 +716,7 @@ def test_settings_save_write_error_shows_warning(tmp_path, qapp, monkeypatch):
     settings_path = tmp_path / "settings.json"
     settings = {"language": "fa", "font_size": 10, "library": str(lib_dir)}
     dlg = dialogs.SettingsDialog(None, settings, settings_path)
-    monkeypatch.setattr(Path, "write_text",
+    monkeypatch.setattr(dialogs, "atomic_write_text",
                         lambda *a, **k: (_ for _ in ()).throw(PermissionError("denied")))
     warnings = []
     monkeypatch.setattr(dialogs.QMessageBox, "warning", lambda *a, **k: warnings.append(a))
@@ -792,7 +793,7 @@ def test_feedback_dialog_rating_draft_survives_garbage(tmp_path, qapp,
     import darspack.ui.dialogs as dialogs_module
     from darspack.ui.dialogs import FeedbackDialog
 
-    monkeypatch.setattr(dialogs_module, "_lib_root", lambda parent: tmp_path)
+    monkeypatch.setattr(dialogs_module, "_feedback_dir", lambda parent: tmp_path)
     (tmp_path / "feedback_draft.json").write_text(
         _json.dumps({"rating": [1, 2], "message": "hi", "contact": "me"}),
         encoding="utf-8")
@@ -819,7 +820,7 @@ def test_load_pending_drops_non_dict_entries(tmp_path, monkeypatch):
 
     import darspack.ui.dialogs as dialogs_module
 
-    monkeypatch.setattr(dialogs_module, "_lib_root", lambda parent: tmp_path)
+    monkeypatch.setattr(dialogs_module, "_feedback_dir", lambda parent: tmp_path)
     (tmp_path / "feedback_pending.json").write_text(
         _json.dumps(["oops", 42,
                      {"payload": {"message": "real"}, "mirrored": False}]),
@@ -1288,6 +1289,7 @@ def test_metadata_dialog_save_on_a_locked_db_warns_and_stays(
         boxes = []
         monkeypatch.setattr(QMessageBox, "warning",
                             lambda *a, **kw: boxes.append("warn"))
+        dlg.chapter.setValue(dlg.chapter.value() + 1)   # an actual edit
         dlg._save()
         assert boxes == ["warn"]
         assert dlg.result() != QDialog.Accepted

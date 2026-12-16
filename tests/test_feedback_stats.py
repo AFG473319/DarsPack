@@ -451,7 +451,7 @@ def test_submit_is_idempotent_and_failures_keep_the_entry(
 
     parent = _dialog_parent(tmp_path, qapp)
     fake_boxes.next_answer = fake_boxes.Retry          # «ارسال دوباره»
-    dlg = FeedbackDialog(parent, {"feedback_endpoint":
+    dlg = FeedbackDialog(parent, {"feedback_enabled": True, "feedback_endpoint":
                                   "https://example.test/fb"})
     dlg.message.setPlainText("شبکه قطع شد ولی بازخورد نپاشد")
     assert load_pending(parent) == []          # nothing queued before submit
@@ -518,6 +518,7 @@ def test_real_network_failure_then_retry_success(tmp_path, qapp, fake_boxes):
         parent = _dialog_parent(tmp_path, qapp)
         fake_boxes.next_answer = fake_boxes.Retry          # send again
         dlg = FeedbackDialog(parent, {
+            "feedback_enabled": True,
             "feedback_endpoint": f"http://127.0.0.1:{server.server_port}/"})
         dlg.message.setPlainText("راستی‌آزمایی‌های واقعی شبکه هم باید بگذرد")
         dlg._submit()
@@ -556,7 +557,7 @@ def test_opening_with_pending_entries_offers_to_send(tmp_path, qapp,
             4, "fb_cat_question", f"بازخورد قدیمی {i}", ""), mirrored=True)
 
     fake_boxes.next_answer = fake_boxes.No     # says «بعداً»
-    dlg = FeedbackDialog(parent, {"feedback_endpoint":
+    dlg = FeedbackDialog(parent, {"feedback_enabled": True, "feedback_endpoint":
                                   "https://example.test/fb"})
     dlg._maybe_prompt_pending()                # prompt shown on the dialog
     assert fake_boxes.popped[-1][0] == "question" and "۲" in \
@@ -565,7 +566,7 @@ def test_opening_with_pending_entries_offers_to_send(tmp_path, qapp,
     _flush_dialog(dlg)
 
     fake_boxes.next_answer = fake_boxes.Yes
-    dlg2 = FeedbackDialog(parent, {"feedback_endpoint":
+    dlg2 = FeedbackDialog(parent, {"feedback_enabled": True, "feedback_endpoint":
                                    "https://example.test/fb"})
     dlg2._maybe_prompt_pending()
     assert dlg2._posting and len(stub_poster) == 1
@@ -601,7 +602,7 @@ def test_stats_worker_exception_yields_none(tmp_path, qapp, monkeypatch):
     _wait_signal(worker.done, 15)
     thread.wait(5000)
     assert spy.count() > 0
-    assert spy.at(0)[0] is None                # failure == None, never a raise
+    assert spy.at(0)[0]["error"]               # failure == error dict, never a raise
 
 
 def test_duplicates_worker_exception_yields_none(tmp_path, qapp, monkeypatch):
@@ -621,7 +622,7 @@ def test_duplicates_worker_exception_yields_none(tmp_path, qapp, monkeypatch):
     _wait_signal(worker.done, 15)
     thread.wait(5000)
     assert spy.count() > 0
-    assert spy.at(0)[0] is None
+    assert spy.at(0)[0]["error"]
 
 
 # ---- feedback fallbacks: no endpoint, no disk, broken mirror --------------

@@ -21,8 +21,19 @@ dev = ["pytest>=8"]
 requires = ["setuptools>=68"]
 build-backend = "setuptools.build_meta"
 
+[project.scripts]
+darspack = "darspack.ui.app:run"
+
 [tool.setuptools.packages.find]
 where = ["src"]
+
+# Non-code payload the runtime loads from inside the package: bundled
+# fonts/icons under darspack/assets and the static phone client under
+# darspack/web/client. Without these the wheel installs a shell whose
+# UI cannot find its fonts or serve its web page.
+[tool.setuptools.package-data]
+darspack = ["assets/**/*"]
+"darspack.web" = ["client/**/*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
