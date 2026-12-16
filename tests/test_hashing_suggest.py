@@ -357,5 +357,5 @@ def test_v2_migration_carries_old_hint_rules(tmp_path):
         conn.execute('DELETE FROM hint_votes')
         conn.execute('PRAGMA user_version = 1')
     db.migrate(conn)
-    assert conn.execute('PRAGMA user_version').fetchone()[0] == 2
+    assert conn.execute('PRAGMA user_version').fetchone()[0] == db.SCHEMA_VERSION
     assert load_hints(conn)['کریمی'] == {'subject': 'علوم', 'hits': 3}

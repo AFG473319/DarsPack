@@ -26,13 +26,20 @@ class Group:
 
 
 def duplicate_groups(conn) -> list[Group]:
-    """R1 — every sha256 owned by more than one row."""
+    """R1 — every sha256 owned by more than one row.
+
+    Rows flagged missing (available=0) are excluded: their file is not
+    on disk, so they waste no space and must not block re-import from
+    healing the loss.
+    """
     shas = [r["sha256"] for r in conn.execute(
-        "SELECT sha256 FROM files GROUP BY sha256 HAVING COUNT(*) > 1")]
+        """SELECT sha256 FROM files WHERE available=1
+            GROUP BY sha256 HAVING COUNT(*) > 1""")]
     groups = []
     for sha in shas:
         rows = conn.execute(
-            "SELECT * FROM files WHERE sha256=? ORDER BY imported_at",
+            "SELECT * FROM files WHERE sha256=? AND available=1"
+            " ORDER BY imported_at",
             (sha,)).fetchall()
         wasted = (len(rows) - 1) * (rows[0]["size_bytes"] or 0)
         groups.append(Group(
@@ -44,12 +51,13 @@ def duplicate_groups(conn) -> list[Group]:
 def version_conflicts(conn) -> list[Group]:
     """R2 — same normalized name saved with different content."""
     names = [r["name_norm"] for r in conn.execute(
-        """SELECT name_norm FROM files
+        """SELECT name_norm FROM files WHERE available=1
            GROUP BY name_norm HAVING COUNT(DISTINCT sha256) > 1""")]
     groups = []
     for name in names:
         rows = conn.execute(
-            "SELECT * FROM files WHERE name_norm=? ORDER BY imported_at",
+            "SELECT * FROM files WHERE name_norm=? AND available=1"
+            " ORDER BY imported_at",
             (name,)).fetchall()
         groups.append(Group(
             "نسخه‌های متفاوت با نام یکسان", list(rows),
@@ -111,7 +119,7 @@ def likely_versions(conn) -> list[Group]:
     ever acts on this group automatically.
     """
     rows = conn.execute(
-        "SELECT * FROM files ORDER BY imported_at").fetchall()
+        "SELECT * FROM files WHERE available=1 ORDER BY imported_at").fetchall()
     buckets: dict[str, list] = {}
     for row in rows:
         key = strip_version_noise(row["name_norm"])
