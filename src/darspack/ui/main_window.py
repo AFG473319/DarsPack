@@ -1237,6 +1237,7 @@ class MainWindow(QMainWindow):
             item = self.card_grid.takeAt(0)
             widget = item.widget()
             if widget:
+                widget.hide()
                 widget.deleteLater()
         self._card_widgets = []
 
@@ -1354,7 +1355,9 @@ class MainWindow(QMainWindow):
 
     def _show_more_cards(self) -> None:
         self._card_limit = (getattr(self, "_card_limit", CARD_CAP) or CARD_CAP) + CARD_CAP
-        self._populate_card_grid()
+        # Deferred: the clicked button is among the widgets the
+        # repopulation removes, so let the click finish first.
+        QTimer.singleShot(0, self, self._populate_card_grid)
 
     def _card_key_pressed(self, index: int, event) -> None:
         """Keyboard on a focused card: Enter/Space open; arrows move."""
