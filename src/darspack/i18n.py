@@ -801,6 +801,7 @@ STRINGS = {
         "err_timeout": "The operation did not finish in time.",
         "err_open_failed": "The file could not be opened with the default program.",
         "err_kind_not_allowed": "This kind is not in the library kind list; pick one of the ready-made kinds.",
+        "err_unexpected": "An unexpected error occurred; details were written to the error log.",
         "pkg_not_enough_space": "Not enough free space to open this package: {need} needed, {free} free.",
         "pkg_extracting": "Opening the package…",
         "op_in_progress": "Another operation is already running; please wait a moment.",
