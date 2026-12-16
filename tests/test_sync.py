@@ -114,7 +114,7 @@ def test_sync_manifest_carries_metadata_and_groups_by_content(tmp_path):
         assert m["format"] == SYNC_FORMAT and m["version"] == 1
         assert len(m["files"]) == 1              # one transfer unit
         entry = m["files"][0]
-        assert entry["subject"] == "ریاضی"       # best-of-rows metadata
+        assert entry["subject"] == "ریاضی"       # the canonical row's metadata
         assert entry["chapter"] == 3 and entry["kind"] == "جزوه"
         assert entry["note"] == "یادداشت"
         assert entry["available"] is True and entry["id"]
@@ -189,6 +189,9 @@ def test_clean_sync_meta_rejects_hostile_values():
 
 
 def test_apply_fill_updates_all_duplicate_rows(tmp_path):
+    """Duplicate rows share bytes, not identity: the fill lands on the
+    canonical row only (here the lowest id, both rows being equally
+    complete), and its twin is left untouched."""
     from darspack.web.sync import apply_fill
     with Library(tmp_path / "lib") as lib:
         p = tmp_path / "a.pdf"
@@ -202,14 +205,19 @@ def test_apply_fill_updates_all_duplicate_rows(tmp_path):
             (r1.file_id,)).fetchone()[0]
         result = apply_fill(lib.conn, sha, {
             "subject": "علوم", "chapter": 2, "tags": ["مهم"]})
-        assert result["rows"] == 2
+        assert result["rows"] == 1
+        assert result["file_id"] == r1.file_id
         assert "subject" in result["applied"]
-        for fid in (r1.file_id, r2.file_id):
-            row = lib.conn.execute(
-                """SELECT s.name sn, f.chapter FROM files f
-                   LEFT JOIN subjects s ON s.id=f.subject_id
-                   WHERE f.id=?""", (fid,)).fetchone()
-            assert (row["sn"], row["chapter"]) == ("علوم", 2)
+        row = lib.conn.execute(
+            """SELECT s.name sn, f.chapter FROM files f
+               LEFT JOIN subjects s ON s.id=f.subject_id
+               WHERE f.id=?""", (r1.file_id,)).fetchone()
+        assert (row["sn"], row["chapter"]) == ("علوم", 2)
+        twin = lib.conn.execute(
+            """SELECT s.name sn, f.chapter FROM files f
+               LEFT JOIN subjects s ON s.id=f.subject_id
+               WHERE f.id=?""", (r2.file_id,)).fetchone()
+        assert twin["sn"] is None and twin["chapter"] is None
 
 
 def test_apply_fill_never_overwrites_and_reports_conflict(tmp_path):

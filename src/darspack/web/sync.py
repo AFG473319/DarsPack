@@ -20,6 +20,7 @@ deletions never propagate (see sync_manifest's trashed list).
 from __future__ import annotations
 
 import sqlite3
+from pathlib import Path
 
 from ..core import db
 from ..core.normalize import match_key
@@ -30,15 +31,112 @@ SYNC_VERSION = 1
 _SCALAR_FIELDS = ("subject", "chapter", "lesson", "kind", "school_year",
                   "note")
 
+#: Protocol v1 has no tombstones or versions: deletions never propagate
+#: and a cleared field cannot be told apart from a field that was never
+#: set, so the merge stays fill-blanks-only. The manifest cap below is a
+#: high safety bound for whole-catalog replies; the ``truncated`` flag
+#: lets a peer notice it instead of silently treating a partial list as
+#: the whole library.
+MAX_MANIFEST_ENTRIES = 10_000
+
+MAX_SUBJECT_CHARS = 200
+MAX_SCHOOL_YEAR_CHARS = 50
+MAX_NOTE_CHARS = 2_000
+MAX_TAG_CHARS = 100
+MAX_TAGS = 50
+
+# Bidirectional controls and zero-width formatting marks outside ZWNJ
+# (U+200C is legitimate Persian orthography and is kept).
+_BIDI_CONTROLS = frozenset(
+    "\u200e\u200f\u202a\u202b\u202c\u202d\u202e"
+    "\u2066\u2067\u2068\u2069\ufeff"
+)
+
+
+def clean_text(value, max_length: int, *, multiline: bool = False) -> str:
+    """One wire string, made safe to store: str only, controls and bidi
+    marks removed, stripped, and blank when longer than ``max_length``
+    (an overlong value is unusable, never silently truncated into a
+    different subject or tag)."""
+    if not isinstance(value, str):
+        return ""
+    kept = []
+    for ch in value:
+        code = ord(ch)
+        if ch in _BIDI_CONTROLS:
+            continue
+        if code < 32 or 127 <= code <= 159:
+            if multiline and ch in ("\n", "\t"):
+                kept.append(ch)
+            continue
+        kept.append(ch)
+    text = "".join(kept).strip()
+    return text if len(text) <= max_length else ""
+
+
+def _is_plain_stored_name(name) -> bool:
+    """True for a bare file name: no separators, no ``..``, no drive or
+    absolute form, no NUL or control characters."""
+    if not isinstance(name, str) or not name or name in (".", ".."):
+        return False
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in name):
+        return False
+    if "/" in name or "\\" in name or ":" in name or "\x00" in name:
+        return False
+    return Path(name).name == name
+
+
+def safe_stored_path(files_dir, stored_name) -> Path | None:
+    """``files_dir / stored_name`` when the stored name is a plain name
+    contained in ``files_dir``; None otherwise. Catalog rows are data,
+    so a crafted row must never resolve to a path outside the library."""
+    if files_dir is None or not _is_plain_stored_name(stored_name):
+        return None
+    try:
+        base = Path(files_dir).resolve()
+        candidate = (base / stored_name).resolve()
+    except (OSError, RuntimeError, ValueError):
+        return None
+    if candidate.parent != base:
+        return None
+    return candidate
+
+
+def _stored_file_available(files_dir, stored_name, db_available) -> bool:
+    if not db_available or not _is_plain_stored_name(stored_name):
+        return False
+    if files_dir is None:
+        return True
+    path = safe_stored_path(files_dir, stored_name)
+    if path is None:
+        return False
+    try:
+        return path.is_file()
+    except OSError:
+        return False
+
 
 def catalog_manifest(conn: sqlite3.Connection) -> dict:
-    """Our catalog as {sha256: display info} — the sync unit of exchange."""
+    """Our catalog as {sha256: display info} — the sync unit of exchange.
+
+    Duplicate rows collapse deterministically: an available row wins,
+    then the lowest id, so two calls over the same catalog agree.
+    """
     manifest: dict = {}
     for row in conn.execute(
-            """SELECT sha256, original_name, size_bytes FROM files
-               GROUP BY sha256"""):
-        manifest[row["sha256"]] = {
-            "name": row["original_name"], "size": row["size_bytes"]}
+            """SELECT sha256, original_name, size_bytes, available, id
+               FROM files ORDER BY sha256, id"""):
+        current = manifest.get(row["sha256"])
+        if current is None:
+            manifest[row["sha256"]] = {
+                "name": row["original_name"], "size": row["size_bytes"],
+                "_available": bool(row["available"])}
+        elif row["available"] and not current["_available"]:
+            manifest[row["sha256"]] = {
+                "name": row["original_name"], "size": row["size_bytes"],
+                "_available": True}
+    for entry in manifest.values():
+        entry.pop("_available", None)
     return manifest
 
 
@@ -65,14 +163,13 @@ def diff(ours: dict, theirs: dict) -> dict:
 def _clean_int(value) -> int | None:
     """A chapter/lesson number, or None. Mirrors the importer's bounds
     (0..40) so a sync payload can never write a value the importer
-    would refuse; bools are ints in Python, never a chapter."""
-    if isinstance(value, bool) or value is None:
+    would refuse. The wire type must be a JSON integer: bools (ints in
+    Python), floats (even integral ones, which would truncate) and
+    digit strings (including Persian digits) are all rejected, so a
+    peer cannot smuggle a coerced value past the bounds check."""
+    if type(value) is not int:
         return None
-    try:
-        number = int(value)
-    except (TypeError, ValueError, OverflowError):
-        return None
-    return number if 0 <= number <= 40 else None
+    return value if 0 <= value <= 40 else None
 
 
 def clean_sync_meta(meta) -> dict:
@@ -86,22 +183,22 @@ def clean_sync_meta(meta) -> dict:
     metadata", never to a crash or a bogus catalog value.
     """
     meta = meta if isinstance(meta, dict) else {}
-    subject = meta.get("subject")
-    subject = subject.strip() if isinstance(subject, str) else ""
-    year = meta.get("school_year")
-    year = year.strip() if isinstance(year, str) else ""
-    note = meta.get("note")
-    note = note if isinstance(note, str) else ""
+    subject = clean_text(meta.get("subject"), MAX_SUBJECT_CHARS)
+    year = clean_text(meta.get("school_year"), MAX_SCHOOL_YEAR_CHARS)
+    note = clean_text(meta.get("note"), MAX_NOTE_CHARS, multiline=True)
     tags: list[str] = []
     seen: set[str] = set()
     raw_tags = meta.get("tags")
     if isinstance(raw_tags, (list, tuple)):
         for tag in raw_tags:
-            if isinstance(tag, str) and tag.strip():
-                key = match_key(tag)
+            cleaned = clean_text(tag, MAX_TAG_CHARS)
+            if cleaned:
+                key = match_key(cleaned)
                 if key and key not in seen:
                     seen.add(key)
-                    tags.append(tag.strip())
+                    tags.append(cleaned)
+            if len(tags) >= MAX_TAGS:
+                break
     return {
         "subject": subject or None,
         "chapter": _clean_int(meta.get("chapter")),
@@ -167,7 +264,8 @@ def plan_fill(local: dict, remote: dict) -> dict:
     return {"fill": fill, "new_tags": new_tags, "conflicts": conflicts}
 
 
-def _rows_for_sha(conn: sqlite3.Connection, sha: str) -> list[dict]:
+def _rows_for_sha(conn: sqlite3.Connection, sha: str,
+                  files_dir=None) -> list[dict]:
     """Every catalog row carrying this content, as manifest-shaped dicts
     (subject resolved to its name, tags joined back to names)."""
     rows = []
@@ -181,13 +279,22 @@ def _rows_for_sha(conn: sqlite3.Connection, sha: str) -> list[dict]:
             (row["id"],))]
         rows.append({
             "id": row["id"], "name": row["original_name"],
-            "size": row["size_bytes"], "available": bool(row["available"]),
+            "size": row["size_bytes"],
+            "available": _stored_file_available(
+                files_dir, row["stored_name"], bool(row["available"])),
+            "stored_name": row["stored_name"],
             "subject": row["subject_name"], "chapter": row["chapter"],
             "lesson": row["lesson"], "kind": row["kind"],
             "school_year": row["school_year"], "note": row["note"] or "",
             "tags": tags, "imported_at": row["imported_at"],
         })
     return rows
+
+
+def _canonical_key(entry: dict):
+    """Deterministic representative order: on-disk first, then the most
+    completely classified row, then the lowest id."""
+    return (not entry["available"], -_filled_count(entry), entry["id"])
 
 
 def _insert_tags(conn: sqlite3.Connection, file_id: int, tags) -> None:
@@ -199,44 +306,55 @@ def _insert_tags(conn: sqlite3.Connection, file_id: int, tags) -> None:
                 "VALUES (?,?)", (file_id, tag_id))
 
 
-def apply_fill(conn: sqlite3.Connection, sha: str, remote: dict) -> dict:
-    """Apply plan_fill to EVERY row with this sha256, in one transaction.
+def apply_fill(conn: sqlite3.Connection, sha: str, remote: dict,
+               file_id=None, files_dir=None) -> dict:
+    """Apply plan_fill to ONE row with this sha256, in one transaction.
 
-    Sync is content-addressed, and duplicate rows are the same content
-    wearing different names — completing one and not its twin would
-    leave the catalog half-merged, so the fill lands on all of them.
-    Returns {"rows": n, "applied": [fields], "conflicts": [fields]};
-    rows == 0 means this device has no such content (nothing applied).
-    The server re-derives the blanks from its own rows: the client's
-    plan is never trusted, only its values.
+    Duplicate rows share content but not identity: two rows carrying
+    the same bytes can be different logical files (different names,
+    different classifications), so filling every twin would copy one
+    file's metadata onto another. The fill therefore lands on a single
+    target row — the caller's ``file_id`` when given (and only when
+    that row carries this exact hash), otherwise the canonical row
+    (available, most complete, lowest id — the same row the manifest
+    represents the hash with). Returns {"rows": 1|0, "file_id": …,
+    "applied": [...], "conflicts": [...]}; rows == 0 means this device
+    has no such content (nothing applied). The server re-derives the
+    blanks from its own row: the client's plan is never trusted, only
+    its values.
     """
     clean = clean_sync_meta(remote)
-    rows = _rows_for_sha(conn, sha)
+    rows = _rows_for_sha(conn, sha, files_dir=files_dir)
     if not rows:
         return {"rows": 0, "applied": [], "conflicts": []}
-    applied: set[str] = set()
-    conflicts: set[str] = set()
+    target = None
+    if file_id is not None:
+        if type(file_id) is int:
+            target = next((r for r in rows if r["id"] == file_id), None)
+        if target is None:
+            return {"rows": 0, "applied": [], "conflicts": []}
+    else:
+        target = sorted(rows, key=_canonical_key)[0]
+    plan = plan_fill(target, clean)
+    applied: set[str] = set(plan["fill"])
+    if plan["new_tags"]:
+        applied.add("tags")
     with conn:
-        for entry in rows:
-            plan = plan_fill(entry, clean)
-            conflicts.update(plan["conflicts"])
-            file_id = entry["id"]
-            for field, value in plan["fill"].items():
-                applied.add(field)
-                if field == "subject":
-                    subject_id = db.get_or_create(conn, "subjects", value)
-                    conn.execute(
-                        "UPDATE files SET subject_id=? WHERE id=?",
-                        (subject_id, file_id))
-                else:
-                    conn.execute(
-                        f"UPDATE files SET {field}=? WHERE id=?",
-                        (value, file_id))
-            if plan["new_tags"]:
-                applied.add("tags")
-                _insert_tags(conn, file_id, plan["new_tags"])
-    return {"rows": len(rows), "applied": sorted(applied),
-            "conflicts": sorted(conflicts)}
+        for field, value in plan["fill"].items():
+            if field == "subject":
+                subject_id = db.get_or_create(conn, "subjects", value)
+                conn.execute(
+                    "UPDATE files SET subject_id=? WHERE id=?",
+                    (subject_id, target["id"]))
+            else:
+                conn.execute(
+                    f"UPDATE files SET {field}=? WHERE id=?",
+                    (value, target["id"]))
+        if plan["new_tags"]:
+            _insert_tags(conn, target["id"], plan["new_tags"])
+    return {"rows": 1, "file_id": target["id"],
+            "applied": sorted(applied),
+            "conflicts": sorted(plan["conflicts"])}
 
 
 def apply_full_meta(conn: sqlite3.Connection, file_id: int,
@@ -275,17 +393,24 @@ def _filled_count(entry: dict) -> int:
     return count + (1 if entry.get("tags") else 0)
 
 
-def sync_manifest(conn: sqlite3.Connection, trashed=None) -> dict:
+def sync_manifest(conn: sqlite3.Connection, trashed=None, files_dir=None,
+                  max_entries: int | None = None) -> dict:
     """The full sync manifest: one entry per distinct content (sha256),
     with the metadata a peer needs to merge or to catalog a download.
 
-    Duplicates (same sha, several rows) collapse to the single copy a
-    sync transfers: the representative row is an available one when
-    any exists, then the most completely classified, then the lowest
-    id — deterministic, unlike catalog_manifest's GROUP BY pick.
-    Scalar metadata is best-of-rows (first non-blank in that order)
-    and tags are the union, so a twin row's classification is not
-    lost just because the representative row lacks it.
+    Duplicates (same sha, several rows) collapse to ONE canonical row:
+    an available one when any exists, then the most completely
+    classified, then the lowest id — deterministic. Every advertised
+    field (scalars and tags alike) comes from that single row; fields
+    are never borrowed across twins, which would fabricate a hybrid
+    record that exists in no catalog. ``available`` reflects the disk
+    when ``files_dir`` is given (a row whose stored file is gone, or
+    whose stored name is not a plain contained name, is advertised
+    unavailable instead of inviting a download that 404s).
+
+    The file list is capped at ``max_entries`` (default
+    MAX_MANIFEST_ENTRIES); ``truncated``/``total_files`` say so plainly
+    so a peer never mistakes a partial list for the whole library.
 
     `trashed` is the caller's list of {sha256, ...} dicts for content
     this device deleted (desktop .trash sidecars). It travels flagged
@@ -293,6 +418,8 @@ def sync_manifest(conn: sqlite3.Connection, trashed=None) -> dict:
     here — without propagating the deletion itself: the peer's own
     copy is untouched. A sha that is also active wins over trashed.
     """
+    if max_entries is None:
+        max_entries = MAX_MANIFEST_ENTRIES
     by_sha: dict[str, list[dict]] = {}
     for row in conn.execute(
             """SELECT f.*, s.name AS subject_name FROM files f
@@ -307,7 +434,9 @@ def sync_manifest(conn: sqlite3.Connection, trashed=None) -> dict:
     def entry_of(row, tags):
         return {
             "id": row["id"], "name": row["original_name"],
-            "size": row["size_bytes"], "available": bool(row["available"]),
+            "size": row["size_bytes"],
+            "available": _stored_file_available(
+                files_dir, row["stored_name"], bool(row["available"])),
             "subject": row["subject_name"], "chapter": row["chapter"],
             "lesson": row["lesson"], "kind": row["kind"],
             "school_year": row["school_year"], "note": row["note"] or "",
@@ -317,25 +446,16 @@ def sync_manifest(conn: sqlite3.Connection, trashed=None) -> dict:
     files: list[dict] = []
     for sha, group in by_sha.items():
         entries = [entry_of(r, tag_rows.get(r["id"], [])) for r in group]
-        entries.sort(key=lambda e: (not e["available"],
-                                    -_filled_count(e), e["id"]))
+        entries.sort(key=_canonical_key)
         rep = entries[0]
-        merged_tags: list[str] = []
-        seen_keys: set[str] = set()
-        for entry in entries:
-            for tag in entry["tags"]:
-                key = match_key(tag)
-                if key not in seen_keys:
-                    seen_keys.add(key)
-                    merged_tags.append(tag)
-        best = {"sha256": sha, "id": rep["id"], "name": rep["name"],
-                "size": rep["size"], "available": rep["available"],
-                "imported_at": rep["imported_at"], "tags": merged_tags}
-        for field in _SCALAR_FIELDS:
-            best[field] = next(
-                (e[field] for e in entries if not _is_blank(field, e[field])),
-                "" if field == "note" else None)
-        files.append(best)
+        files.append({
+            "sha256": sha, "id": rep["id"], "name": rep["name"],
+            "size": rep["size"], "available": rep["available"],
+            "subject": rep["subject"], "chapter": rep["chapter"],
+            "lesson": rep["lesson"], "kind": rep["kind"],
+            "school_year": rep["school_year"], "note": rep["note"],
+            "imported_at": rep["imported_at"], "tags": list(rep["tags"]),
+        })
     files.sort(key=lambda e: (e["name"] or "").casefold())
 
     trashed_entries: list[dict] = []
@@ -355,5 +475,9 @@ def sync_manifest(conn: sqlite3.Connection, trashed=None) -> dict:
             "size": item.get("size") or 0,
             "deleted_at": item.get("deleted_at") or ""})
     trashed_entries.sort(key=lambda e: (e["name"] or "").casefold())
+    total_files = len(files)
+    truncated = total_files > max_entries or len(trashed_entries) > max_entries
     return {"format": SYNC_FORMAT, "version": SYNC_VERSION,
-            "files": files, "trashed": trashed_entries}
+            "files": files[:max_entries],
+            "trashed": trashed_entries[:max_entries],
+            "truncated": truncated, "total_files": total_files}
