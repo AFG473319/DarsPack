@@ -37,12 +37,16 @@ from .delegates import (FileNameDelegate, FileNameLabel, HoverRowDelegate,
                         KindBadgeDelegate, RowHover, kind_badge_qss)
 from .flow_layout import FlowLayout
 from .smooth_scroll import enable_smooth_scroll
+from .user_errors import ensure_zip_suffix, needs_open_confirmation
 from .workers import LINGERING_THREADS, ImportWorker, start_worker
 
 if TYPE_CHECKING:      # F4 (perf audit): ShareServer pulls http/ssl/email —
     from ..web.server import ShareServer   # only needed when sharing starts
 
 KINDS = ["جزوه", "نمونه‌سوال", "کاربرگ", "تکلیف", "سایر"]
+
+TABLE_CAP = 2000       # rows loaded into the table per refresh
+CARD_CAP = 200         # card widgets built at once (show-more adds more)
 
 
 class _FilterComboBox(QComboBox):
@@ -154,12 +158,11 @@ def chapter_lesson_display(chapter, lesson) -> str:
     columns (either, both, or neither may be set), so the table merges
     them into one readable cell instead of two mostly-empty columns.
     """
-    from ..core.normalize import persian_digits
     parts = []
     if chapter:
-        parts.append("فصل " + persian_digits(str(chapter)))
+        parts.append(f"{tr('chapter_word')} {i18n.num(chapter)}")
     if lesson:
-        parts.append("درس " + persian_digits(str(lesson)))
+        parts.append(f"{tr('lesson_word')} {i18n.num(lesson)}")
     return " / ".join(parts) if parts else "—"
 
 
@@ -356,6 +359,7 @@ class MainWindow(QMainWindow):
         shell.addWidget(search_icon)
         self.search_box = QLineEdit()
         self.search_box.setObjectName("SearchField")
+        self.search_box.setAccessibleName(tr("search_placeholder"))
         self.search_box.setPlaceholderText(tr("search_placeholder"))
         self.search_box.setContextMenuPolicy(Qt.CustomContextMenu)
         self.search_box.customContextMenuRequested.connect(
@@ -386,9 +390,11 @@ class MainWindow(QMainWindow):
         self.subject_combo = _FilterComboBox()
         self.kind_combo = _FilterComboBox()
         self.year_combo = _FilterComboBox()
-        for combo, width in ((self.subject_combo, 140),
-                             (self.kind_combo, 118),
-                             (self.year_combo, 128)):
+        for combo, width, label_key in (
+                (self.subject_combo, 140, "all_subjects"),
+                (self.kind_combo, 118, "all_kinds"),
+                (self.year_combo, 128, "all_years")):
+            combo.setAccessibleName(tr(label_key))
             combo._base_width = width   # apply_font_metrics re-scales it
             combo.setFixedWidth(width)
             combo.setFixedHeight(30)
@@ -399,6 +405,7 @@ class MainWindow(QMainWindow):
 
         self.import_button = QPushButton(tr("btn_import"))
         self.import_button.setObjectName("Primary")
+        self.import_button.setAccessibleName(tr("btn_import"))
         self.import_button.setIcon(
             icons.icon("plus", theme.PALETTE["on_accent"], 18))
         self.import_button.setIconSize(QSize(18, 18))
@@ -424,6 +431,8 @@ class MainWindow(QMainWindow):
                           self.verify_package)
         self._menu_action(self.packages_menu, tr("btn_import_pkg"),
                           "folder-open", self.import_package)
+        self._menu_action(self.packages_menu, tr("btn_backup"),
+                          "archive", self.create_backup)
         self.packages_button = self._tool_button(tr("btn_packages"),
                           "package")
         self.packages_button.setProperty("hasDropdown", True)
@@ -990,6 +999,7 @@ class MainWindow(QMainWindow):
     def _tool_button(self, text: str, icon_name: str) -> QToolButton:
         button = QToolButton()
         button.setText(text)
+        button.setAccessibleName(text)
         button.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
         button._icon_name = icon_name     # re-tinted on a theme switch
         button.setIcon(icons.icon(icon_name, theme.PALETTE["text"], 15))
@@ -1207,6 +1217,7 @@ class MainWindow(QMainWindow):
         if is_cards:
             self._set_hover_row(-1)
             self.table.hide()
+            self._card_limit = CARD_CAP
             self._populate_card_grid()
             self.card_scroll.show()
         else:
@@ -1214,19 +1225,39 @@ class MainWindow(QMainWindow):
             self.table.show()
 
     def _populate_card_grid(self) -> None:
-        """Fill the Fluent card grid with visual tiles of the current result rows."""
+        """Fill the Fluent card grid with visual tiles of the current result rows.
+
+        At most CARD_CAP cards are built at once (a «show more» button
+        raises the limit) so a huge library cannot freeze the window
+        with thousands of widgets. Empty results get an empty-state
+        label instead of a blank scroll area.
+        """
         # Clear existing card widgets
         while self.card_grid.count():
             item = self.card_grid.takeAt(0)
             widget = item.widget()
             if widget:
                 widget.deleteLater()
+        self._card_widgets = []
 
         cols = 3  # 3 responsive columns
-        for idx, row in enumerate(self.last_rows):
+        total = len(self.last_rows)
+        limit = getattr(self, "_card_limit", CARD_CAP) or CARD_CAP
+        if total == 0:
+            fresh = self.lib.conn.execute(
+                "SELECT COUNT(*) c FROM files").fetchone()["c"] == 0
+            empty = QLabel(tr("empty_library") if fresh else tr("empty_search"))
+            empty.setObjectName("CardEmptyState")
+            empty.setAlignment(Qt.AlignCenter)
+            self.card_grid.addWidget(empty, 0, 0, 1, cols, Qt.AlignCenter)
+            self._card_empty_label = empty
+        for idx, row in enumerate(self.last_rows[:limit]):
             card = QFrame()
             card.setObjectName("FileCard")
             card.setCursor(Qt.PointingHandCursor)
+            card.setFocusPolicy(Qt.StrongFocus)
+            card.setProperty("file_id", row["id"])
+            card.setAccessibleName(row["original_name"])
             c_layout = QVBoxLayout(card)
             c_layout.setContentsMargins(12, 10, 12, 10)
             c_layout.setSpacing(6)
@@ -1253,7 +1284,7 @@ class MainWindow(QMainWindow):
                 s_chip.setObjectName("CardSubjChip")
                 chips_row.addWidget(s_chip)
 
-            kind_text = row["kind"] or "سایر"
+            kind_text = row["kind"] or tr("kind_other")
             k_chip = QLabel(kind_text)
             k_chip.setObjectName("CardKindChip")
             k_chip.setStyleSheet(kind_badge_qss(kind_text))
@@ -1270,8 +1301,15 @@ class MainWindow(QMainWindow):
             foot_row.addStretch(1)
             c_layout.addLayout(foot_row)
 
-            # Double-click to open
+            # Double-click to open; Enter/Space open the focused card;
+            # arrow keys move focus card-to-card; right-click offers
+            # the same actions as the table row menu.
             card.mouseDoubleClickEvent = lambda e, r=row: self._open_card_file(r)
+            card.keyPressEvent = lambda e, i=idx: self._card_key_pressed(i, e)
+            card.setContextMenuPolicy(Qt.CustomContextMenu)
+            card.customContextMenuRequested.connect(
+                lambda pos, r=row, c=card: self._show_card_menu(
+                    r, c.mapToGlobal(pos)))
             # Hover (and double-click) belong to the card, not to whichever
             # label sits under the cursor: the labels cover most of the
             # card and swallowed its :hover, so it only reacted over its
@@ -1293,15 +1331,83 @@ class MainWindow(QMainWindow):
             r_idx = idx // cols
             c_idx = idx % cols
             self.card_grid.addWidget(card, r_idx, c_idx, Qt.AlignTop)
+            self._card_widgets.append(card)
+
+        shown = min(total, limit)
+        last_row = (shown + cols - 1) // cols
+        if total > shown:
+            more = QPushButton(tr("cards_show_more").format(
+                shown=i18n.num(shown), total=i18n.num(total)))
+            more.setObjectName("Secondary")
+            more.clicked.connect(self._show_more_cards)
+            self.card_grid.addWidget(more, last_row, 0, 1, cols, Qt.AlignCenter)
+            self._card_more_button = more
+            last_row += 1
 
         # Equal-width columns even when the last row is short, and an empty
         # stretch row at the bottom that absorbs all extra vertical space.
         for c in range(cols):
             self.card_grid.setColumnStretch(c, 1)
-        last_row = (len(self.last_rows) + cols - 1) // cols
         for r in range(last_row):
             self.card_grid.setRowStretch(r, 0)
         self.card_grid.setRowStretch(last_row, 1)
+
+    def _show_more_cards(self) -> None:
+        self._card_limit = (getattr(self, "_card_limit", CARD_CAP) or CARD_CAP) + CARD_CAP
+        self._populate_card_grid()
+
+    def _card_key_pressed(self, index: int, event) -> None:
+        """Keyboard on a focused card: Enter/Space open; arrows move."""
+        key = event.key()
+        if key in (Qt.Key_Return, Qt.Key_Enter, Qt.Key_Space):
+            if 0 <= index < len(self.last_rows):
+                self._open_card_file(self.last_rows[index])
+            event.accept()
+            return
+        cols = 3
+        delta = {Qt.Key_Right: 1, Qt.Key_Left: -1,
+                 Qt.Key_Down: cols, Qt.Key_Up: -cols}.get(key)
+        if delta is None:
+            event.ignore()
+            return
+        target = index + delta
+        widgets = getattr(self, "_card_widgets", [])
+        if 0 <= target < len(widgets):
+            widgets[target].setFocus()
+        event.accept()
+
+    def _show_card_menu(self, row, global_pos) -> None:
+        """Right-click a card: sync the table selection to that file,
+        then offer the same menu as a table row."""
+        file_id = row["id"]
+        for i, candidate in enumerate(self.last_rows):
+            if candidate["id"] == file_id:
+                self.table.clearSelection()
+                self.table.selectRow(i)
+                break
+        menu, actions = self.create_row_menu([row])
+        chosen = menu.exec(global_pos)
+        if chosen is not None:
+            self._dispatch_row_menu_action(chosen, actions)
+
+    def _open_stored_path(self, path, display_name: str) -> bool:
+        """Open a stored file with the OS default handler.
+
+        Executable suffixes need an explicit confirmation first
+        (opening one runs code); a failed openUrl is reported in the
+        status bar instead of failing silently.
+        """
+        if needs_open_confirmation(display_name or str(path)):
+            answer = QMessageBox.question(
+                self, APP_NAME,
+                tr("open_exec_confirm").format(name=display_name),
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+            if answer != QMessageBox.Yes:
+                return False
+        if not QDesktopServices.openUrl(QUrl.fromLocalFile(str(path))):
+            self.statusBar().showMessage(tr("err_open_failed"), 3000)
+            return False
+        return True
 
     def _open_card_file(self, row) -> None:
         stored = row["stored_name"] if "stored_name" in row.keys() else ""
@@ -1313,7 +1419,7 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage(tr("err_file_gone"), 3000)
             self.refresh()
             return
-        QDesktopServices.openUrl(QUrl.fromLocalFile(str(p)))
+        self._open_stored_path(p, row["original_name"])
 
     def _update_clear_button(self, text: str) -> None:
         wanted = bool(text)
@@ -1409,17 +1515,89 @@ class MainWindow(QMainWindow):
             self._display_stamps[fid] = stamp
         return cached
 
-    def refresh(self) -> None:
+    # ---- catalog refresh (worker-backed, coalescing) -------------------
+    # The search runs in a SearchWorker so typing/filtering never
+    # blocks the window; calls made while a search is in flight are
+    # coalesced into one follow-up with the latest snapshot. Headless
+    # platforms (tests, screenshot harness) run the query inline so
+    # widget tests observe settled rows without driving threads.
+
+    def _filter_snapshot(self) -> dict:
         subject_data = self.subject_combo.currentData()
-        year = self.year_combo.currentData()
+        return {
+            "query": self.search_box.text(),
+            "subject_data": subject_data,
+            "subject_id": (subject_data
+                           if isinstance(subject_data, int) and subject_data > 0
+                           else None),
+            "kind": self.kind_combo.currentData(),
+            "school_year": self.year_combo.currentData(),
+            "unclassified_only": subject_data == -1,
+        }
+
+    def filtered_file_ids(self) -> list:
+        """Every file id matching the current filters (no display cap)."""
+        snap = self._filter_snapshot()
         rows = catalog_search(
-            self.lib.conn,
-            self.search_box.text(),
-            subject_id=subject_data if isinstance(subject_data, int) and subject_data > 0 else None,
-            kind=self.kind_combo.currentData(),
-            school_year=year,
-            unclassified_only=(subject_data == -1),
-            limit=2000)
+            self.lib.conn, snap["query"],
+            subject_id=snap["subject_id"], kind=snap["kind"],
+            school_year=snap["school_year"],
+            unclassified_only=snap["unclassified_only"],
+            limit=1_000_000)
+        return [r["id"] for r in rows]
+
+    def refresh(self) -> None:
+        self._refresh_gen = getattr(self, "_refresh_gen", 0) + 1
+        snap = self._filter_snapshot()
+        thread = getattr(self, "_search_thread", None)
+        if thread is not None and thread.isRunning():
+            self._refresh_pending = snap      # coalesce into one rerun
+            return
+        app = QApplication.instance()
+        if app is None or app.platformName() in ("offscreen", "minimal"):
+            self._refresh_now(snap)
+            return
+        self._start_search(snap)
+
+    def _start_search(self, snap) -> None:
+        from .workers import SearchWorker
+        self._search_snap = snap
+        self._search_worker = SearchWorker(
+            str(self.lib.root), self._refresh_gen,
+            query=snap["query"], subject_id=snap["subject_id"],
+            kind=snap["kind"], school_year=snap["school_year"],
+            unclassified_only=snap["unclassified_only"], limit=TABLE_CAP)
+        self._search_worker.done.connect(self._search_finished)
+        self._search_thread = start_worker(self._search_worker, parent=self)
+
+    def _search_finished(self, rows, total, generation) -> None:
+        self._search_worker = None
+        self._search_thread = None
+        pending = getattr(self, "_refresh_pending", None)
+        self._refresh_pending = None
+        if pending is not None:
+            self._start_search(pending)
+            return
+        if generation != getattr(self, "_refresh_gen", 0):
+            return                            # stale snapshot: drop it
+        self._apply_search_rows(
+            rows, total,
+            getattr(self, "_search_snap", None) or self._filter_snapshot())
+
+    def _refresh_now(self, snap) -> None:
+        from ..core.search import search_total
+        kwargs = dict(
+            subject_id=snap["subject_id"], kind=snap["kind"],
+            school_year=snap["school_year"],
+            unclassified_only=snap["unclassified_only"])
+        total = search_total(self.lib.conn, snap["query"], **kwargs)
+        rows = catalog_search(
+            self.lib.conn, snap["query"], limit=TABLE_CAP, **kwargs)
+        self._apply_search_rows(rows, total, snap)
+
+    def _apply_search_rows(self, rows, total_filtered, snap) -> None:
+        subject_data = snap["subject_data"]
+        year = snap["school_year"]
         self.last_rows = rows
         # Perf audit F2.2–F2.3: this fill runs on every debounced keystroke,
         # so mid-fill repaints are off and only column 0 carries the file id
@@ -1481,12 +1659,19 @@ class MainWindow(QMainWindow):
             # number/size bidi pile-up in the small card.
             self.nav_summary_value.setText(human_size(total_bytes))
         is_filtered = bool(
-            self.search_box.text().strip()
+            snap["query"].strip()
             or subject_data is not None
-            or self.kind_combo.currentData() is not None
+            or snap["kind"] is not None
             or year is not None
         )
-        if is_filtered and total_files > 0:
+        if total_filtered > len(rows):
+            # The display cap was hit: say so instead of presenting
+            # the capped list as the whole filtered set.
+            self.count_label.setText(
+                tr("status_files_capped").format(
+                    shown=i18n.num(len(rows)),
+                    total=i18n.num(total_filtered)))
+        elif is_filtered and total_files > 0:
             self.count_label.setText(
                 tr("status_files_filtered").format(
                     i18n.num(len(rows)), i18n.num(total_files)))
@@ -1512,6 +1697,7 @@ class MainWindow(QMainWindow):
 
         # If card view is currently active, re-populate cards
         if hasattr(self, "card_scroll") and self.card_scroll.isVisible():
+            self._card_limit = CARD_CAP
             self._populate_card_grid()
 
     def _update_action_states(self) -> None:
@@ -1807,7 +1993,7 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage(tr("err_file_gone"), 3000)
             self.refresh()
             return
-        QDesktopServices.openUrl(QUrl.fromLocalFile(str(path)))
+        self._open_stored_path(path, row["original_name"])
 
     def reveal_selected_file(self) -> None:
         """Reveal the selected file in the system file manager."""
@@ -1847,9 +2033,13 @@ class MainWindow(QMainWindow):
                 subprocess.Popen(f'explorer.exe /select,"{norm_path}"')
             except (OSError, ValueError):
                 # Policy limits / out of resources: open the folder at least.
-                QDesktopServices.openUrl(QUrl.fromLocalFile(str(path.parent)))
+                if not QDesktopServices.openUrl(
+                        QUrl.fromLocalFile(str(path.parent))):
+                    self.statusBar().showMessage(tr("err_open_failed"), 3000)
         else:
-            QDesktopServices.openUrl(QUrl.fromLocalFile(str(path.parent)))
+            if not QDesktopServices.openUrl(
+                    QUrl.fromLocalFile(str(path.parent))):
+                self.statusBar().showMessage(tr("err_open_failed"), 3000)
 
     def copy_selected_names(self) -> None:
         """Copy original filenames of selected files to clipboard."""
@@ -1903,9 +2093,11 @@ class MainWindow(QMainWindow):
 
         menu, actions = self.create_row_menu(rows)
         chosen = menu.exec(self.table.viewport().mapToGlobal(pos))
-        if chosen is None:
-            return
+        if chosen is not None:
+            self._dispatch_row_menu_action(chosen, actions)
 
+    def _dispatch_row_menu_action(self, chosen, actions) -> None:
+        """Run the action picked in a row/card context menu."""
         if chosen == actions.get("delete"):
             self.delete_selected_files()
         elif chosen == actions.get("open"):
@@ -2075,7 +2267,8 @@ class MainWindow(QMainWindow):
 
     def _import_progress(self, done: int, total: int, name: str) -> None:
         self.statusBar().showMessage(
-            tr("import_running").format(done, total, name))
+            tr("import_running").format(
+                i18n.num(done), i18n.num(total), name))
         dlg = getattr(self, "_import_progress_dlg", None)
         if dlg is not None:
             try:
@@ -2129,7 +2322,8 @@ class MainWindow(QMainWindow):
             elif import_cancelled:
                 self.statusBar().showMessage(tr("pkg_cancelled"), 5000)
             else:
-                text = tr("import_done").format(imported, duplicates, errors)
+                text = tr("import_done").format(
+                    i18n.num(imported), i18n.num(duplicates), i18n.num(errors))
                 if messages:
                     text += "\n" + "\n".join(messages[:5])
                 QMessageBox.information(self, APP_NAME, text)
@@ -2156,6 +2350,56 @@ class MainWindow(QMainWindow):
     def export_package(self) -> None:
         selected_scope = [r["id"] for r in self._selected_rows()]
         dialogs.ExportDialog(self, selected_scope).exec()
+
+    def create_backup(self) -> None:
+        """Full-library backup ZIP (core backup_library) on a worker,
+        behind the shared progress dialog with a real cancel."""
+        old_thread = getattr(self, "_backup_thread", None)
+        if old_thread is not None and old_thread.isRunning():
+            self.statusBar().showMessage(tr("op_in_progress"), 3000)
+            return
+        from ..core.backup import backup_filename
+        downloads = dialogs.downloads_dir()
+        default = (str(Path(downloads) / backup_filename(directory=Path(downloads)))
+                   if downloads else backup_filename())
+        path, _ = QFileDialog.getSaveFileName(
+            self, tr("btn_backup"), default, "ZIP (*.zip)")
+        if not path:
+            return
+        path = ensure_zip_suffix(path)
+        from .workers import BackupWorker
+        self._backup_worker = BackupWorker(str(self.lib.root), path)
+        progress = dialogs.PackageProgressDialog(
+            self, tr("btn_backup"), tr("pkg_exporting"),
+            worker_attr="_backup_worker")
+        self._backup_progress = progress
+        self._backup_worker.progress.connect(progress.set_progress)
+        self._backup_worker.done.connect(self._backup_finished)
+        self._backup_thread = start_worker(self._backup_worker, parent=self)
+        progress.show()            # modeless: the window stays usable
+
+    def _backup_finished(self, result: dict) -> None:
+        progress = getattr(self, "_backup_progress", None)
+        self._backup_worker = None
+        self._backup_thread = None
+        self._backup_progress = None
+        if progress is not None:
+            try:
+                progress.accept()
+            except RuntimeError:
+                pass
+        if result.get("cancelled"):
+            self.statusBar().showMessage(tr("pkg_cancelled"), 4000)
+            return
+        if "error" in result:
+            QMessageBox.critical(self, APP_NAME, result["error"])
+            return
+        info = result.get("info") or {}
+        path = info.get("path", "")
+        self.statusBar().showMessage(
+            tr("backup_done").format(path=path), 6000)
+        QMessageBox.information(
+            self, tr("btn_backup"), tr("backup_done").format(path=path))
 
     def _selected_rows(self) -> list:
         ids = set()
@@ -2198,6 +2442,7 @@ class MainWindow(QMainWindow):
         """
         old_thread = getattr(self, "_pkg_thread", None)
         if old_thread is not None and old_thread.isRunning():
+            self.statusBar().showMessage(tr("op_in_progress"), 3000)
             return
         from .workers import PackageWorker
         self._pkg_worker = PackageWorker(str(self.lib.root), kind, path,
@@ -2244,6 +2489,7 @@ class MainWindow(QMainWindow):
         """
         old_thread = getattr(self, "_dups_thread", None)
         if old_thread is not None and old_thread.isRunning():
+            self.statusBar().showMessage(tr("op_in_progress"), 3000)
             return
         from .workers import DuplicatesWorker
         self._dups_worker = DuplicatesWorker(str(self.lib.root))
@@ -2268,6 +2514,9 @@ class MainWindow(QMainWindow):
         self._dups_progress = None
         if report is None:       # user cancelled
             return
+        if isinstance(report, dict) and "error" in report:
+            QMessageBox.critical(self, APP_NAME, report["error"])
+            return
         dialogs.DuplicatesDialog(self, {
             tr("dups_tab1"): report["groups"],
             tr("dups_tab2"): report["conflicts"],
@@ -2288,6 +2537,7 @@ class MainWindow(QMainWindow):
         """
         old_thread = getattr(self, "_stats_thread", None)
         if old_thread is not None and old_thread.isRunning():
+            self.statusBar().showMessage(tr("op_in_progress"), 3000)
             return
         from .workers import StatsWorker
         self._stats_worker = StatsWorker(str(self.lib.root))
@@ -2309,6 +2559,9 @@ class MainWindow(QMainWindow):
         self._stats_thread = None
         self._stats_progress = None
         if stats is None:        # user cancelled
+            return
+        if isinstance(stats, dict) and "error" in stats:
+            QMessageBox.critical(self, APP_NAME, stats["error"])
             return
         dialogs.StatsDialog(self, stats).exec()
 
@@ -2344,6 +2597,7 @@ class MainWindow(QMainWindow):
 
     def open_settings(self) -> None:
         old_library = self.settings.get("library")
+        old_language = self.settings.get("language", i18n.language())
         if dialogs.SettingsDialog(self, self.settings,
                                   self.settings_path).exec():
             from .app import apply_font_size
@@ -2356,6 +2610,8 @@ class MainWindow(QMainWindow):
             self.apply_font_metrics()
             if self.settings.get("library") != old_library:
                 self._offer_restart_for_library_change()
+            elif self.settings.get("language") != old_language:
+                self._offer_restart_for_language_change()
 
     def _apply_theme_setting(self) -> None:
         """Live-apply the saved theme (پوسته): QSS, QPalette, icons, titlebar."""
@@ -2422,6 +2678,13 @@ class MainWindow(QMainWindow):
             "grid", p["selection_text"] if is_cards else p["muted"], 16))
         self.refresh()
 
+    def _restart_now(self) -> None:
+        """Close fully, then relaunch via the sequenced restart helper
+        (lock released before the new process spawns)."""
+        from .app import restart_application
+        self.close()
+        restart_application()
+
     def _offer_restart_for_library_change(self) -> None:
         """The library folder only takes effect after a restart (H6):
         offer to restart now instead of leaving the user wondering why
@@ -2430,14 +2693,18 @@ class MainWindow(QMainWindow):
             self, APP_NAME, tr("settings_restart_now"),
             QMessageBox.Yes | QMessageBox.No, QMessageBox.Yes)
         if answer == QMessageBox.Yes:
-            from PySide6.QtCore import QProcess
-            # From source (`python -m darspack`), sys.argv[0] points directly at
-            # __main__.py whose relative imports fail unless invoked with -m.
-            launch_args = (sys.argv[1:] if getattr(sys, "frozen", False)
-                           else ["-m", "darspack", *sys.argv[1:]])
-            QProcess.startDetached(sys.executable, launch_args)
-            self.close()
-            QApplication.quit()
+            self._restart_now()
+
+    def _offer_restart_for_language_change(self) -> None:
+        """The UI language only switches at startup: offer the same
+        restart instead of silently keeping the old language."""
+        answer = QMessageBox.question(
+            self, APP_NAME, tr("lang_restart_prompt"),
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.Yes)
+        if answer == QMessageBox.Yes:
+            self._restart_now()
+        else:
+            self.statusBar().showMessage(tr("lang_restart_later"), 5000)
 
     def open_help_dialog(self) -> None:
         dialogs.HelpDialog(self, self.settings, self.settings_path).exec()
@@ -2456,8 +2723,10 @@ class MainWindow(QMainWindow):
             try:
                 urls = self.share_server.start()
             except OSError as exc:
-                QMessageBox.critical(self, APP_NAME, str(exc))
+                from .user_errors import user_error_text
+                QMessageBox.critical(self, APP_NAME, user_error_text(exc))
                 self.share_server = None
+                self._update_share_button()
                 return
             from ..core import db
             try:
@@ -2471,8 +2740,10 @@ class MainWindow(QMainWindow):
                 self.info_bar_icon.setPixmap(
                     icons.tinted_pixmap("share-2", theme.PALETTE["accent"], 18))
                 self.info_bar_label.setText(
-                    tr("infobar_share_active").format(pin=i18n.num(self.share_server.pin)))
+                    tr("infobar_share_active").format(
+                        pin=dialogs.latin_pin_text(self.share_server.pin)))
                 self._show_info_bar()
+            self._update_share_button()
             self._share_urls = list(urls)
             self._share_file_count = self._catalog_file_count()
             self._share_watch_timer.start()
@@ -2483,6 +2754,16 @@ class MainWindow(QMainWindow):
             self._show_share_dialog()
         else:
             self.stop_share()
+
+    def _update_share_button(self) -> None:
+        """The toolbar button says what it will do: start sharing, or
+        stop it while a session is live."""
+        sharing = getattr(self, "share_server", None) is not None
+        text = tr("btn_stop_share") if sharing else tr("btn_share")
+        if hasattr(self, "share_button"):
+            self.share_button.setText(text)
+            self.share_button.setToolTip(text)
+            self.share_button.setAccessibleName(text)
 
     def _catalog_file_count(self) -> int:
         try:
@@ -2565,6 +2846,7 @@ class MainWindow(QMainWindow):
         if server is None:
             return
         self.share_server = None
+        self._update_share_button()
         self._share_watch_timer.stop()
         self._share_urls = []
         # Close the share card with the session. Claim/clear our ref
@@ -2611,6 +2893,7 @@ class MainWindow(QMainWindow):
         # was still stopping — only hide the banner when nothing is live.
         if self.share_server is None and hasattr(self, "info_bar"):
             self._hide_info_bar()
+        self._update_share_button()
         self.refresh()
 
     def closeEvent(self, event) -> None:
@@ -2645,7 +2928,9 @@ class MainWindow(QMainWindow):
         for worker_attr, thread_attr in (("_worker", "_worker_thread"),
                                          ("_stats_worker", "_stats_thread"),
                                          ("_dups_worker", "_dups_thread"),
-                                         ("_pkg_worker", "_pkg_thread")):
+                                         ("_pkg_worker", "_pkg_thread"),
+                                         ("_search_worker", "_search_thread"),
+                                         ("_backup_worker", "_backup_thread")):
             worker = getattr(self, worker_attr, None)
             thread = getattr(self, thread_attr, None)
             if thread is not None and thread.isRunning():
@@ -2662,7 +2947,9 @@ class MainWindow(QMainWindow):
             handler = {"_worker": "_import_finished",
                        "_stats_worker": "_stats_finished",
                        "_dups_worker": "_duplicates_finished",
-                       "_pkg_worker": "_package_finished"}
+                       "_pkg_worker": "_package_finished",
+                       "_search_worker": "_search_finished",
+                       "_backup_worker": "_backup_finished"}
             for attr, slot in handler.items():
                 if getattr(self, attr, None) is worker:
                     try:
