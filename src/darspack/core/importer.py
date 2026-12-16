@@ -43,6 +43,10 @@ class ImportResult:
     # {"subject": str, "tags": [str]} carried back from a package manifest.
     # The importer NEVER stores them itself — pre-fill only.
     prefill: dict | None = None
+    # Metadata fields this import filled into blanks on an existing
+    # duplicate row (chapter/lesson/school_year/kind), so callers that
+    # report applied metadata do not under-report them.
+    filled: list | None = None
 
 
 def _now() -> str:
@@ -72,15 +76,16 @@ def _write_tx(conn):
         raise
 
 
-def _fill_blank_metadata(conn, row, fill) -> None:
+def _fill_blank_metadata(conn, row, fill) -> list:
     """Fill blank metadata fields on an existing row from package data.
 
     Fill-blanks only: a non-blank stored value is never overwritten and
     the original name never merges. Subject/tags are not in `fill` —
     classification stays with the user.
     """
+    filled = []
     if not fill:
-        return
+        return filled
     for field in ("chapter", "lesson", "school_year", "kind"):
         value = fill.get(field)
         if value is None:
@@ -89,6 +94,8 @@ def _fill_blank_metadata(conn, row, fill) -> None:
         if current is None or current == "":
             conn.execute(
                 f"UPDATE files SET {field}=? WHERE id=?", (value, row["id"]))
+            filled.append(field)
+    return filled
 
 
 def _duplicate_result(conn, sha, size, shown_name, prefill, src,
@@ -114,14 +121,14 @@ def _duplicate_result(conn, sha, size, shown_name, prefill, src,
             break
     if dup is None:
         return None             # every twin lost its file: heal, don't skip
-    _fill_blank_metadata(conn, dup, fill)
+    filled = _fill_blank_metadata(conn, dup, fill)
     conn.execute(
         """INSERT INTO import_skips(ts, sha256, size_bytes, original_name)
            VALUES (?,?,?,?)""", (_now(), sha, size, shown_name))
     return ImportResult(
         "duplicate",
         f"«{shown_name}» تکرارِ «{dup['original_name']}» است",
-        path=src, existing_id=dup["id"], prefill=prefill)
+        path=src, existing_id=dup["id"], prefill=prefill, filled=filled)
 
 
 def _heal_missing_row(conn, files_dir, sha, shown_name, tmp, fill):
