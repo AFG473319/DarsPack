@@ -8,6 +8,7 @@ import hashlib
 import http.client
 import json
 import socket
+import sys
 import urllib.parse
 
 import pytest
@@ -635,11 +636,13 @@ def test_feedback_disabled_until_explicitly_enabled():
 def test_feedback_storage_dir_is_app_data(monkeypatch, tmp_path):
     from darspack import feedback_config as fc
     monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "LocalAppData"))
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "xdg-data"))
     directory = fc.feedback_storage_dir()
     assert directory.is_absolute()
     assert "DarsPackLibrary" not in str(directory)
-    assert (tmp_path / "LocalAppData") in directory.parents or \
-        directory.parent == tmp_path / "LocalAppData"
+    base = tmp_path / ("LocalAppData" if sys.platform == "win32"
+                       else "xdg-data")
+    assert base in directory.parents or directory.parent == base
 
 
 def test_drop_one_pending_removes_only_one_match():

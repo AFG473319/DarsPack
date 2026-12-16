@@ -1055,7 +1055,9 @@ def _make_handler(server: ShareServer):
                             file_id=result.existing_id,
                             files_dir=_library().files_dir)
                         reply.update({"sha256": expected_sha,
-                                      "meta_applied": merged["applied"],
+                                      "meta_applied": sorted(
+                                          set(merged["applied"])
+                                          | set(result.filled or [])),
                                       "meta_conflicts": merged["conflicts"],
                                       "rows": merged["rows"]})
                     else:
