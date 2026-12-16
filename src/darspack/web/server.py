@@ -958,7 +958,7 @@ def _make_handler(server: ShareServer):
                                 # reading now; the partial temp file is removed
                                 # by the finally below, nothing is imported.
                                 break
-                            if time.monotonic() - started_at > \
+                            if time.monotonic() - started_at >= \
                                     server.transfer_timeout_seconds:
                                 break   # total-transfer deadline
                             chunk = self.rfile.read(min(1 << 20, remaining))
@@ -1338,7 +1338,7 @@ def _make_handler(server: ShareServer):
                             # sending; the client just sees a cut-off
                             # download it can resume with Range.
                             break
-                        if time.monotonic() - began > \
+                        if time.monotonic() - began >= \
                                 server.transfer_timeout_seconds:
                             break           # total-transfer deadline
                         chunk = f.read(min(1 << 20, remaining))
