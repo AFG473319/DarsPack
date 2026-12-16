@@ -9,13 +9,52 @@ from __future__ import annotations
 
 import json
 import os
+import threading
 import time
 from datetime import datetime
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 
 from . import db
 from .hashing import sha256_file
-from .normalize import normalize
+from .normalize import (MAX_NAME_LEN, MAX_NOTE_LEN, MAX_SUBJECT_LEN,
+                        clean_int_value, normalize, sanitize_text,
+                        strip_controls)
+
+
+def safe_member_path(base, stored_name) -> Path:
+    """Resolve `stored_name` as a plain file name inside `base`.
+
+    Catalog rows are data, not authority: a crafted stored_name such
+    as "../../x" or "C:\\x" must never resolve outside the library's
+    files/ folder. Absolute names, separators (both kinds), drive
+    prefixes, "."/".." and NUL are rejected with ValueError.
+    """
+    if not isinstance(stored_name, str):
+        raise ValueError("stored_name must be a plain file name")
+    name = stored_name.strip()
+    if (not name or name in {".", ".."} or "\x00" in name
+            or "/" in name or "\\" in name
+            or PureWindowsPath(name).drive
+            or Path(name).is_absolute()):
+        raise ValueError(f"unsafe stored_name: {stored_name!r}")
+    return Path(base) / name
+
+
+def _row_file_present(files_dir, row) -> bool:
+    """True if the row's file really is in files/ with the catalogued size."""
+    try:
+        path = safe_member_path(files_dir, row["stored_name"])
+        return path.is_file() and path.stat().st_size == row["size_bytes"]
+    except (OSError, ValueError, TypeError, KeyError, IndexError):
+        return False
+
+
+def _sidecar_text(value, fallback: str = "", max_len: int = MAX_NAME_LEN) -> str:
+    """Tolerant text from a trash sidecar: strings only, controls stripped."""
+    if not isinstance(value, str):
+        return fallback
+    cleaned = strip_controls(value).strip()
+    return cleaned[:max_len] if cleaned else fallback
 
 
 class Library:
@@ -25,6 +64,11 @@ class Library:
         self.db_path = self.root / "catalog.db"
         self.files_dir = self.root / "files"
         self.conn = None
+        # Serializes filesystem moves (trash/restore/sweep) between
+        # threads sharing this Library instance; destinations are
+        # re-checked under the lock so a move never clobbers a file
+        # another thread just placed there.
+        self._move_lock = threading.RLock()
 
     def open(self) -> "Library":
         self.root.mkdir(parents=True, exist_ok=True)
@@ -80,27 +124,28 @@ class Library:
         rows = self.conn.execute(
             "SELECT id, stored_name, size_bytes, available FROM files").fetchall()
         missing = []
+        healed = []
         for row in rows:
-            path = self.files_dir / row["stored_name"]
-            try:
-                ok = path.is_file() and path.stat().st_size == row["size_bytes"]
-            except OSError:            # unreadable/locked counts as missing
-                ok = False
+            # Fresh disk truth, never the stored flag alone: an unsafe
+            # stored_name or an unreadable stat counts as missing.
+            ok = _row_file_present(self.files_dir, row)
             if not ok:
                 missing.append(row["id"])
             elif row["available"] != 1:
-                missing.append(-row["id"])   # negative id = "flag to clear"
-        if not missing:
+                healed.append(row["id"])
+        if not missing and not healed:
             return 0
         with self.conn:                # single transaction for the whole pass
-            for value in missing:
-                if value > 0:
-                    self.conn.execute(
-                        "UPDATE files SET available=0 WHERE id=?", (value,))
-                else:
-                    self.conn.execute(
-                        "UPDATE files SET available=1 WHERE id=?", (-value,))
-            db.log(self.conn, "healthcheck", f"missing={len(missing)}")
+            for file_id in missing:
+                self.conn.execute(
+                    "UPDATE files SET available=0 WHERE id=?", (file_id,))
+            for file_id in healed:
+                self.conn.execute(
+                    "UPDATE files SET available=1 WHERE id=?", (file_id,))
+            db.log(self.conn, "healthcheck",
+                   f"missing={len(missing)} healed={len(healed)}")
+        # Only files actually absent from disk count as problems; a
+        # healed flag is good news, not a missing file.
         return len(missing)
 
     def close(self) -> None:
@@ -179,6 +224,8 @@ class Library:
             self._log_sweep("sweep_skip", f"{name} (unreadable, left in place)")
             return
         dest = self._trash_dest_for(name)
+        while dest.exists():
+            dest = self._trash_dest_for(name)
         try:
             os.replace(p, dest)
         except OSError:
@@ -188,6 +235,11 @@ class Library:
             "sweep", f"{name} → .trash ({size} bytes, sha256={digest})")
 
     def sweep_orphans(self) -> None:
+        """Sweep orphans under the move lock (see _sweep_orphans_unlocked)."""
+        with self._move_lock:
+            self._sweep_orphans_unlocked()
+
+    def _sweep_orphans_unlocked(self) -> None:
         """Reconcile files/ with the catalog after an interrupted import.
 
         Two kinds of leftovers can exist after a crash: tmp_* copies made
@@ -270,7 +322,11 @@ class Library:
         missing: dict[str, list[str]] = {}
         for row in self.conn.execute(
                 "SELECT stored_name, sha256 FROM files"):
-            if (self.files_dir / row["stored_name"]).exists():
+            try:
+                dest = safe_member_path(self.files_dir, row["stored_name"])
+            except ValueError:
+                continue        # crafted name: never rescue outside files/
+            if dest.exists():
                 continue
             missing.setdefault(row["sha256"], []).append(row["stored_name"])
         if not missing:
@@ -286,7 +342,13 @@ class Library:
                 continue                    # nobody is waiting for this content
             stored_name = stored_names[0]
             try:
-                p.rename(self.files_dir / stored_name)   # same folder: atomic
+                dest = safe_member_path(self.files_dir, stored_name)
+            except ValueError:
+                continue
+            if dest.exists():
+                continue        # never clobber a file that appeared meanwhile
+            try:
+                p.rename(dest)   # same folder: atomic
             except OSError:
                 continue  # locked: the sweep leaves it in place, logged
             stored_names.pop(0)
@@ -298,8 +360,116 @@ class Library:
         return rescued
 
     def stored_path(self, row) -> Path:
-        """Absolute path of a catalog row's file inside the library."""
-        return self.files_dir / row["stored_name"]
+        """Absolute path of a catalog row's file inside the library.
+
+        Raises ValueError for a stored_name that is not a plain file
+        name (see safe_member_path) — catalog data never resolves
+        outside files/.
+        """
+        return safe_member_path(self.files_dir, row["stored_name"])
+
+    # --- metadata reads/writes with optimistic concurrency ----------------
+
+    _METADATA_FIELDS = frozenset(
+        {"subject_id", "chapter", "lesson", "kind", "school_year", "note"})
+
+    def file_metadata(self, file_id: int) -> dict | None:
+        """The catalog row for `file_id` as a dict, or None if absent."""
+        row = self.conn.execute(
+            "SELECT * FROM files WHERE id=?", (file_id,)).fetchone()
+        return dict(row) if row is not None else None
+
+    @staticmethod
+    def _clean_metadata_value(field: str, value):
+        """Validate one metadata value; ValueError on junk input."""
+        if field in ("chapter", "lesson"):
+            if value is None:
+                return None
+            number = clean_int_value(value)
+            if number is None:
+                raise ValueError(f"{field} must be a whole number 0-40")
+            return number
+        if field == "subject_id":
+            if value is None:
+                return None
+            number = clean_int_value(value, lo=1, hi=2 ** 63 - 1)
+            if number is None:
+                raise ValueError("subject_id must be a positive integer")
+            return number
+        if field == "kind":
+            if value is None:
+                return None
+            kind = db.resolve_kind(value)
+            if kind is None:
+                raise ValueError(f"unknown kind: {value!r}")
+            return kind
+        if field == "school_year":
+            if value is None:
+                return None
+            if not isinstance(value, str):
+                raise ValueError("school_year must be text")
+            cleaned = sanitize_text(value, 64, field="school_year").strip()
+            return cleaned or None
+        if field == "note":
+            if value is None:
+                return ""
+            if not isinstance(value, str):
+                raise ValueError("note must be text")
+            return sanitize_text(value, MAX_NOTE_LEN, allow_newline=True,
+                                 field="note")
+        raise ValueError(f"unknown metadata field: {field!r}")
+
+    def update_file_metadata(self, file_id: int, expected: dict | None = None,
+                             **fields) -> dict:
+        """Update catalog metadata for one file; return the updated row.
+
+        Fields: subject_id, chapter, lesson, kind, school_year, note.
+        Values are cleaned strictly (digit strings accepted, floats and
+        junk rejected) and string fields pass the length/control
+        sanitizer. When `expected` is given, entries for fields being
+        changed must still match the stored values — a concurrent edit
+        since the caller read the row raises ValueError instead of
+        being silently overwritten.
+        """
+        unknown = set(fields) - self._METADATA_FIELDS
+        if unknown:
+            raise ValueError(
+                f"unknown metadata field(s): {', '.join(sorted(unknown))}")
+        cleaned = {field: self._clean_metadata_value(field, value)
+                   for field, value in fields.items()}
+        if expected is not None and not isinstance(expected, dict):
+            raise ValueError("expected must be a dict of field values")
+        with self.conn:
+            row = self.conn.execute(
+                "SELECT * FROM files WHERE id=?", (file_id,)).fetchone()
+            if row is None:
+                raise KeyError(f"File id {file_id} not found in catalog")
+            if expected:
+                for field, expected_value in expected.items():
+                    if field not in cleaned:
+                        continue
+                    try:
+                        wanted = self._clean_metadata_value(
+                            field, expected_value)
+                    except ValueError:
+                        wanted = object()     # junk never matches
+                    if row[field] != wanted:
+                        raise ValueError(
+                            "این رکورد از وقتی خوانده شد تغییر کرده است؛"
+                            " دوباره بخوانید و ذخیره کنید")
+            if cleaned.get("subject_id") is not None:
+                found = self.conn.execute(
+                    "SELECT 1 FROM subjects WHERE id=?",
+                    (cleaned["subject_id"],)).fetchone()
+                if found is None:
+                    raise ValueError("درس پیدا نشد")
+            if cleaned:
+                sets = ", ".join(f"{field}=?" for field in cleaned)
+                self.conn.execute(
+                    f"UPDATE files SET {sets} WHERE id=?",
+                    (*cleaned.values(), file_id))
+                db.log(self.conn, "update", f"file id={file_id}")
+        return self.file_metadata(file_id)
 
     @property
     def trash_dir(self) -> Path:
@@ -336,8 +506,13 @@ class Library:
                 size, mtime = stat.st_size, stat.st_mtime
             except OSError:
                 size, mtime = 0, None
-            deleted_at = str(meta.get("deleted_at") or "") if meta.get(
-                "deleted_at") is not None else ""
+            raw_deleted = meta.get("deleted_at")
+            if isinstance(raw_deleted, bool) or raw_deleted is None:
+                deleted_at = ""
+            elif isinstance(raw_deleted, (str, int, float)):
+                deleted_at = strip_controls(str(raw_deleted))[:64]
+            else:
+                deleted_at = ""
             if not deleted_at and mtime is not None:
                 try:
                     deleted_at = datetime.fromtimestamp(mtime).isoformat()
@@ -345,25 +520,41 @@ class Library:
                     # a negative / extreme mtime (clock corruption) must
                     # not stop the trash from being listed
                     deleted_at = ""
+            # Sidecar values are untrusted data: coerce every field the
+            # UI formats so a hand-edited sidecar cannot crash listing.
+            syear = meta.get("school_year")
+            sha = meta.get("sha256")
+            note = meta.get("note")
             items.append({
                 "trash_name": p.name,
-                "original_name": meta.get("original_name") or p.name,
-                "stored_name": meta.get("stored_name") or p.name,
+                "original_name": _sidecar_text(
+                    meta.get("original_name"), p.name),
+                "stored_name": _sidecar_text(
+                    meta.get("stored_name"), p.name),
                 "size": size,
                 "deleted_at": deleted_at,
-                "subject_name": meta.get("subject_name") or "?",
-                "kind": meta.get("kind") or "",
-                "chapter": meta.get("chapter"),
-                "lesson": meta.get("lesson"),
-                "school_year": meta.get("school_year"),
-                "sha256": meta.get("sha256"),
-                "note": meta.get("note", ""),
+                "subject_name": _sidecar_text(
+                    meta.get("subject_name"), "?", MAX_SUBJECT_LEN),
+                "kind": _sidecar_text(meta.get("kind"), ""),
+                "chapter": clean_int_value(meta.get("chapter")),
+                "lesson": clean_int_value(meta.get("lesson")),
+                "school_year": (strip_controls(syear).strip()[:64]
+                                if isinstance(syear, str) else None),
+                "sha256": (strip_controls(sha).strip()[:128]
+                           if isinstance(sha, str) else None),
+                "note": (strip_controls(note, allow_newline=True)[:MAX_NOTE_LEN]
+                         if isinstance(note, str) else ""),
                 "meta": meta,
             })
         items.sort(key=lambda x: x["deleted_at"], reverse=True)
         return items
 
     def move_to_trash(self, file_id: int) -> dict:
+        """Move to trash under the move lock (see _move_to_trash)."""
+        with self._move_lock:
+            return self._move_to_trash(file_id)
+
+    def _move_to_trash(self, file_id: int) -> dict:
         """Safely move a file from files/ to files/.trash/ and remove its catalog row."""
         row = self.conn.execute(
             """SELECT f.*, s.name AS subject_name FROM files f
@@ -414,6 +605,16 @@ class Library:
                 }
                 meta_dest.write_text(
                     json.dumps(meta, ensure_ascii=False), encoding="utf-8")
+                # Final collision re-check under the lock, immediately
+                # before the move: os.replace must never clobber a
+                # destination that appeared since it was chosen. The
+                # sidecar follows the destination if it has to move.
+                while dest.exists():
+                    n += 1
+                    new_dest = self.trash_dir / f"{stored_p.stem}~{n}{stored_p.suffix}"
+                    new_meta = self.trash_meta_dir / f"{new_dest.name}.json"
+                    os.replace(meta_dest, new_meta)
+                    dest, meta_dest = new_dest, new_meta
                 os.replace(src_file, dest)
             except FileNotFoundError:
                 # the file was already gone — the catalog row still goes
@@ -439,6 +640,11 @@ class Library:
         }
 
     def restore_trash_file(self, trash_filename: str) -> dict:
+        """Restore under the move lock (see _restore_trash_file)."""
+        with self._move_lock:
+            return self._restore_trash_file(trash_filename)
+
+    def _restore_trash_file(self, trash_filename: str) -> dict:
         """Restore a single file from .trash back into files/ and catalog."""
         clean_name = Path(trash_filename or "").name
         src = self.trash_dir / clean_name
@@ -460,8 +666,21 @@ class Library:
             except Exception:
                 pass
 
-        original_name = str(meta.get("original_name") or clean_name)
-        base_stored = Path(str(meta.get("stored_name") or clean_name)).name or clean_name
+        # Every sidecar field is untyped data (hand-edited/truncated
+        # JSON): strings are accepted only as strings, ids/numbers go
+        # through the strict integer cleaner, and anything suspect
+        # falls back to the plain-restore defaults instead of crashing.
+        original_name = _sidecar_text(meta.get("original_name"), clean_name)
+        raw_stored = meta.get("stored_name")
+        base_stored = Path(
+            strip_controls(raw_stored)).name if isinstance(
+                raw_stored, str) else ""
+        if not base_stored or base_stored in {".", ".."}:
+            base_stored = clean_name
+        try:
+            safe_member_path(self.files_dir, base_stored)
+        except ValueError:
+            base_stored = clean_name
         p_base = Path(base_stored)
 
         # Always re-hash the actual file (M7): a trashed file may have
@@ -471,37 +690,33 @@ class Library:
         size = src.stat().st_size
         sha = sha256_file(src)
 
-        imported_at = meta.get("imported_at") or datetime.now().isoformat()
+        raw_imported = meta.get("imported_at")
+        imported_at = (strip_controls(raw_imported).strip()[:64]
+                       if isinstance(raw_imported, str)
+                       and strip_controls(raw_imported).strip()
+                       else datetime.now().isoformat())
         raw_tags = meta.get("tags")
-        tags = raw_tags if isinstance(raw_tags, list) else []
+        tags = ([t for t in raw_tags if isinstance(t, str)]
+                if isinstance(raw_tags, (list, tuple)) else [])
         kind = db.resolve_kind(meta.get("kind"))
 
-        # A hand-edited or truncated sidecar can hold values whose mere
-        # binding raises (a dict into an INTEGER column →
-        # sqlite3.ProgrammingError, an int beyond 64 bits →
-        # OverflowError, a non-str subject name → TypeError in
-        # match_key). Everything suspect falls back to its blank default.
-        def _int_or_none(value):
-            if isinstance(value, bool) or value is None:
-                return None
-            try:
-                number = int(value)
-            except (TypeError, ValueError, OverflowError):
-                # OverflowError: json turns 1e400 into float("inf") and
-                # int(inf) raises it, like the font-size settings bug.
-                return None
-            return number if 0 <= number <= 40 else None
-
-        chapter = _int_or_none(meta.get("chapter"))
-        lesson = _int_or_none(meta.get("lesson"))
+        # clean_int_value rejects bools/floats/junk (json 1e400 arrives
+        # as float inf; int(inf) would raise OverflowError) instead of
+        # truncating them into plausible-looking numbers.
+        chapter = clean_int_value(meta.get("chapter"))
+        lesson = clean_int_value(meta.get("lesson"))
         school_year = meta.get("school_year")
-        school_year = (school_year.strip()
-                       if isinstance(school_year, str) and school_year.strip()
+        school_year = (strip_controls(school_year).strip()[:64]
+                       if isinstance(school_year, str)
+                       and strip_controls(school_year).strip()
                        else None)
         note = meta.get("note", "")
-        note = note if isinstance(note, str) else ""
+        note = (strip_controls(note, allow_newline=True)[:MAX_NOTE_LEN]
+                if isinstance(note, str) else "")
         subject_name = meta.get("subject_name")
-        subject_name = subject_name if isinstance(subject_name, str) else None
+        subject_name = (_sidecar_text(subject_name, "", MAX_SUBJECT_LEN)
+                        if isinstance(subject_name, str) else None)
+        subject_name = subject_name or None
 
         # Atomic restore: file move is performed inside the DB transaction.
         # If filesystem move fails, SQLite transaction rolls back.
@@ -522,7 +737,8 @@ class Library:
             # from the current one. Matching by normalized name finds it;
             # a missing subject is recreated instead of silently leaving
             # the file as «بدون درس» or failing on the foreign key.
-            subject_id = meta.get("subject_id")
+            subject_id = clean_int_value(
+                meta.get("subject_id"), lo=1, hi=2 ** 63 - 1)
             if subject_id is not None:
                 row = self.conn.execute(
                     "SELECT id FROM subjects WHERE id=?",
@@ -555,15 +771,32 @@ class Library:
             new_id = cur.lastrowid
 
             for t in tags:
-                if t and str(t).strip():
-                    tag_id = db.get_or_create(self.conn, "tags", str(t).strip())
-                    if tag_id is not None:
-                        self.conn.execute(
-                            "INSERT OR IGNORE INTO file_tags (file_id, tag_id) VALUES (?, ?)",
-                            (new_id, tag_id))
+                cleaned_tag = strip_controls(t).strip()
+                if not cleaned_tag:
+                    continue
+                try:
+                    tag_id = db.get_or_create(self.conn, "tags", cleaned_tag)
+                except ValueError:
+                    continue        # overlong sidecar tag: skip it, restore the file
+                if tag_id is not None:
+                    self.conn.execute(
+                        "INSERT OR IGNORE INTO file_tags (file_id, tag_id) VALUES (?, ?)",
+                        (new_id, tag_id))
 
             db.log(self.conn, "restore", f"{original_name} (id={new_id})")
 
+            # Re-check the destination under the lock right before the
+            # move; if it appeared meanwhile, pick the next free name
+            # and fix the just-inserted row in the same transaction.
+            while dest.exists() or self.conn.execute(
+                "SELECT 1 FROM files WHERE stored_name=? AND id<>?",
+                (dest.name, new_id),
+            ).fetchone():
+                n += 1
+                dest = self.files_dir / f"{p_base.stem}~{n}{p_base.suffix}"
+                self.conn.execute(
+                    "UPDATE files SET stored_name=? WHERE id=?",
+                    (dest.name, new_id))
             os.replace(src, dest)
 
         # Clean metadata outside the committed transaction so an AV lock on
@@ -628,6 +861,11 @@ class Library:
                 "failed_names": failed_names}
 
     def delete_trash_files(self, trash_names) -> dict:
+        """Purge named trash files under the move lock."""
+        with self._move_lock:
+            return self._delete_trash_files(trash_names)
+
+    def _delete_trash_files(self, trash_names) -> dict:
         """Permanently delete only the named files from files/.trash/.
 
         Same return shape and locked-file honesty as empty_trash(),
@@ -646,6 +884,11 @@ class Library:
         return result
 
     def empty_trash(self) -> dict:
+        """Empty the trash under the move lock."""
+        with self._move_lock:
+            return self._empty_trash()
+
+    def _empty_trash(self) -> dict:
         """Permanently delete all files currently in files/.trash/.
 
         Returns {"deleted": n, "failed": m, "failed_names": [...]}. A
