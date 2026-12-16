@@ -37,8 +37,11 @@ on:
         type: boolean
         default: true
 
+# Least privilege at the workflow level: read-only by default. Only the
+# two publish jobs below receive contents: write, and only so they can
+# create the GitHub Release and upload its assets.
 permissions:
-  contents: write   # create GitHub Releases
+  contents: read
 
 concurrency:
   group: release-${{ github.ref }}
@@ -47,6 +50,10 @@ concurrency:
 jobs:
   release:
     name: build & publish
+    # The only job that creates the GitHub Release: scoped write here,
+    # never at workflow level.
+    permissions:
+      contents: write
     runs-on: windows-latest
     timeout-minutes: 30
     env:
@@ -55,9 +62,9 @@ jobs:
       # non-ASCII output (↔, —, Persian) safe in Python steps.
       PYTHONUTF8: "1"
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: "3.14"
           cache: pip
@@ -72,6 +79,11 @@ jobs:
         env:
           QT_QPA_PLATFORM: offscreen
         run: .venv/Scripts/python -m pytest -q
+
+      # Same lint gate as ci.yml: a release must never ship code the
+      # lint job would have rejected.
+      - name: Run lint (release gate, same ruleset as CI)
+        run: .venv/Scripts/python -m ruff check .
 
       - name: Verify tag ↔ app version ↔ installer version agree
         if: ${{ github.ref_type == 'tag' }}
@@ -120,14 +132,32 @@ jobs:
           if [[ "$TAG" =~ -(alpha|beta|rc)\.[0-9]+$ ]]; then
             ARGS+=(--prerelease)
           fi
-          gh release create "$TAG" \
-            dist/DarsPack-Setup.exe \
-            dist/DarsPack-windows.zip \
-            dist/SHA256SUMS.txt \
-            "${ARGS[@]}" "${NOTES[@]}"
+          # Idempotent on re-runs: create only when the release is
+          # missing; otherwise replace its assets in place (--clobber)
+          # and refresh title/notes, instead of failing with "already
+          # exists" halfway through a retry.
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "Release $TAG already exists — re-uploading assets (--clobber)"
+            gh release upload "$TAG" \
+              dist/DarsPack-Setup.exe \
+              dist/DarsPack-windows.zip \
+              dist/SHA256SUMS.txt \
+              --clobber
+            EDIT_NOTES=()
+            if [ -f "$NOTES_FILE" ]; then
+              EDIT_NOTES=(--notes-file "$NOTES_FILE")
+            fi
+            gh release edit "$TAG" "${ARGS[@]}" "${EDIT_NOTES[@]}"
+          else
+            gh release create "$TAG" \
+              dist/DarsPack-Setup.exe \
+              dist/DarsPack-windows.zip \
+              dist/SHA256SUMS.txt \
+              "${ARGS[@]}" "${NOTES[@]}"
+          fi
 
       - name: Upload build artifacts (always, including dry runs)
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: DarsPack-${{ github.ref_name }}
           path: |
@@ -140,12 +170,15 @@ jobs:
   release-linux:
     name: build & publish (Linux)
     needs: [release]
+    # Adds the Linux tarball to the release the Windows job created.
+    permissions:
+      contents: write
     runs-on: ubuntu-latest
     timeout-minutes: 30
     env:
       TAG: ${{ github.ref_name }}
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
 
       # The PySide6 wheel does not bundle Qt's system libraries; without
       # these, importing QtGui fails with `libEGL.so.1: cannot open shared
@@ -153,7 +186,7 @@ jobs:
       - name: Install Qt system libraries
         run: sudo apt-get update && sudo apt-get install -y libegl1 libgl1 libxkbcommon0 libfontconfig1 libdbus-1-3
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: "3.14"
           cache: pip
@@ -167,6 +200,16 @@ jobs:
 
       - name: Install dependencies into the venv
         run: .venv-linux/bin/python -m pip install -r requirements-dev.txt
+
+      # Same gates as ci.yml before anything is published: lint and the
+      # full test suite on this platform too.
+      - name: Run lint (release gate, same ruleset as CI)
+        run: .venv-linux/bin/python -m ruff check .
+
+      - name: Run the test suite (release gate, Qt offscreen)
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: .venv-linux/bin/python -m pytest -q
 
       - name: Build the portable app folder (PyInstaller onedir)
         run: bash installer/build-linux.sh
@@ -193,16 +236,25 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         shell: bash
         run: |
+          # Idempotent on re-runs: the Windows job normally created the
+          # release already; create it only if it is somehow missing,
+          # and replace (never duplicate) the Linux checksum line.
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            gh release create "$TAG" --title "DarsPack ${TAG#v}" --generate-notes
+          fi
           gh release upload "$TAG" dist/DarsPack-linux.tar.gz --clobber
           mkdir -p /tmp/checksums
           gh release download "$TAG" --pattern "SHA256SUMS.txt" --dir /tmp/checksums
+          grep -v 'DarsPack-linux.tar.gz' /tmp/checksums/SHA256SUMS.txt \
+            > /tmp/checksums/SHA256SUMS.filtered || true
+          mv /tmp/checksums/SHA256SUMS.filtered /tmp/checksums/SHA256SUMS.txt
           cd dist
           sha256sum DarsPack-linux.tar.gz >> /tmp/checksums/SHA256SUMS.txt
           cat /tmp/checksums/SHA256SUMS.txt
           gh release upload "$TAG" /tmp/checksums/SHA256SUMS.txt --clobber
 
       - name: Upload build artifacts (always, including dry runs)
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: DarsPack-linux-${{ github.ref_name }}
           path: dist/DarsPack-linux.tar.gz

@@ -47,9 +47,9 @@ jobs:
       matrix:
         python-version: ["3.12", "3.14"]
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: ${{ matrix.python-version }}
           cache: pip
@@ -72,7 +72,7 @@ jobs:
 
       - name: Upload the coverage report
         if: matrix.python-version == '3.14'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: coverage-python-3.14
           path: coverage.xml
@@ -88,7 +88,7 @@ jobs:
       matrix:
         python-version: ["3.12", "3.14"]
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
 
       # The PySide6 wheel does not bundle Qt's system libraries; without
       # these, importing QtGui fails with `libEGL.so.1: cannot open shared
@@ -109,7 +109,7 @@ jobs:
           done
           sudo apt-get install -y libegl1 libgl1 libxkbcommon0 libfontconfig1 libdbus-1-3
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: ${{ matrix.python-version }}
           cache: pip
@@ -132,7 +132,7 @@ jobs:
 
       - name: Upload the coverage report
         if: matrix.python-version == '3.14'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: coverage-python-3.14-linux
           path: coverage-linux.xml
@@ -144,9 +144,9 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: "3.14"
 
@@ -162,9 +162,9 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: "3.14"
 
@@ -184,12 +184,49 @@ jobs:
         shell: cmd
         run: installer\build-installer.bat
 
+      # A GUI app does not exit on its own: still running after 15s means
+      # startup succeeded (same pattern as the Linux smoke test below).
+      # Any earlier exit is a startup crash on a clean runner.
+      - name: Smoke-test the portable exe (headless)
+        shell: pwsh
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: |
+          $p = Start-Process -FilePath dist/DarsPack/DarsPack.exe -PassThru
+          Start-Sleep -Seconds 15
+          if ($p.HasExited) {
+            throw "DarsPack.exe exited during startup (code $($p.ExitCode))"
+          }
+          Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
+          Write-Host "smoke: DarsPack.exe stayed running for 15s"
+
+      # Compiling the installer is not enough: run it silently into a
+      # scratch folder and uninstall again, so a broken setup script
+      # fails here instead of on a classmate's machine.
+      - name: Smoke-test the installer (silent install + uninstall)
+        shell: pwsh
+        run: |
+          $target = Join-Path $env:RUNNER_TEMP 'DarsPackSmokeInstall'
+          $setup = Start-Process -FilePath dist/DarsPack-Setup.exe `
+            -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES',"/DIR=$target" `
+            -Wait -PassThru
+          if ($setup.ExitCode -ne 0) { throw "installer exited $($setup.ExitCode)" }
+          if (-not (Test-Path "$target/DarsPack.exe")) {
+            throw "installed DarsPack.exe is missing"
+          }
+          $unins = Join-Path $target 'unins000.exe'
+          if (Test-Path $unins) {
+            $u = Start-Process -FilePath $unins `
+              -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES' -Wait -PassThru
+            if ($u.ExitCode -ne 0) { throw "uninstaller exited $($u.ExitCode)" }
+          }
+
       - name: Zip the portable folder
         shell: pwsh
         run: Compress-Archive -Path dist/DarsPack -DestinationPath dist/DarsPack-windows.zip
 
       - name: Upload build artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: DarsPack-windows
           path: |
@@ -204,7 +241,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
 
       - name: Install Qt system libraries
         run: |
@@ -222,7 +259,7 @@ jobs:
           done
           sudo apt-get install -y libegl1 libgl1 libxkbcommon0 libfontconfig1 libdbus-1-3
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: "3.14"
 
@@ -248,7 +285,7 @@ jobs:
           timeout 20 dist/DarsPack/DarsPack || test $? -eq 124
 
       - name: Upload build artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: DarsPack-linux
           path: dist/DarsPack
@@ -261,8 +298,17 @@ jobs:
     timeout-minutes: 5
     env:
       GUARD_NAMES: ${{ secrets.GUARDED_PATHS }}
+      # Fork PRs receive no secrets, so the guard cannot run there; the
+      # script passes with a warning when the head repo is a fork and
+      # still fails hard when the secret is merely missing on this repo.
+      PR_HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+      BASE_REPO: ${{ github.repository }}
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          # The guard also scans file history (added-then-deleted paths),
+          # which needs more than the default shallow clone.
+          fetch-depth: 0
 
       - name: Fail if any guarded path is tracked by git
         shell: bash

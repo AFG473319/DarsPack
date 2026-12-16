@@ -30,6 +30,8 @@ AppName=DarsPack
 AppVersion={#MyAppVersion}
 ;VersionInfoVersion={#MyAppVersion}
 AppPublisher=DarsPack
+MinVersion=10.0
+LicenseFile=..\LICENSE
 DefaultDirName={localappdata}\Programs\DarsPack
 DefaultGroupName=DarsPack
 DisableProgramGroupPage=yes
@@ -71,30 +73,112 @@ Filename: "{app}\DarsPack.exe"; Description: "Launch DarsPack"; Flags: nowait po
 procedure StopMcpServer;
 var
   ResultCode: Integer;
-  Attempt: Integer;
+  InstallDir: String;
+  Args: String;
 begin
   { DarsPackMcp.exe is a windowless stdio process an AI client (OpenCode,
     Claude Code, ...) spawns per session; it locks the MCP exe and the
     shared _internal DLLs, and the Restart Manager cannot close it
-    gracefully (there is no window to send a close message to), so the
-    upgrade used to stall until it was killed from Task Manager. Force-
-    stop it by image name before files are replaced; repeat a few times
-    in case the client respawns it on a still-active session. A missing
-    process (exit code 128) is expected and ignored. }
-  for Attempt := 1 to 3 do
-    Exec(ExpandConstant('{sys}\taskkill.exe'),
-         '/F /IM DarsPackMcp.exe', '', SW_HIDE,
-         ewWaitUntilTerminated, ResultCode);
+    gracefully (there is no window to send a close message to), so an
+    upgrade stalls until it stops.
+    Only the copy installed in THIS app folder is stopped: a portable
+    build or a second install elsewhere keeps serving its session.
+    Filtering is by ExecutablePath under the install dir, never by
+    image name alone. Called from PrepareToInstall (the install or
+    upgrade was confirmed) and from the uninstall step itself — never
+    from InitializeUninstall, which runs before the user confirms and
+    must not kill processes when the uninstall is cancelled. }
+  InstallDir := ExpandConstant('{app}');
+  Args := '-NoProfile -ExecutionPolicy Bypass -Command "'
+    + 'Get-CimInstance Win32_Process -Filter ''Name="DarsPackMcp.exe"'' '
+    + '| Where-Object { $_.ExecutablePath -like ''' + InstallDir + '\*'' } '
+    + '| ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }"';
+  Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'),
+       Args, '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+end;
+
+function VersionPart(S: String; Index: Integer): Integer;
+var
+  P: Integer;
+  Part: String;
+begin
+  Result := 0;
+  while Index > 1 do
+  begin
+    P := Pos('.', S);
+    if P = 0 then exit;
+    Delete(S, 1, P);
+    Index := Index - 1;
+  end;
+  P := Pos('.', S);
+  if P > 0 then Part := Copy(S, 1, P - 1) else Part := S;
+  if Part <> '' then Result := StrToIntDef(Part, 0);
+end;
+
+function IsOlderVersion(NewVersion, OldVersion: String): Boolean;
+var
+  I: Integer;
+begin
+  { True when NewVersion is numerically older than OldVersion
+    (component-wise, missing components count as 0). }
+  Result := False;
+  for I := 1 to 4 do
+  begin
+    if VersionPart(NewVersion, I) < VersionPart(OldVersion, I) then
+    begin
+      Result := True;
+      exit;
+    end;
+    if VersionPart(NewVersion, I) > VersionPart(OldVersion, I) then exit;
+  end;
+end;
+
+function InstalledVersion: String;
+begin
+  { DisplayVersion of this app's existing install, when there is one
+    (per-user installs register under HKCU). Empty when nothing is
+    registered — a portable folder has no entry to compare against. }
+  if not RegQueryStringValue(HKCU,
+      'Software\Microsoft\Windows\CurrentVersion\Uninstall\{15da954e-9bf3-4804-85db-fe556307e417}_is1',
+      'DisplayVersion', Result) then
+    if not RegQueryStringValue(HKLM,
+        'Software\Microsoft\Windows\CurrentVersion\Uninstall\{15da954e-9bf3-4804-85db-fe556307e417}_is1',
+        'DisplayVersion', Result) then
+      Result := '';
 end;
 
 function PrepareToInstall(var NeedsRestart: Boolean): String;
+var
+  Old: String;
 begin
+  Old := InstalledVersion;
+  if (Old <> '') and IsOlderVersion('{#MyAppVersion}', Old) then
+  begin
+    { Returning a non-empty string aborts the install with this
+      message — including silent installs, which must never quietly
+      downgrade a newer installation. }
+    Result := 'A newer version (' + Old + ') of DarsPack is already '
+      + 'installed. This older version (' + '{#MyAppVersion}'
+      + ') was not installed.';
+    exit;
+  end;
   StopMcpServer;
   Result := '';
 end;
 
 function InitializeUninstall(): Boolean;
 begin
-  StopMcpServer;
+  { Deliberately no process stops here: this runs before the user can
+    cancel the uninstall wizard, and a cancelled uninstall must leave
+    a running MCP session untouched. }
   Result := True;
+end;
+
+procedure CurUninstallStepChanged(CurStep: TUninstallStep);
+begin
+  { The uninstall itself is under way (confirmed, files about to be
+    removed): stop only this install's MCP copy so its locked files
+    can be deleted. }
+  if CurStep = usUninstall then
+    StopMcpServer;
 end;
