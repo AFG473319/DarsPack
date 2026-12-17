@@ -16,28 +16,71 @@ from pathlib import Path, PureWindowsPath
 
 from . import db
 from .hashing import sha256_file
-from .normalize import (MAX_NAME_LEN, MAX_NOTE_LEN, MAX_SUBJECT_LEN,
+from .normalize import (MAX_NAME_LEN, MAX_NOTE_LEN, MAX_SCHOOL_YEAR_LEN,
+                        MAX_SUBJECT_LEN, MAX_TAGS_PER_FILE, MAX_TAG_LEN,
                         clean_int_value, normalize, sanitize_text,
                         strip_controls)
 
+# Windows device names, matched on the part before the first dot: CON,
+# con.txt and "CON .log" all reach the same device.
+_RESERVED_STEMS = (
+    {"CON", "PRN", "AUX", "NUL"}
+    | {f"COM{i}" for i in range(1, 10)}
+    | {f"LPT{i}" for i in range(1, 10)}
+)
 
-def safe_member_path(base, stored_name) -> Path:
-    """Resolve `stored_name` as a plain file name inside `base`.
 
-    Catalog rows are data, not authority: a crafted stored_name such
-    as "../../x" or "C:\\x" must never resolve outside the library's
-    files/ folder. Absolute names, separators (both kinds), drive
-    prefixes, "."/".." and NUL are rejected with ValueError.
+def stored_name_problem(stored_name) -> str | None:
+    """Why `stored_name` cannot be a plain file name in files/, or None.
+
+    Catalog rows are untrusted input (a restored backup, a copied
+    library folder): a crafted stored_name such as "../../x",
+    "C:\\x", a name with a separator, a trailing dot or space, an
+    NTFS stream suffix ("x.txt:stream"), a reserved device stem, or
+    one of the internal ".trash*" names must never be honoured as a
+    path. This is the single rule every reader of stored files
+    (export, backup, health, trash, restore, LAN, agent tools) uses.
     """
     if not isinstance(stored_name, str):
-        raise ValueError("stored_name must be a plain file name")
-    name = stored_name.strip()
-    if (not name or name in {".", ".."} or "\x00" in name
-            or "/" in name or "\\" in name
-            or PureWindowsPath(name).drive
-            or Path(name).is_absolute()):
+        return "stored_name must be text"
+    if not stored_name.strip():
+        return "stored_name is empty"
+    name = stored_name
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in name):
+        return "stored_name has control characters"
+    if (name in {".", ".."} or "/" in name or "\\" in name or ":" in name
+            or PureWindowsPath(name).drive or Path(name).is_absolute()):
+        return "stored_name is not a plain file name"
+    if name != name.strip() or name.endswith(".") or name.endswith(" "):
+        return "stored_name ends with a dot or space"
+    if name.split(".", 1)[0].rstrip(" .").upper() in _RESERVED_STEMS:
+        return "stored_name is a reserved device name"
+    if name.lower().startswith(".trash"):
+        return "stored_name is an internal trash name"
+    return None
+
+
+def safe_stored_path(files_dir, stored_name) -> Path:
+    """The path of `stored_name` inside `files_dir`, or ValueError.
+
+    Beyond the plain-name rule, the resolved path must stay directly
+    inside the resolved files/ folder, so a symlink planted in
+    files/ that points outside is rejected exactly like a crafted
+    name.
+    """
+    problem = stored_name_problem(stored_name)
+    if problem is not None:
+        raise ValueError(f"unsafe stored_name {stored_name!r}: {problem}")
+    base = Path(files_dir).resolve()
+    resolved = (base / stored_name).resolve()
+    if resolved.parent != base:
         raise ValueError(f"unsafe stored_name: {stored_name!r}")
-    return Path(base) / name
+    return resolved
+
+
+def safe_member_path(base, stored_name) -> Path:
+    """Resolve `stored_name` as a plain file name inside `base`."""
+    return safe_stored_path(base, stored_name)
 
 
 def _row_file_present(files_dir, row) -> bool:
@@ -387,8 +430,10 @@ class Library:
                 return None
             number = clean_int_value(value)
             if number is None:
-                raise ValueError(f"{field} must be a whole number 0-40")
-            return number
+                raise ValueError(f"{field} must be a whole number 1-40")
+            # 0 is the editors' "none" sentinel: it saves back as NULL,
+            # never as a stored chapter/lesson 0.
+            return number or None
         if field == "subject_id":
             if value is None:
                 return None
@@ -408,7 +453,8 @@ class Library:
                 return None
             if not isinstance(value, str):
                 raise ValueError("school_year must be text")
-            cleaned = sanitize_text(value, 64, field="school_year").strip()
+            cleaned = sanitize_text(value, MAX_SCHOOL_YEAR_LEN,
+                                    field="school_year").strip()
             return cleaned or None
         if field == "note":
             if value is None:
@@ -419,7 +465,119 @@ class Library:
                                  field="note")
         raise ValueError(f"unknown metadata field: {field!r}")
 
+    @staticmethod
+    def _clean_tag_names(tags) -> list:
+        """Validate a tag list before anything is written.
+
+        Names are control-stripped and length-capped (ValueError when
+        overlong — never a deep failure later), empties drop out, and
+        duplicates collapse keeping first-seen order.
+        """
+        if tags is None:
+            return None
+        if not isinstance(tags, (list, tuple)):
+            raise ValueError("tags must be a list of names")
+        cleaned = []
+        seen = set()
+        for tag in tags:
+            if not isinstance(tag, str):
+                raise ValueError("tag names must be text")
+            name = strip_controls(tag).strip()
+            if not name:
+                continue
+            if len(name) > MAX_TAG_LEN:
+                raise ValueError("tag is too long")
+            if name not in seen:
+                seen.add(name)
+                cleaned.append(name)
+        if len(cleaned) > MAX_TAGS_PER_FILE:
+            raise ValueError("too many tags for one file")
+        return cleaned
+
+    @staticmethod
+    def _clean_subject_name(name) -> str:
+        """Validate a subject *name* (length/control sanitizer)."""
+        if not isinstance(name, str):
+            raise ValueError("subject must be text")
+        return sanitize_text(name, MAX_SUBJECT_LEN,
+                             field="subject").strip()
+
+    @staticmethod
+    def _tag_names(conn, file_id: int) -> list:
+        rows = conn.execute(
+            "SELECT t.name FROM tags t JOIN file_tags ft"
+            " ON ft.tag_id=t.id WHERE ft.file_id=? ORDER BY t.name",
+            (file_id,)).fetchall()
+        return [row[0] for row in rows]
+
+    def _check_drift(self, row, cleaned: dict, expected) -> None:
+        if not expected:
+            return
+        for field, expected_value in expected.items():
+            if field not in cleaned:
+                continue
+            try:
+                wanted = self._clean_metadata_value(field, expected_value)
+            except ValueError:
+                wanted = object()     # junk never matches
+            if row[field] != wanted:
+                raise ValueError(
+                    "این رکورد از وقتی خوانده شد تغییر کرده است؛"
+                    " دوباره بخوانید و ذخیره کنید")
+
+    def _apply_metadata_entry(self, file_id: int, cleaned: dict,
+                              subject_name, tags, expected,
+                              expected_tags) -> None:
+        """Write one already-validated entry inside the caller's txn."""
+        conn = self.conn
+        row = conn.execute(
+            "SELECT * FROM files WHERE id=?", (file_id,)).fetchone()
+        if row is None:
+            raise KeyError(f"File id {file_id} not found in catalog")
+        self._check_drift(row, cleaned, expected)
+        if expected_tags is not None:
+            if set(self._tag_names(conn, file_id)) != set(expected_tags):
+                raise ValueError(
+                    "این رکورد از وقتی خوانده شد تغییر کرده است؛"
+                    " دوباره بخوانید و ذخیره کنید")
+        if cleaned.get("subject_id") is not None:
+            found = conn.execute(
+                "SELECT 1 FROM subjects WHERE id=?",
+                (cleaned["subject_id"],)).fetchone()
+            if found is None:
+                raise ValueError("درس پیدا نشد")
+        # A subject given by name resolves here, inside the transaction:
+        # "" clears the subject; a name whose match key is empty (a
+        # diacritic-only name) resolves to nothing and changes nothing.
+        if subject_name is not None:
+            if subject_name == "":
+                cleaned["subject_id"] = None
+            else:
+                found_id = db.get_or_create(conn, "subjects", subject_name)
+                if found_id is not None:
+                    cleaned["subject_id"] = found_id
+                else:
+                    cleaned.pop("subject_id", None)
+        if cleaned:
+            sets = ", ".join(f"{field}=?" for field in cleaned)
+            conn.execute(
+                f"UPDATE files SET {sets} WHERE id=?",
+                (*cleaned.values(), file_id))
+        if tags is not None:
+            conn.execute("DELETE FROM file_tags WHERE file_id=?",
+                         (file_id,))
+            for name in tags:
+                tag_id = db.get_or_create(conn, "tags", name)
+                if tag_id is not None:
+                    conn.execute(
+                        "INSERT OR IGNORE INTO file_tags(file_id, tag_id)"
+                        " VALUES (?,?)", (file_id, tag_id))
+        if cleaned or tags is not None:
+            db.log(conn, "update", f"file id={file_id}")
+
     def update_file_metadata(self, file_id: int, expected: dict | None = None,
+                             tags=None, expected_tags=None,
+                             subject_name: str | None = None,
                              **fields) -> dict:
         """Update catalog metadata for one file; return the updated row.
 
@@ -430,46 +588,112 @@ class Library:
         changed must still match the stored values — a concurrent edit
         since the caller read the row raises ValueError instead of
         being silently overwritten.
+
+        `tags` (a list) replaces the file's tags in the same
+        transaction; None leaves them, [] clears them. `expected_tags`
+        guards a tag replacement the same way `expected` guards fields.
+        `subject_name` gives the subject by name instead of by id
+        (pass one or the other, not both): it is resolved inside the
+        transaction, "" clears the subject, and a name that matches
+        nothing after normalization changes nothing.
         """
         unknown = set(fields) - self._METADATA_FIELDS
         if unknown:
             raise ValueError(
                 f"unknown metadata field(s): {', '.join(sorted(unknown))}")
+        if subject_name is not None and "subject_id" in fields:
+            raise ValueError("pass subject by id or by name, not both")
         cleaned = {field: self._clean_metadata_value(field, value)
                    for field, value in fields.items()}
         if expected is not None and not isinstance(expected, dict):
             raise ValueError("expected must be a dict of field values")
+        clean_tags = self._clean_tag_names(tags)
+        clean_expected_tags = (None if expected_tags is None else
+                               [str(t).strip() for t in expected_tags])
+        clean_subject = (None if subject_name is None
+                         else self._clean_subject_name(subject_name))
         with self.conn:
-            row = self.conn.execute(
-                "SELECT * FROM files WHERE id=?", (file_id,)).fetchone()
-            if row is None:
-                raise KeyError(f"File id {file_id} not found in catalog")
-            if expected:
-                for field, expected_value in expected.items():
-                    if field not in cleaned:
-                        continue
-                    try:
-                        wanted = self._clean_metadata_value(
-                            field, expected_value)
-                    except ValueError:
-                        wanted = object()     # junk never matches
-                    if row[field] != wanted:
-                        raise ValueError(
-                            "این رکورد از وقتی خوانده شد تغییر کرده است؛"
-                            " دوباره بخوانید و ذخیره کنید")
-            if cleaned.get("subject_id") is not None:
-                found = self.conn.execute(
-                    "SELECT 1 FROM subjects WHERE id=?",
-                    (cleaned["subject_id"],)).fetchone()
-                if found is None:
-                    raise ValueError("درس پیدا نشد")
-            if cleaned:
-                sets = ", ".join(f"{field}=?" for field in cleaned)
-                self.conn.execute(
-                    f"UPDATE files SET {sets} WHERE id=?",
-                    (*cleaned.values(), file_id))
-                db.log(self.conn, "update", f"file id={file_id}")
+            self._apply_metadata_entry(file_id, cleaned, clean_subject,
+                                       clean_tags, expected,
+                                       clean_expected_tags)
         return self.file_metadata(file_id)
+
+    def update_files_metadata_atomic(self, entries) -> list:
+        """Apply metadata entries for many files in ONE transaction.
+
+        Each entry is a dict: `file_id` (required), `values` (metadata
+        fields as in update_file_metadata), `subject_name` (optional
+        alternative to values["subject_id"]), `expected` (optional
+        drift snapshot), `tags` (optional replacement list; absent or
+        None leaves tags, [] clears), `expected_tags` (optional drift
+        guard for tags). Every entry is validated before anything is
+        written, and subject/tag creation happens inside the same
+        transaction, so an invalid or drifted entry anywhere leaves
+        the whole batch unwritten. Returns the updated rows.
+        """
+        prepared = []
+        for index, entry in enumerate(entries):
+            if not isinstance(entry, dict) or "file_id" not in entry:
+                raise ValueError(f"entry {index}: file_id is required")
+            file_id = entry["file_id"]
+            if isinstance(file_id, bool) or not isinstance(file_id, int):
+                raise ValueError(f"entry {index}: file_id must be an int")
+            values = entry.get("values") or {}
+            if not isinstance(values, dict):
+                raise ValueError(f"entry {index}: values must be a dict")
+            unknown = set(values) - self._METADATA_FIELDS
+            if unknown:
+                raise ValueError(
+                    f"entry {index}: unknown metadata field(s): "
+                    f"{', '.join(sorted(unknown))}")
+            subject_name = entry.get("subject_name")
+            if subject_name is not None and "subject_id" in values:
+                raise ValueError(
+                    f"entry {index}: pass subject by id or by name, "
+                    "not both")
+            expected = entry.get("expected")
+            if expected is not None and not isinstance(expected, dict):
+                raise ValueError(
+                    f"entry {index}: expected must be a dict of values")
+            try:
+                cleaned = {field: self._clean_metadata_value(field, value)
+                           for field, value in values.items()}
+                clean_tags = self._clean_tag_names(entry.get("tags"))
+                clean_subject = (None if subject_name is None else
+                                 self._clean_subject_name(subject_name))
+            except ValueError as exc:
+                raise ValueError(f"entry {index} (file {file_id}): {exc}") \
+                    from exc
+            raw_expected_tags = entry.get("expected_tags")
+            clean_expected_tags = (
+                None if raw_expected_tags is None
+                else [str(t).strip() for t in raw_expected_tags])
+            prepared.append((file_id, cleaned, clean_subject, clean_tags,
+                             expected, clean_expected_tags))
+        with self.conn:
+            # Phase 1: every row exists and no snapshot has drifted.
+            for file_id, cleaned, _sn, _tags, expected, exp_tags \
+                    in prepared:
+                row = self.conn.execute(
+                    "SELECT * FROM files WHERE id=?",
+                    (file_id,)).fetchone()
+                if row is None:
+                    raise KeyError(
+                        f"File id {file_id} not found in catalog")
+                self._check_drift(row, cleaned, expected)
+                if exp_tags is not None and \
+                        set(self._tag_names(self.conn, file_id)) != \
+                        set(exp_tags):
+                    raise ValueError(
+                        "این رکورد از وقتی خوانده شد تغییر کرده است؛"
+                        " دوباره بخوانید و ذخیره کنید")
+            # Phase 2: write everything.
+            for file_id, cleaned, clean_subject, clean_tags, expected, \
+                    clean_expected_tags in prepared:
+                self._apply_metadata_entry(
+                    file_id, cleaned, clean_subject, clean_tags,
+                    expected, clean_expected_tags)
+        return [self.file_metadata(file_id) for file_id, *_ in prepared]
 
     @property
     def trash_dir(self) -> Path:

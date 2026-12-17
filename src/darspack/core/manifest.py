@@ -38,6 +38,15 @@ from pathlib import Path
 FORMAT = "darspack-package"
 VERSION = 1
 
+# Bounds for untrusted packages, shared by verify/import and by callers
+# enforcing limits of their own: a package outside them is refused
+# before any member is extracted or hashed in full.
+MAX_PACKAGE_MEMBERS = 10_000
+MAX_PACKAGE_TOTAL_BYTES = 2 * 1024 ** 3
+MAX_PACKAGE_MEMBER_BYTES = 2 * 1024 ** 3
+MAX_MANIFEST_ENTRIES = 10_000
+MAX_VERIFY_PROBLEMS = 200
+
 # Members that belong to a full-library backup, not to a plain درس‌پک —
 # verify ignores them instead of reporting them as extras (additive: a
 # backup therefore verifies as a package too).

@@ -47,6 +47,11 @@ class ImportResult:
     # duplicate row (chapter/lesson/school_year/kind), so callers that
     # report applied metadata do not under-report them.
     filled: list | None = None
+    # True when the bytes already existed as a row whose file was
+    # missing, so the import restored the file into that row. Callers
+    # must treat such rows as existing local data: fill blanks only,
+    # never overwrite local metadata with the sender's.
+    healed: bool = False
 
 
 def _now() -> str:
