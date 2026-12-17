@@ -20,10 +20,14 @@ deletions never propagate (see sync_manifest's trashed list).
 from __future__ import annotations
 
 import sqlite3
+from contextlib import contextmanager
 from pathlib import Path
 
 from ..core import db
-from ..core.normalize import match_key
+from ..core.library import safe_stored_path as _core_safe_stored_path
+from ..core.normalize import (MAX_NOTE_LEN, MAX_SCHOOL_YEAR_LEN,
+                              MAX_SUBJECT_LEN, MAX_TAGS_PER_FILE,
+                              MAX_TAG_LEN, match_key)
 
 SYNC_FORMAT = "darspack-sync-manifest"
 SYNC_VERSION = 1
@@ -39,11 +43,11 @@ _SCALAR_FIELDS = ("subject", "chapter", "lesson", "kind", "school_year",
 #: the whole library.
 MAX_MANIFEST_ENTRIES = 10_000
 
-MAX_SUBJECT_CHARS = 200
-MAX_SCHOOL_YEAR_CHARS = 50
-MAX_NOTE_CHARS = 2_000
-MAX_TAG_CHARS = 100
-MAX_TAGS = 50
+MAX_SUBJECT_CHARS = MAX_SUBJECT_LEN
+MAX_SCHOOL_YEAR_CHARS = MAX_SCHOOL_YEAR_LEN
+MAX_NOTE_CHARS = MAX_NOTE_LEN
+MAX_TAG_CHARS = MAX_TAG_LEN
+MAX_TAGS = MAX_TAGS_PER_FILE
 
 # Bidirectional controls and zero-width formatting marks outside ZWNJ
 # (U+200C is legitimate Persian orthography and is kept).
@@ -88,44 +92,62 @@ def _is_plain_stored_name(name) -> bool:
 
 def safe_stored_path(files_dir, stored_name) -> Path | None:
     """``files_dir / stored_name`` when the stored name is a plain name
-    contained in ``files_dir``; None otherwise. Catalog rows are data,
-    so a crafted row must never resolve to a path outside the library."""
-    if files_dir is None or not _is_plain_stored_name(stored_name):
+    contained in ``files_dir``; None otherwise. Delegates to the shared
+    core rule (direct-child resolved containment, symlink-safe):
+    catalog rows are data, so a crafted row must never resolve to a
+    path outside the library."""
+    if files_dir is None:
         return None
     try:
-        base = Path(files_dir).resolve()
-        candidate = (base / stored_name).resolve()
+        return _core_safe_stored_path(files_dir, stored_name)
     except (OSError, RuntimeError, ValueError):
         return None
-    if candidate.parent != base:
-        return None
-    return candidate
 
 
-def _stored_file_available(files_dir, stored_name, db_available) -> bool:
-    if not db_available or not _is_plain_stored_name(stored_name):
-        return False
+def _stored_file_available(files_dir, stored_name, db_available,
+                           size_bytes=None) -> bool:
+    """Disk truth when a files directory is known: a plain stored file
+    present there with the catalogued size is available even if the
+    cached ``available`` flag still says 0, and a wrong-size or missing
+    file is not. Without a directory the stored flag is all we have."""
     if files_dir is None:
-        return True
+        return bool(db_available)
     path = safe_stored_path(files_dir, stored_name)
     if path is None:
         return False
     try:
-        return path.is_file()
+        stat = path.stat()
     except OSError:
         return False
+    if size_bytes is not None:
+        try:
+            return stat.st_size == int(size_bytes)
+        except (TypeError, ValueError):
+            return False
+    return path.is_file()
 
 
-def catalog_manifest(conn: sqlite3.Connection) -> dict:
+def catalog_manifest(conn: sqlite3.Connection,
+                     max_entries: int | None = None) -> dict:
     """Our catalog as {sha256: display info} — the sync unit of exchange.
 
     Duplicate rows collapse deterministically: an available row wins,
-    then the lowest id, so two calls over the same catalog agree.
+    then the lowest id, so two calls over the same catalog agree. The
+    distinct hashes are capped in SQL (``ORDER BY sha256 LIMIT``)
+    before any row is materialised; when the cap bites, two additive
+    keys carry the truth — ``truncated`` and ``total_files`` — while an
+    uncapped reply keeps the exact legacy map shape.
     """
+    cap = MAX_MANIFEST_ENTRIES if max_entries is None else max(0, int(max_entries))
+    total = conn.execute(
+        "SELECT COUNT(DISTINCT sha256) FROM files").fetchone()[0]
     manifest: dict = {}
     for row in conn.execute(
             """SELECT sha256, original_name, size_bytes, available, id
-               FROM files ORDER BY sha256, id"""):
+               FROM files
+               WHERE sha256 IN (SELECT sha256 FROM files
+                                GROUP BY sha256 ORDER BY sha256 LIMIT ?)
+               ORDER BY sha256, id""", (cap,)):
         current = manifest.get(row["sha256"])
         if current is None:
             manifest[row["sha256"]] = {
@@ -137,6 +159,9 @@ def catalog_manifest(conn: sqlite3.Connection) -> dict:
                 "_available": True}
     for entry in manifest.values():
         entry.pop("_available", None)
+    if total > cap:
+        manifest["truncated"] = True
+        manifest["total_files"] = total
     return manifest
 
 
@@ -172,6 +197,15 @@ def _clean_int(value) -> int | None:
     return value if 0 <= value <= 40 else None
 
 
+def _clean_sync_int(value) -> int | None:
+    """A synced chapter/lesson: a JSON integer in 1..40, else None.
+    0 is the editors' blank sentinel in stored data, never a synced
+    value, so it cleans to a blank here."""
+    if type(value) is not int:
+        return None
+    return value if 1 <= value <= 40 else None
+
+
 def clean_sync_meta(meta) -> dict:
     """Canonical form of incoming sync metadata (untrusted wire data).
 
@@ -184,6 +218,8 @@ def clean_sync_meta(meta) -> dict:
     """
     meta = meta if isinstance(meta, dict) else {}
     subject = clean_text(meta.get("subject"), MAX_SUBJECT_CHARS)
+    if subject and not match_key(subject):
+        subject = ""      # diacritic-only: no match key, never stored
     year = clean_text(meta.get("school_year"), MAX_SCHOOL_YEAR_CHARS)
     note = clean_text(meta.get("note"), MAX_NOTE_CHARS, multiline=True)
     tags: list[str] = []
@@ -201,8 +237,8 @@ def clean_sync_meta(meta) -> dict:
                 break
     return {
         "subject": subject or None,
-        "chapter": _clean_int(meta.get("chapter")),
-        "lesson": _clean_int(meta.get("lesson")),
+        "chapter": _clean_sync_int(meta.get("chapter")),
+        "lesson": _clean_sync_int(meta.get("lesson")),
         "kind": db.resolve_kind(meta.get("kind")),
         "school_year": year or None,
         "note": note,
@@ -281,7 +317,8 @@ def _rows_for_sha(conn: sqlite3.Connection, sha: str,
             "id": row["id"], "name": row["original_name"],
             "size": row["size_bytes"],
             "available": _stored_file_available(
-                files_dir, row["stored_name"], bool(row["available"])),
+                files_dir, row["stored_name"], bool(row["available"]),
+                row["size_bytes"]),
             "stored_name": row["stored_name"],
             "subject": row["subject_name"], "chapter": row["chapter"],
             "lesson": row["lesson"], "kind": row["kind"],
@@ -299,11 +336,37 @@ def _canonical_key(entry: dict):
 
 def _insert_tags(conn: sqlite3.Connection, file_id: int, tags) -> None:
     for tag in tags:
-        tag_id = db.get_or_create(conn, "tags", tag)
+        try:
+            tag_id = db.get_or_create(conn, "tags", tag)
+        except ValueError:
+            continue          # unusable tag spelling: skip, never crash
         if tag_id is not None:
             conn.execute(
                 "INSERT OR IGNORE INTO file_tags(file_id, tag_id) "
                 "VALUES (?,?)", (file_id, tag_id))
+
+
+@contextmanager
+def _write_tx(conn: sqlite3.Connection):
+    """One immediate write transaction; nested use joins the caller's."""
+    if conn.in_transaction:
+        yield
+        return
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        yield
+        conn.commit()
+    except BaseException:
+        conn.rollback()
+        raise
+
+
+def _pick_target(rows, file_id):
+    if file_id is not None:
+        if type(file_id) is not int:
+            return None
+        return next((r for r in rows if r["id"] == file_id), None)
+    return sorted(rows, key=_canonical_key)[0]
 
 
 def apply_fill(conn: sqlite3.Connection, sha: str, remote: dict,
@@ -327,34 +390,59 @@ def apply_fill(conn: sqlite3.Connection, sha: str, remote: dict,
     rows = _rows_for_sha(conn, sha, files_dir=files_dir)
     if not rows:
         return {"rows": 0, "applied": [], "conflicts": []}
-    target = None
-    if file_id is not None:
-        if type(file_id) is int:
-            target = next((r for r in rows if r["id"] == file_id), None)
+    if _pick_target(rows, file_id) is None:
+        return {"rows": 0, "applied": [], "conflicts": []}
+    # First plan outside the transaction, then — under BEGIN IMMEDIATE —
+    # re-read and re-plan, so a desktop edit that landed between the
+    # read and the write is seen by the plan instead of overwritten.
+    # Each UPDATE is also conditional on the field still being blank,
+    # so even a change inside this transaction cannot be clobbered.
+    plan_fill(_pick_target(rows, file_id), clean)
+    applied: set[str] = set()
+    conflicts: list[str] = []
+    target_id = None
+    with _write_tx(conn):
+        fresh = _rows_for_sha(conn, sha, files_dir=files_dir)
+        if not fresh:
+            return {"rows": 0, "applied": [], "conflicts": []}
+        target = _pick_target(fresh, file_id)
         if target is None:
             return {"rows": 0, "applied": [], "conflicts": []}
-    else:
-        target = sorted(rows, key=_canonical_key)[0]
-    plan = plan_fill(target, clean)
-    applied: set[str] = set(plan["fill"])
-    if plan["new_tags"]:
-        applied.add("tags")
-    with conn:
+        target_id = target["id"]
+        plan = plan_fill(target, clean)
+        conflicts = list(plan["conflicts"])
         for field, value in plan["fill"].items():
             if field == "subject":
-                subject_id = db.get_or_create(conn, "subjects", value)
-                conn.execute(
-                    "UPDATE files SET subject_id=? WHERE id=?",
+                try:
+                    subject_id = db.get_or_create(conn, "subjects", value)
+                except ValueError:
+                    subject_id = None
+                if subject_id is None:
+                    continue       # unresolved: never write NULL, never claim it
+                cur = conn.execute(
+                    "UPDATE files SET subject_id=? WHERE id=?"
+                    " AND subject_id IS NULL",
                     (subject_id, target["id"]))
-            else:
-                conn.execute(
-                    f"UPDATE files SET {field}=? WHERE id=?",
+            elif field == "note":
+                cur = conn.execute(
+                    "UPDATE files SET note=? WHERE id=?"
+                    " AND (note IS NULL OR note='')",
                     (value, target["id"]))
+            else:
+                cur = conn.execute(
+                    f"UPDATE files SET {field}=? WHERE id=?"
+                    f" AND {field} IS NULL",
+                    (value, target["id"]))
+            if cur.rowcount:
+                applied.add(field)
+            elif field not in conflicts:
+                conflicts.append(field)
         if plan["new_tags"]:
             _insert_tags(conn, target["id"], plan["new_tags"])
-    return {"rows": 1, "file_id": target["id"],
+            applied.add("tags")
+    return {"rows": 1, "file_id": target_id,
             "applied": sorted(applied),
-            "conflicts": sorted(plan["conflicts"])}
+            "conflicts": sorted(set(conflicts))}
 
 
 def apply_full_meta(conn: sqlite3.Connection, file_id: int,
@@ -373,11 +461,15 @@ def apply_full_meta(conn: sqlite3.Connection, file_id: int,
     applied: list[str] = []
     with conn:
         if clean["subject"]:
-            subject_id = db.get_or_create(conn, "subjects",
-                                          clean["subject"])
-            conn.execute("UPDATE files SET subject_id=? WHERE id=?",
-                         (subject_id, file_id))
-            applied.append("subject")
+            try:
+                subject_id = db.get_or_create(conn, "subjects",
+                                              clean["subject"])
+            except ValueError:
+                subject_id = None
+            if subject_id is not None:
+                conn.execute("UPDATE files SET subject_id=? WHERE id=?",
+                             (subject_id, file_id))
+                applied.append("subject")
         if clean["note"].strip():
             conn.execute("UPDATE files SET note=? WHERE id=?",
                          (clean["note"], file_id))
@@ -420,15 +512,29 @@ def sync_manifest(conn: sqlite3.Connection, trashed=None, files_dir=None,
     """
     if max_entries is None:
         max_entries = MAX_MANIFEST_ENTRIES
+    cap = max(0, int(max_entries))
+    total_files = conn.execute(
+        "SELECT COUNT(DISTINCT sha256) FROM files").fetchone()[0]
+    # SQL LIMIT on the distinct hashes BEFORE materialising entries:
+    # ordering by sha256 makes the capped subset (and therefore the
+    # canonical representative, tie-broken by id) identical on every
+    # call while nothing changes, and the true total still comes from
+    # the COUNT above.
+    cap_sql = """(SELECT sha256 FROM files GROUP BY sha256
+                  ORDER BY sha256 LIMIT ?)"""
     by_sha: dict[str, list[dict]] = {}
     for row in conn.execute(
-            """SELECT f.*, s.name AS subject_name FROM files f
-               LEFT JOIN subjects s ON s.id = f.subject_id"""):
+            f"""SELECT f.*, s.name AS subject_name FROM files f
+                LEFT JOIN subjects s ON s.id = f.subject_id
+                WHERE f.sha256 IN {cap_sql}
+                ORDER BY f.sha256, f.id""", (cap,)):
         by_sha.setdefault(row["sha256"], []).append(row)
     tag_rows: dict[int, list[str]] = {}
     for tag in conn.execute(
-            """SELECT ft.file_id, t.name FROM tags t
-               JOIN file_tags ft ON ft.tag_id = t.id ORDER BY t.name"""):
+            f"""SELECT ft.file_id, t.name FROM tags t
+                JOIN file_tags ft ON ft.tag_id = t.id
+                JOIN files f ON f.id = ft.file_id
+                WHERE f.sha256 IN {cap_sql} ORDER BY t.name""", (cap,)):
         tag_rows.setdefault(tag["file_id"], []).append(tag["name"])
 
     def entry_of(row, tags):
@@ -436,7 +542,8 @@ def sync_manifest(conn: sqlite3.Connection, trashed=None, files_dir=None,
             "id": row["id"], "name": row["original_name"],
             "size": row["size_bytes"],
             "available": _stored_file_available(
-                files_dir, row["stored_name"], bool(row["available"])),
+                files_dir, row["stored_name"], bool(row["available"]),
+                row["size_bytes"]),
             "subject": row["subject_name"], "chapter": row["chapter"],
             "lesson": row["lesson"], "kind": row["kind"],
             "school_year": row["school_year"], "note": row["note"] or "",
@@ -456,7 +563,7 @@ def sync_manifest(conn: sqlite3.Connection, trashed=None, files_dir=None,
             "school_year": rep["school_year"], "note": rep["note"],
             "imported_at": rep["imported_at"], "tags": list(rep["tags"]),
         })
-    files.sort(key=lambda e: (e["name"] or "").casefold())
+    files.sort(key=lambda e: ((e["name"] or "").casefold(), e["sha256"]))
 
     trashed_entries: list[dict] = []
     seen_shas: set[str] = set(by_sha)
@@ -464,20 +571,30 @@ def sync_manifest(conn: sqlite3.Connection, trashed=None, files_dir=None,
         if not isinstance(item, dict):
             continue
         sha = item.get("sha256")
-        if not sha or sha in seen_shas:
+        if not isinstance(sha, str) or not sha or sha in seen_shas:
+            continue
+        if conn.execute("SELECT 1 FROM files WHERE sha256=? LIMIT 1",
+                        (sha,)).fetchone() is not None:
+            seen_shas.add(sha)      # an active hash always wins
             continue
         seen_shas.add(sha)
+        raw_name = item.get("name") or item.get("original_name") or ""
+        raw_size = item.get("size")
+        raw_deleted = item.get("deleted_at")
         trashed_entries.append({
-            "sha256": sha,
-            # callers pass either sync-shaped dicts or list_trash()
-            # items (which call the same field original_name)
-            "name": item.get("name") or item.get("original_name") or "",
-            "size": item.get("size") or 0,
-            "deleted_at": item.get("deleted_at") or ""})
-    trashed_entries.sort(key=lambda e: (e["name"] or "").casefold())
-    total_files = len(files)
-    truncated = total_files > max_entries or len(trashed_entries) > max_entries
+            "sha256": sha[:128],
+            # Only bounded, picked fields travel — never a raw sidecar
+            # dict a caller may have attached to the item.
+            "name": (str(raw_name)[:500] if isinstance(raw_name, str)
+                     else ""),
+            "size": (raw_size if type(raw_size) is int and raw_size >= 0
+                     else 0),
+            "deleted_at": (str(raw_deleted)[:64]
+                           if isinstance(raw_deleted, str) else "")})
+    trashed_entries.sort(
+        key=lambda e: ((e["name"] or "").casefold(), e["sha256"]))
+    truncated = total_files > cap or len(trashed_entries) > cap
     return {"format": SYNC_FORMAT, "version": SYNC_VERSION,
-            "files": files[:max_entries],
-            "trashed": trashed_entries[:max_entries],
+            "files": files[:cap],
+            "trashed": trashed_entries[:cap],
             "truncated": truncated, "total_files": total_files}
