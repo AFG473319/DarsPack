@@ -4,9 +4,11 @@ Both PDF readers (the MCP preview and opt-in content detection) go
 through stream_text, so its operator parsing and its early stop are
 pinned here once instead of through two indirect callers.
 """
+import time
 import zlib
 
-from darspack.core.pdftext import stream_text
+from darspack.core import pdftext
+from darspack.core.pdftext import pdf_title, stream_text
 
 
 def _pdf(*streams: bytes) -> bytes:
@@ -43,6 +45,63 @@ def test_stream_text_collapses_whitespace():
 def test_stream_text_empty_input():
     assert stream_text(b"") == ""
     assert stream_text(b"%PDF-1.4\nno streams here") == ""
+
+
+def test_stream_text_total_decompressed_budget_caps_work_without_text(monkeypatch):
+    """Many textless streams must stop at the aggregate decompressed
+    budget, not expand every stream just because no text was found."""
+    blob = zlib.compress(b"x" * (1024 * 1024))
+    data = b"%PDF-1.4\n" + (b"stream\n" + blob + b"\nendstream\n") * 2000
+    calls = []
+    original = pdftext._capped_body
+
+    def counting(raw, limit=pdftext.MAX_STREAM_BYTES):
+        calls.append(1)
+        return original(raw, limit)
+
+    monkeypatch.setattr(pdftext, "_capped_body", counting)
+    start = time.perf_counter()
+    assert stream_text(data) == ""
+    assert time.perf_counter() - start < 5
+    # 4 MiB of budget at 1 MiB per stream is a handful of expansions,
+    # never anything like all 2000 streams.
+    assert len(calls) <= 8
+
+
+def test_stream_text_stream_count_cap(monkeypatch):
+    """Even tiny streams stop at the stream-count cap."""
+    blob = zlib.compress(b"zz")
+    data = b"%PDF-1.4\n" + (b"stream\n" + blob + b"\nendstream\n") * 500
+    calls = []
+    original = pdftext._capped_body
+
+    def counting(raw, limit=pdftext.MAX_STREAM_BYTES):
+        calls.append(1)
+        return original(raw, limit)
+
+    monkeypatch.setattr(pdftext, "_capped_body", counting)
+    assert stream_text(data) == ""
+    assert len(calls) <= pdftext.MAX_STREAM_COUNT
+
+
+def test_pdf_title_repeated_open_is_fast():
+    data = b"/Title(" * 25000
+    start = time.perf_counter()
+    assert pdf_title(data) == ""
+    assert time.perf_counter() - start < 2
+
+
+def test_stream_text_unclosed_bracket_run_is_fast():
+    body = b"[" * 200000 + b" TJ"
+    start = time.perf_counter()
+    assert stream_text(_pdf(body)) == ""
+    assert time.perf_counter() - start < 2
+
+
+def test_stream_text_oversized_array_does_not_hide_later_text():
+    body = b"[" + b"(x) 10 " * 5000 + b"] TJ [(hello) 5 (world)] TJ"
+    out = stream_text(_pdf(body))
+    assert "hello" in out and "world" in out
 
 
 def test_stream_text_stops_after_the_requested_amount():
