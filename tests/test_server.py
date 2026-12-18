@@ -462,6 +462,11 @@ def test_search_filter_params_through_http(server):
     lib.conn.execute(
         "UPDATE files SET subject_id=? WHERE original_name LIKE 'جزوه%'",
         (sci,))
+    # a filename guess is not a stored kind: confirm it the way the
+    # classify dialog would, then the kind filter has a value to find
+    lib.conn.execute(
+        "UPDATE files SET kind='نمونه‌سوال' "
+        "WHERE original_name LIKE 'نمونه%'")
     lib.conn.commit()
 
     def names(qs):

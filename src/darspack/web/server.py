@@ -14,6 +14,7 @@ import hashlib
 import hmac
 import ipaddress
 import json
+import logging
 import os
 import re
 import secrets
@@ -30,9 +31,14 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 from .. import asset_path
+from ..core.content_safety import has_dangerous_suffix
 from ..core.library import Library
-from ..core.normalize import latin_digits
+from ..core.normalize import (MAX_NOTE_LEN, MAX_SCHOOL_YEAR_LEN,
+                              MAX_SUBJECT_LEN, MAX_TAGS_PER_FILE,
+                              MAX_TAG_LEN, latin_digits)
 from .sync import clean_text, safe_stored_path
+
+_log = logging.getLogger(__name__)
 
 _ICON_TYPES = {
     "icon-192.png": "image/png",
@@ -83,6 +89,14 @@ SYNC_META_REPLAY_SECONDS = 120.0
 MAX_SYNC_META_BYTES = 65_536
 MAX_META_HEADER_BYTES = 8_192
 MAX_SUBJECTS_RESPONSE = 1_000
+GLOBAL_MAX_FAILS = 20           # PIN failures across ALL IPs in the
+                                # lockout window — many IPs still trip it
+READ_RATE_LIMIT = 600           # API reads per READ_WINDOW_SECONDS per IP
+READ_WINDOW_SECONDS = 60.0      # generous for phone browsing/sync
+MIN_TRANSFER_RATE_BPS = 16 * 1024   # bytes/second floor for a transfer
+TRANSFER_GRACE_SECONDS = 5.0    # ramp-up before the floor applies
+SYNC_META_TIMEOUT_SECONDS = 10.0    # total deadline for a sync-meta body
+MAX_CONCURRENT_STAGINGS = 4     # upload bodies staged at once
 _DISK_RESERVE = 10 * 1024 * 1024   # M10: keep 10 MB free besides the
                             # upload itself (temp staging + catalog growth).
                             # Deliberately small: a big reserve would refuse
@@ -191,7 +205,8 @@ def _validate_sync_meta_payload(payload: dict) -> dict:
     if len(payload) > 20:
         raise ValueError("too many keys")
     meta: dict = {}
-    limits = {"subject": 200, "school_year": 50, "kind": 100}
+    limits = {"subject": MAX_SUBJECT_LEN,
+              "school_year": MAX_SCHOOL_YEAR_LEN, "kind": 100}
     for field, limit in limits.items():
         if field in payload:
             value = payload[field]
@@ -207,7 +222,7 @@ def _validate_sync_meta_payload(payload: dict) -> dict:
             value = payload[field]
             if value is not None and type(value) is not int:
                 raise ValueError(field)
-            if isinstance(value, int) and not 0 <= value <= 40:
+            if isinstance(value, int) and not 1 <= value <= 40:
                 raise ValueError(field)
             meta[field] = value
     if "note" in payload:
@@ -215,21 +230,21 @@ def _validate_sync_meta_payload(payload: dict) -> dict:
         if value is not None and not isinstance(value, str):
             raise ValueError("note")
         if isinstance(value, str):
-            cleaned = clean_text(value, 2_000, multiline=True)
-            if len(value.strip()) > 2_000 or cleaned != value.strip():
+            cleaned = clean_text(value, MAX_NOTE_LEN, multiline=True)
+            if len(value.strip()) > MAX_NOTE_LEN or cleaned != value.strip():
                 raise ValueError("note")
             meta["note"] = cleaned
     if "tags" in payload:
         value = payload["tags"]
         if value is not None:
-            if not isinstance(value, list) or len(value) > 50:
+            if not isinstance(value, list) or len(value) > MAX_TAGS_PER_FILE:
                 raise ValueError("tags")
             tags = []
             for tag in value:
                 if not isinstance(tag, str):
                     raise ValueError("tags")
-                cleaned = clean_text(tag, 100)
-                if len(tag.strip()) > 100 or cleaned != tag.strip():
+                cleaned = clean_text(tag, MAX_TAG_LEN)
+                if len(tag.strip()) > MAX_TAG_LEN or cleaned != tag.strip():
                     raise ValueError("tags")
                 if cleaned:
                     tags.append(cleaned)
@@ -265,10 +280,24 @@ class ShareServer:
                  write_rate_limit: int | None = None,
                  request_timeout: float | None = None,
                  transfer_timeout_seconds: float | None = None,
-                 max_concurrent_handlers: int | None = None):
+                 max_concurrent_handlers: int | None = None,
+                 bind_host: str = "0.0.0.0",
+                 global_fail_limit: int | None = None,
+                 read_rate_limit: int | None = None,
+                 transfer_min_rate_bps: int | None = None,
+                 transfer_grace_seconds: float | None = None,
+                 sync_meta_timeout_seconds: float | None = None,
+                 max_concurrent_stagings: int | None = None):
         self.library_root = library_root
         self.pin = f"{secrets.randbelow(1_000_000):06d}"
         self.read_only = bool(read_only)
+        self.bind_host = bind_host or "0.0.0.0"
+        self._global_fail_limit = global_fail_limit
+        self._read_rate_limit = read_rate_limit
+        self._transfer_min_rate_bps = transfer_min_rate_bps
+        self._transfer_grace_seconds = transfer_grace_seconds
+        self._sync_meta_timeout_seconds = sync_meta_timeout_seconds
+        self._max_concurrent_stagings = max_concurrent_stagings
         self.session_upload_limit = (
             MAX_SESSION_UPLOADS if session_upload_limit is None
             else session_upload_limit)
@@ -299,44 +328,188 @@ class ShareServer:
         self._quota_lock = threading.Lock()
         self._upload_count = 0
         self._upload_bytes = 0
+        self._reserved_count = 0
+        self._reserved_bytes = 0
+        self._reservations: dict[int, tuple[int, str, float]] = {}
+        self._next_reservation = 0
         self._write_stamps: dict[str, list[float]] = {}
+        self._read_stamps: dict[str, list[float]] = {}
+        self._fails_global: list[float] = []
         self._sync_meta_cache: dict[bytes, tuple[float, dict]] = {}
         self._sync_meta_cache_lock = threading.Lock()
+        self._staging_semaphore = threading.BoundedSemaphore(
+            max(1, int(self.max_concurrent_stagings)))
+        self._connection_semaphore: threading.BoundedSemaphore | None = None
+
+    # Bounds that fall back to their module constants when not set
+    # explicitly, so a test can shrink a bound either way.
+    @property
+    def global_fail_limit(self) -> int:
+        if self._global_fail_limit is None:
+            return GLOBAL_MAX_FAILS
+        return int(self._global_fail_limit)
+
+    @global_fail_limit.setter
+    def global_fail_limit(self, value) -> None:
+        self._global_fail_limit = value
+
+    @property
+    def read_rate_limit(self) -> int:
+        if self._read_rate_limit is None:
+            return READ_RATE_LIMIT
+        return int(self._read_rate_limit)
+
+    @read_rate_limit.setter
+    def read_rate_limit(self, value) -> None:
+        self._read_rate_limit = value
+
+    @property
+    def transfer_min_rate_bps(self) -> int:
+        if self._transfer_min_rate_bps is None:
+            return MIN_TRANSFER_RATE_BPS
+        return int(self._transfer_min_rate_bps)
+
+    @transfer_min_rate_bps.setter
+    def transfer_min_rate_bps(self, value) -> None:
+        self._transfer_min_rate_bps = value
+
+    @property
+    def transfer_grace_seconds(self) -> float:
+        if self._transfer_grace_seconds is None:
+            return TRANSFER_GRACE_SECONDS
+        return float(self._transfer_grace_seconds)
+
+    @transfer_grace_seconds.setter
+    def transfer_grace_seconds(self, value) -> None:
+        self._transfer_grace_seconds = value
+
+    @property
+    def sync_meta_timeout_seconds(self) -> float:
+        if self._sync_meta_timeout_seconds is None:
+            return SYNC_META_TIMEOUT_SECONDS
+        return float(self._sync_meta_timeout_seconds)
+
+    @sync_meta_timeout_seconds.setter
+    def sync_meta_timeout_seconds(self, value) -> None:
+        self._sync_meta_timeout_seconds = value
+
+    @property
+    def max_concurrent_stagings(self) -> int:
+        if self._max_concurrent_stagings is None:
+            return MAX_CONCURRENT_STAGINGS
+        return max(1, int(self._max_concurrent_stagings))
+
+    @max_concurrent_stagings.setter
+    def max_concurrent_stagings(self, value) -> None:
+        self._max_concurrent_stagings = value
+        self._staging_semaphore = threading.BoundedSemaphore(
+            max(1, int(value)) if value is not None
+            else max(1, int(MAX_CONCURRENT_STAGINGS)))
 
     def _reset_session_counters(self) -> None:
         with self._quota_lock:
             self._upload_count = 0
             self._upload_bytes = 0
+            self._reserved_count = 0
+            self._reserved_bytes = 0
+            self._reservations.clear()
             self._write_stamps.clear()
+            self._read_stamps.clear()
         with self._sync_meta_cache_lock:
             self._sync_meta_cache.clear()
 
-    def admit_write(self, ip: str, upload_bytes: int = 0) -> str | None:
-        """Gate one write request. Returns None to admit (and records
-        it), else "rate" (per-IP write window) or "quota" (session
-        upload count/bytes). Check-and-record is atomic, so parallel
-        clients cannot slip past the bounds together."""
+    def _prune_stamps_locked(self, now: float) -> None:
+        """Drop expired entries from both stamp maps (lock held)."""
+        for mapping, window in ((self._write_stamps, WRITE_WINDOW_SECONDS),
+                                (self._read_stamps, READ_WINDOW_SECONDS)):
+            for ip in list(mapping):
+                fresh = [t for t in mapping[ip] if now - t < window]
+                if fresh:
+                    mapping[ip] = fresh
+                else:
+                    del mapping[ip]
+
+    def reserve_write(self, ip: str, upload_bytes: int = 0):
+        """Reserve one write slot. Returns (denied, token): denied is
+        None when admitted, else "rate"/"quota". Settled quota is only
+        charged by _settle_reservation; _refund_reservation releases a
+        reservation a failed upload never used."""
         now = time.time()
         with self._quota_lock:
-            stamps = [t for t in self._write_stamps.get(ip, [])
-                      if now - t < WRITE_WINDOW_SECONDS]
-            self._write_stamps[ip] = stamps
-            # Prune idle IPs so the window map cannot grow without bound.
-            for other in [k for k, v in self._write_stamps.items()
-                          if k != ip and not v]:
-                del self._write_stamps[other]
+            self._prune_stamps_locked(now)
+            stamps = self._write_stamps.setdefault(ip, [])
             if len(stamps) >= self.write_rate_limit:
-                return "rate"
+                if not stamps:
+                    self._write_stamps.pop(ip, None)
+                return "rate", None
             if upload_bytes:
-                if self._upload_count >= self.session_upload_limit:
-                    return "quota"
-                if self._upload_bytes + upload_bytes > \
-                        self.session_upload_byte_limit:
-                    return "quota"
-                self._upload_count += 1
-                self._upload_bytes += upload_bytes
+                if self._upload_count + self._reserved_count >= \
+                        self.session_upload_limit:
+                    return "quota", None
+                if self._upload_bytes + self._reserved_bytes + \
+                        upload_bytes > self.session_upload_byte_limit:
+                    return "quota", None
+                self._reserved_count += 1
+                self._reserved_bytes += int(upload_bytes)
+            self._next_reservation += 1
+            token = self._next_reservation
+            self._reservations[token] = (int(upload_bytes or 0), ip, now)
             stamps.append(now)
-            return None
+            return None, token
+
+    def _settle_reservation(self, token) -> None:
+        if token is None:
+            return
+        with self._quota_lock:
+            held = self._reservations.pop(token, None)
+            if held is None:
+                return
+            size, _ip, _stamp = held
+            if size:
+                self._reserved_count = max(0, self._reserved_count - 1)
+                self._reserved_bytes = max(0, self._reserved_bytes - size)
+                self._upload_count += 1
+                self._upload_bytes += size
+
+    def _refund_reservation(self, token) -> None:
+        if token is None:
+            return
+        with self._quota_lock:
+            held = self._reservations.pop(token, None)
+            if held is None:
+                return
+            size, ip, stamp = held
+            if size:
+                self._reserved_count = max(0, self._reserved_count - 1)
+                self._reserved_bytes = max(0, self._reserved_bytes - size)
+                stamps = self._write_stamps.get(ip, [])
+                if stamp in stamps:
+                    stamps.remove(stamp)
+                if not stamps:
+                    self._write_stamps.pop(ip, None)
+
+    def admit_write(self, ip: str, upload_bytes: int = 0) -> str | None:
+        """Gate one write request and charge it at once (kept for
+        direct callers); the upload routes use reserve/settle. Returns
+        None to admit, else "rate"/"quota"."""
+        denied, token = self.reserve_write(ip, upload_bytes)
+        if denied is not None:
+            return denied
+        self._settle_reservation(token)
+        return None
+
+    def admit_read(self, ip: str) -> bool:
+        """Per-IP read window: True when this read may proceed."""
+        now = time.time()
+        with self._quota_lock:
+            self._prune_stamps_locked(now)
+            stamps = self._read_stamps.setdefault(ip, [])
+            if len(stamps) >= self.read_rate_limit:
+                if not stamps:
+                    self._read_stamps.pop(ip, None)
+                return False
+            stamps.append(now)
+            return True
 
     def _sync_meta_replay_get(self, key: bytes) -> dict | None:
         now = time.time()
@@ -349,12 +522,16 @@ class ShareServer:
             return dict(hit[1]) if hit else None
 
     def _sync_meta_replay_put(self, key: bytes, payload: dict) -> None:
+        now = time.time()
         with self._sync_meta_cache_lock:
-            if len(self._sync_meta_cache) > 512:
+            for stale in [k for k, (ts, _) in self._sync_meta_cache.items()
+                          if now - ts >= SYNC_META_REPLAY_SECONDS]:
+                del self._sync_meta_cache[stale]
+            while len(self._sync_meta_cache) > 512:
                 oldest = min(self._sync_meta_cache,
                              key=lambda k: self._sync_meta_cache[k][0])
                 del self._sync_meta_cache[oldest]
-            self._sync_meta_cache[key] = (time.time(), dict(payload))
+            self._sync_meta_cache[key] = (now, dict(payload))
 
     def rotate_pin(self) -> str:
         """H2: a fresh random PIN — every link carrying the old one stops
@@ -363,6 +540,7 @@ class ShareServer:
         self.pin = f"{secrets.randbelow(1_000_000):06d}"
         with self._fails_lock:
             self._fails.clear()
+            self._fails_global.clear()
         with self._sync_meta_cache_lock:
             self._sync_meta_cache.clear()
         return self.pin
