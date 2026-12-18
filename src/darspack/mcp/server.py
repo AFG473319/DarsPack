@@ -171,13 +171,14 @@ def _bounded_text(value, max_chars: int, *,
 
 
 def _is_valid_chapter_lesson(value) -> bool:
-    """None means "keep the current value"; otherwise an int in 1..40."""
+    """None means "keep the current value"; otherwise an int in 1..999,
+    the same range every editor accepts."""
     if value is None:
         return True
     return (
         isinstance(value, int)
         and not isinstance(value, bool)
-        and 1 <= value <= 40
+        and 1 <= value <= 999
     )
 
 
@@ -350,8 +351,8 @@ class DarsPackMcpServer:
                     "properties": {
                         "file_id": {"type": "integer", "description": "The file ID to classify"},
                         "subject": {"type": "string", "description": "Subject name in Persian (e.g. «ریاضی»)"},
-                        "chapter": {"type": ["integer", "null"], "description": "Chapter number (فصل, 1..40)"},
-                        "lesson": {"type": ["integer", "null"], "description": "Lesson number (درس, 1..40)"},
+                        "chapter": {"type": ["integer", "null"], "description": "Chapter number (فصل, 1..999)"},
+                        "lesson": {"type": ["integer", "null"], "description": "Lesson number (درس, 1..999)"},
                         "kind": {
                             "type": "string",
                             "enum": ["جزوه", "نمونه‌سوال", "کاربرگ", "تکلیف", "سایر"],
@@ -670,9 +671,9 @@ class DarsPackMcpServer:
         chapter = args.get("chapter")
         lesson = args.get("lesson")
         if not _is_valid_chapter_lesson(chapter):
-            return {"error": "Chapter must be an integer between 1 and 40"}
+            return {"error": "Chapter must be an integer between 1 and 999"}
         if not _is_valid_chapter_lesson(lesson):
-            return {"error": "Lesson must be an integer between 1 and 40"}
+            return {"error": "Lesson must be an integer between 1 and 999"}
         kind = args.get("kind")
         resolved_kind = None
         if kind is not None and not isinstance(kind, str):

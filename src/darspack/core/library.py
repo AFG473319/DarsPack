@@ -780,9 +780,9 @@ class Library:
         if field in ("chapter", "lesson"):
             if value is None:
                 return None
-            number = clean_int_value(value)
+            number = clean_int_value(value, hi=999)
             if number is None:
-                raise ValueError(f"{field} must be a whole number 1-40")
+                raise ValueError(f"{field} must be a whole number 1-999")
             # 0 is the editors' "none" sentinel: it saves back as NULL,
             # never as a stored chapter/lesson 0.
             return number or None
@@ -889,6 +889,20 @@ class Library:
         self._check_drift(row, cleaned, expected)
         if expected_tags is not None:
             if set(self._tag_names(conn, file_id)) != set(expected_tags):
+                raise ValueError(
+                    "این رکورد از وقتی خوانده شد تغییر کرده است؛"
+                    " دوباره بخوانید و ذخیره کنید")
+        # A subject given by name changes subject_id too, so an
+        # expected subject_id in the snapshot guards it exactly like
+        # a directly-passed subject_id would.
+        if subject_name is not None and expected \
+                and "subject_id" in expected:
+            try:
+                wanted_subject = self._clean_metadata_value(
+                    "subject_id", expected["subject_id"])
+            except ValueError:
+                wanted_subject = object()
+            if row["subject_id"] != wanted_subject:
                 raise ValueError(
                     "این رکورد از وقتی خوانده شد تغییر کرده است؛"
                     " دوباره بخوانید و ذخیره کنید")
@@ -1110,8 +1124,8 @@ class Library:
                 "subject_name": _sidecar_text(
                     meta.get("subject_name"), "?", MAX_SUBJECT_LEN),
                 "kind": _sidecar_text(meta.get("kind"), ""),
-                "chapter": clean_int_value(meta.get("chapter")),
-                "lesson": clean_int_value(meta.get("lesson")),
+                "chapter": clean_int_value(meta.get("chapter"), hi=999),
+                "lesson": clean_int_value(meta.get("lesson"), hi=999),
                 "school_year": (strip_controls(syear).strip()[:64]
                                 if isinstance(syear, str) else None),
                 "sha256": (strip_controls(sha).strip()[:128]
@@ -1322,8 +1336,8 @@ class Library:
         # clean_int_value rejects bools/floats/junk (json 1e400 arrives
         # as float inf; int(inf) would raise OverflowError) instead of
         # truncating them into plausible-looking numbers.
-        chapter = clean_int_value(meta.get("chapter")) or None
-        lesson = clean_int_value(meta.get("lesson")) or None
+        chapter = clean_int_value(meta.get("chapter"), hi=999) or None
+        lesson = clean_int_value(meta.get("lesson"), hi=999) or None
         school_year = meta.get("school_year")
         school_year = (strip_controls(school_year).strip()[:MAX_SCHOOL_YEAR_LEN]
                        or None if isinstance(school_year, str) else None)

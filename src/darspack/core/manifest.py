@@ -497,7 +497,7 @@ def _sanitize_entry(raw) -> dict | None:
     path or hash). Text fields accept only scalars within the core
     length caps (overlong values blank instead of leaking through),
     numbers accept only ints/digit strings, chapter/lesson accept
-    only None or 1..40, tags become a capped flat list of strings,
+    only None or 1..999, tags become a capped flat list of strings,
     so nothing downstream — the classify dialog included — ever
     sees a dict where a name was promised, and no value can fail
     deep inside the importer.
@@ -536,8 +536,8 @@ def _sanitize_entry(raw) -> dict | None:
         "sha256": sha,
         "size": size if size is not None and size >= 0 else 0,
         "subject": _capped_text(raw.get("subject"), MAX_SUBJECT_LEN),
-        "chapter": chapter if chapter is not None and 1 <= chapter <= 40 else None,
-        "lesson": lesson if lesson is not None and 1 <= lesson <= 40 else None,
+        "chapter": chapter if chapter is not None and 1 <= chapter <= 999 else None,
+        "lesson": lesson if lesson is not None and 1 <= lesson <= 999 else None,
         "school_year": _capped_text(raw.get("school_year"),
                                      MAX_SCHOOL_YEAR_LEN),
         "kind": kind if kind in _KNOWN_KINDS else None,

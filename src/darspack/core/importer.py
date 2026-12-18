@@ -222,7 +222,7 @@ def _clean_meta(meta: dict) -> dict:
         # Strict: bools/floats/junk are rejected, never truncated into
         # a plausible chapter number (3.9 must not become 3). A stored
         # 0 is never valid — 0 is the editors' "none" sentinel only.
-        number = clean_int_value(meta.get(key))
+        number = clean_int_value(meta.get(key), hi=999)
         if number:
             clean[key] = number
     year = meta.get("school_year")

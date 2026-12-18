@@ -187,23 +187,23 @@ def diff(ours: dict, theirs: dict) -> dict:
 
 def _clean_int(value) -> int | None:
     """A chapter/lesson number, or None. Mirrors the importer's bounds
-    (0..40) so a sync payload can never write a value the importer
+    (0..999) so a sync payload can never write a value the importer
     would refuse. The wire type must be a JSON integer: bools (ints in
     Python), floats (even integral ones, which would truncate) and
     digit strings (including Persian digits) are all rejected, so a
     peer cannot smuggle a coerced value past the bounds check."""
     if type(value) is not int:
         return None
-    return value if 0 <= value <= 40 else None
+    return value if 0 <= value <= 999 else None
 
 
 def _clean_sync_int(value) -> int | None:
-    """A synced chapter/lesson: a JSON integer in 1..40, else None.
+    """A synced chapter/lesson: a JSON integer in 1..999, else None.
     0 is the editors' blank sentinel in stored data, never a synced
     value, so it cleans to a blank here."""
     if type(value) is not int:
         return None
-    return value if 1 <= value <= 40 else None
+    return value if 1 <= value <= 999 else None
 
 
 def clean_sync_meta(meta) -> dict:
