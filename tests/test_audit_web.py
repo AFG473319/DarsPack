@@ -416,13 +416,21 @@ def test_download_transfer_deadline_closes_short_body(tmp_path):
 def test_library_registry_prunes_dead_threads(share_server):
     share, lib, fid = share_server
     _get(share, f"/api/search?q=&pin={share.pin}")
-    # The handler thread exits once the client above has closed; pruning
-    # is a registry operation the server exposes for its own lifecycle.
+    # The search opened a library on its handler thread, so the registry
+    # holds that thread's entry while the handler lives. Once the client
+    # above has closed, the handler exits; pruning must then remove the
+    # dead owner's entry (and only dead owners' entries) until none remain.
     prune = getattr(share, "_prune_library_registry", None)
     count = getattr(share, "_library_registry_count", None)
     assert prune is not None and count is not None
-    prune()
-    assert count() >= 0                 # callable and consistent
+    import time
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline:
+        prune()
+        if count() == 0:
+            break
+        time.sleep(0.1)
+    assert count() == 0
 
 
 def test_short_request_timeout_closes_stalled_client(tmp_path):

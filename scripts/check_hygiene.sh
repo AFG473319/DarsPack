@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Repo hygiene guard: exits non-zero if any guarded path is tracked by git.
+# Repo hygiene guard: exits non-zero if any guarded path is tracked by git,
+# or if a tracked text file contains an obvious secret shape.
 #
 # The list of guarded paths arrives via the GUARD_NAMES environment variable
 # (newline-separated; on CI it is set from the GUARDED_PATHS repo secret, so
@@ -15,6 +16,7 @@
 # Candidates are the currently tracked files PLUS every path that ever
 # appears in history, so a guarded file that was committed and later
 # deleted — or deleted and re-added as a rename — is still caught.
+# `core.quotepath=false` keeps non-ASCII paths readable in both lists.
 #
 # Fork pull requests receive no secrets, so GUARD_NAMES is empty there by
 # construction. When CI reports a head repository different from the base
@@ -34,8 +36,10 @@ if [ -z "${GUARD_NAMES:-}" ]; then
   exit 1
 fi
 
-tracked="$(git ls-files)"
-history="$(git log --all --pretty=format: --name-only 2>/dev/null | sed '/^$/d' | sort -u || true)"
+# -c core.quotepath=false: non-ASCII paths are printed as-is instead of
+# octal escapes, so guard matching sees the real names.
+tracked="$(git -c core.quotepath=false ls-files)"
+history="$(git -c core.quotepath=false log --all --pretty=format: --name-only 2>/dev/null | sed '/^$/d' | sort -u || true)"
 candidates="$(printf '%s\n%s\n' "$tracked" "$history" | sort -u)"
 violations=0
 
@@ -63,8 +67,40 @@ done <<EOF
 $GUARD_NAMES
 EOF
 
+# Light content scan for obvious secret shapes in tracked text files:
+# private-key headers, well-known token prefixes, and password
+# assignments with a non-empty literal value. This is a backstop, not
+# a credential scanner — it only looks for shapes that never belong
+# in a repository. Binary files are skipped; lines with obviously
+# placeholder values (empty, or made of x/*/example tokens) pass.
+secret_hits=""
+while IFS= read -r file; do
+  [ -z "$file" ] || [ ! -f "$file" ] && continue
+  case "$file" in
+    *.png|*.jpg|*.jpeg|*.gif|*.ico|*.ttf|*.otf|*.zip|*.gz|*.exe|*.dll|*.pyc) continue ;;
+  esac
+  if grep -Iq . "$file" 2>/dev/null; then
+    hits="$(grep -InE -- \
+      '-----BEGIN [A-Z ]*PRIVATE KEY-----|ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16}|(password|passwd|secret|api[_-]?key)[[:space:]]*[:=][[:space:]]*"?[^"[:space:]]{7,}' \
+      "$file" 2>/dev/null | grep -viE 'example|placeholder|changeme|your[-_]|xxxx|\*\*\*|test[-_]?only|dummy|redacted' || true)"
+    if [ -n "$hits" ]; then
+      secret_hits="${secret_hits}
+$file"
+    fi
+  fi
+done <<EOF
+$tracked
+EOF
+
+if [ -n "$secret_hits" ]; then
+  echo "::error::Tracked text file(s) match an obvious secret shape:"
+  printf '%s\n' "$secret_hits" | sed '/^$/d'
+  violations=1
+  echo "Fix: revoke/rotate the credential first — removing the text is not enough once it was pushed. Then remove the value from the working tree and rewrite history (e.g. git filter-repo) so no commit retains it, and force-push the rewritten history only with the repository owner's explicit approval."
+fi
+
 if [ "$violations" -ne 0 ]; then
-  echo "Fix: git rm --cached <path> (keep the working-tree file); never rewrite history."
+  echo "Fix for tracked guarded paths: git rm --cached <path> (keep the working-tree file). If a guarded file was ever pushed, assume it is public: remove it and rewrite history with the repository owner's explicit approval."
   exit 1
 fi
 echo "hygiene: clean — no guarded path is tracked ($(printf '%s\n' "$tracked" | wc -l) tracked files checked)"
