@@ -1208,10 +1208,12 @@ class ExportDialog(QDialog):
         h_lay.addLayout(h_text, 1)
         layout.addWidget(header)
 
-        # The filtered scope is the FULL filtered set from the catalog,
-        # not just the rows currently loaded into the table (which
-        # may be capped) — the parent answers it from its filters.
-        filtered_ids = _parent_filtered_ids(parent)
+        # Opening this dialog must never run a full-catalog search on
+        # the UI thread: the scope button counts the rows already
+        # loaded, and the FULL filtered set is resolved only when
+        # the user actually exports (_export with file_ids=None).
+        filtered_ids = [r["id"] for r in
+                        getattr(parent, "last_rows", []) or []]
         self._filtered_ids = filtered_ids
         btn_selected = QPushButton(
             tr("export_scope_selected").format(num(len(selected_ids))))
@@ -1247,10 +1249,15 @@ class ExportDialog(QDialog):
         set_accessible(btn_selected, btn_selected.text())
         set_accessible(btn_filtered, btn_filtered.text())
         btn_selected.clicked.connect(lambda: self._export(selected_ids))
-        btn_filtered.clicked.connect(lambda: self._export(self._filtered_ids))
+        btn_filtered.clicked.connect(lambda: self._export(None))
         polish_dialog(self, 480)
 
-    def _export(self, file_ids: list) -> None:
+    def _export(self, file_ids) -> None:
+        if file_ids is None:
+            # Filtered scope chosen: resolve the FULL filtered set
+            # now (the dialog itself never searches at open time).
+            file_ids = _parent_filtered_ids(self.parent_window)
+            self._filtered_ids = file_ids
         if not file_ids:
             return
         old_thread = getattr(self, "_pkg_thread", None)
@@ -3306,6 +3313,52 @@ class ShareDialog(QDialog):
         live_pill.setAlignment(Qt.AlignCenter)
         layout.addWidget(live_pill)
 
+        # Sharing mode: view-only (the default for a new session)
+        # never accepts uploads or sync writes; sync mode lets phones
+        # upload and fill metadata blanks. The choice applies to the
+        # live server at once and stays visible in the banner.
+        from PySide6.QtWidgets import QRadioButton
+        self.read_only = bool(getattr(server, "read_only", False))
+        mode_caption = QLabel(tr("share_mode"))
+        mode_caption.setObjectName("DialogHint")
+        mode_caption.setAlignment(Qt.AlignCenter)
+        layout.addWidget(mode_caption)
+        self._share_view_btn = QRadioButton(tr("share_mode_view_only"))
+        self._share_sync_btn = QRadioButton(tr("share_mode_sync"))
+        self._share_view_btn.setChecked(self.read_only)
+        self._share_sync_btn.setChecked(not self.read_only)
+        mode_desc = QLabel("")
+        mode_desc.setObjectName("DialogHint")
+        mode_desc.setAlignment(Qt.AlignCenter)
+        mode_desc.setWordWrap(True)
+
+        def _apply_share_mode() -> None:
+            self.read_only = self._share_view_btn.isChecked()
+            try:
+                server.read_only = self.read_only
+            except Exception:
+                pass
+            mode_desc.setText(tr(
+                "share_mode_view_only_desc" if self.read_only
+                else "share_mode_sync_desc"))
+            refresh = getattr(self.parent(),
+                              "_refresh_share_info_bar", None)
+            if callable(refresh):
+                refresh()
+
+        self._share_view_btn.toggled.connect(
+            lambda _checked: _apply_share_mode())
+        self._share_sync_btn.toggled.connect(
+            lambda _checked: _apply_share_mode())
+        mode_row = QHBoxLayout()
+        mode_row.addStretch(1)
+        mode_row.addWidget(self._share_view_btn)
+        mode_row.addWidget(self._share_sync_btn)
+        mode_row.addStretch(1)
+        layout.addLayout(mode_row)
+        layout.addWidget(mode_desc)
+        _apply_share_mode()
+
         caption = QLabel(tr("share_pin"))
         caption.setObjectName("DialogHint")
         caption.setAlignment(Qt.AlignCenter)
@@ -3464,6 +3517,7 @@ class ShareDialog(QDialog):
         self._upload_label.hide()
         layout.addWidget(self._upload_label)
         self._file_count_at_start = self._count_files()
+        self._new_files_total = 0
         from PySide6.QtCore import QTimer
         self._poll_timer = QTimer(self)
         self._poll_timer.setInterval(5000)
@@ -3540,9 +3594,13 @@ class ShareDialog(QDialog):
         if count < 0 or parent is None:
             return
         if count > self._file_count_at_start >= 0:
+            # Session-cumulative: batches add up instead of the label
+            # resetting to only the latest batch.
+            self._new_files_total = getattr(
+                self, "_new_files_total", 0) \
+                + (count - self._file_count_at_start)
             self._upload_label.setText(
-                tr("share_new_files").format(
-                    num(count - self._file_count_at_start)))
+                tr("share_new_files").format(num(self._new_files_total)))
             self._upload_label.show()
             # Advance the baseline: without this the same upload
             # re-triggers a full refresh every poll, forever.

@@ -12,6 +12,7 @@ import os
 import sqlite3
 import subprocess
 import sys
+import time
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -30,6 +31,7 @@ from PySide6.QtWidgets import (
 )
 
 from .. import APP_NAME, __version__, asset_path, i18n
+from ..core.content_safety import has_dangerous_suffix
 from ..core.search import search as catalog_search
 from ..i18n import tr
 from . import dialogs, icons, theme, motion
@@ -185,6 +187,54 @@ def jalali_date(iso: str | None) -> str:
         return iso          # bad input never crashes the table — passes through
 
 
+def jalali_datetime(iso: str | None) -> str:
+    """Jalali date AND time of day for activity stamps, digits localized.
+
+    Same conversion as jalali_date (the stored value is a Gregorian
+    isoformat), plus the clock time — an activity log that cannot tell
+    morning from evening is only half a timestamp.
+    """
+    if not iso or not isinstance(iso, str):
+        return "—"
+    import jdatetime
+    try:
+        gregorian = _dt.datetime.fromisoformat(iso)
+        stamp = jdatetime.datetime.fromgregorian(
+            datetime=gregorian).strftime("%Y/%m/%d %H:%M")
+    except (ValueError, TypeError, OverflowError):
+        return iso          # bad input never crashes the table — passes through
+    return i18n.num(stamp)
+
+
+def capped_minimum_size(avail_width: int, avail_height: int,
+                        want_width: int = 1000, want_height: int = 600,
+                        margin: int = 32) -> tuple[int, int]:
+    """The window minimum size, capped to the available screen.
+
+    A fixed 1000x600 minimum overflows scaled-down displays (125-150%
+    scaling shrinks the logical screen), leaving the window partly
+    off-screen with unreachable controls. The cap keeps a small floor
+    so a tiny screen still gets a usable window.
+    """
+    return (min(want_width, max(320, int(avail_width) - margin)),
+            min(want_height, max(240, int(avail_height) - margin)))
+
+
+KIND_LABEL_KEYS = {
+    "جزوه": "kind_notes",
+    "نمونه‌سوال": "kind_exam",
+    "کاربرگ": "kind_worksheet",
+    "تکلیف": "kind_assignment",
+    "سایر": "kind_other",
+}
+
+
+def kind_display(kind) -> str:
+    """The active-language label of a catalogued kind (stored values stay
+    Persian in the catalog; only the presentation follows the language)."""
+    return tr(KIND_LABEL_KEYS.get(kind, "kind_other"))
+
+
 class TableSortItem(QTableWidgetItem):
     """QTableWidgetItem with support for logical sort keys stored in SORT_KEY_ROLE."""
     SORT_KEY_ROLE = Qt.UserRole + 1
@@ -314,6 +364,8 @@ class MainWindow(QMainWindow):
         self._share_dialog = None          # open ShareDialog card, if any
         self._share_urls: list = []        # phone URLs of the live session
         self._share_file_count = -1        # catalog size at last watcher poll
+        self._share_new_count = 0          # new files this session (cumulative)
+        self._share_read_only = True       # view-only unless the user picks sync
         # While sharing, watch the session even when the share dialog is
         # closed: the server's 30-minute TTL stops it from its own timer
         # thread, and this poll is what clears the InfoBar (and logs the
@@ -332,7 +384,13 @@ class MainWindow(QMainWindow):
 
         self.setWindowTitle(tr("app_title"))
         self.resize(1150, 720)
-        self.setMinimumSize(1000, 600)
+        _screen = QApplication.primaryScreen()
+        if _screen is not None:
+            _avail = _screen.availableGeometry()
+            self.setMinimumSize(*capped_minimum_size(
+                _avail.width(), _avail.height()))
+        else:
+            self.setMinimumSize(1000, 600)
         self._file_icon = icons.icon("file-text", theme.PALETTE["muted"], 16)
         self._pdf_icon = icons.icon("file-text", theme.PALETTE["file_pdf_tint"], 16)
         self._image_icon = icons.icon("image", theme.PALETTE["file_image_tint"], 16)
@@ -372,6 +430,7 @@ class MainWindow(QMainWindow):
         self.clear_search_button.setIconSize(QSize(14, 14))
         self.clear_search_button.setFixedSize(24, 24)
         self.clear_search_button.setToolTip(tr("clear_search"))
+        self.clear_search_button.setAccessibleName(tr("clear_search"))
         self.clear_search_button.setCursor(Qt.PointingHandCursor)
         self.clear_search_button.clicked.connect(self.search_box.clear)
         self.clear_search_button.hide()
@@ -500,6 +559,7 @@ class MainWindow(QMainWindow):
             icons.icon("ellipsis-vertical", theme.PALETTE["muted"], 16))
         self.more_button.setIconSize(QSize(16, 16))
         self.more_button.setToolTip(tr("more_actions"))
+        self.more_button.setAccessibleName(tr("more_actions"))
         self.more_button.setFixedSize(30, 30)
         self.more_button.setPopupMode(QToolButton.InstantPopup)
         self.more_button.setMenu(self.more_menu)
@@ -673,6 +733,10 @@ class MainWindow(QMainWindow):
             btn = QToolButton()
             btn.setObjectName("NavItem")
             btn.setText(label)
+            btn.setAccessibleName(label)
+            # Real checked state (queryable by assistive tech and tests);
+            # the "active" property still drives the QSS highlight.
+            btn.setCheckable(True)
             btn.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
             btn._icon_name = icon_name
             btn.setIcon(icons.icon(icon_name, theme.PALETTE["muted"], 16))
@@ -681,6 +745,11 @@ class MainWindow(QMainWindow):
             btn.setFixedHeight(36)
             btn.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
             btn.clicked.connect(slot)
+            if key not in ("all", "unclass"):
+                # Action entries (trash/stats/…) are not filters: the
+                # press toggles the check, so clear it again right after
+                # the slot runs — connected second, it runs second.
+                btn.clicked.connect(lambda b=btn: b.setChecked(False))
 
             btn._base_label = label
             btn._badge_count = 0
@@ -809,6 +878,9 @@ class MainWindow(QMainWindow):
         self.btn_view_table.setIconSize(QSize(16, 16))
         self.btn_view_table.setFixedSize(32, 32)
         self.btn_view_table.setToolTip(tr("view_table"))
+        self.btn_view_table.setAccessibleName(tr("view_table"))
+        self.btn_view_table.setCheckable(True)
+        self.btn_view_table.setChecked(True)
         self.btn_view_table.setProperty("active", True)
         self.btn_view_table.clicked.connect(lambda: self._set_view_mode("table"))
         vg_layout.addWidget(self.btn_view_table)
@@ -819,6 +891,9 @@ class MainWindow(QMainWindow):
         self.btn_view_cards.setIconSize(QSize(16, 16))
         self.btn_view_cards.setFixedSize(32, 32)
         self.btn_view_cards.setToolTip(tr("view_cards"))
+        self.btn_view_cards.setAccessibleName(tr("view_cards"))
+        self.btn_view_cards.setCheckable(True)
+        self.btn_view_cards.setChecked(False)
         self.btn_view_cards.setProperty("active", False)
         self.btn_view_cards.clicked.connect(lambda: self._set_view_mode("cards"))
         vg_layout.addWidget(self.btn_view_cards)
@@ -1084,6 +1159,8 @@ class MainWindow(QMainWindow):
             btn._indicator = indicator
             overlay.addWidget(indicator, 0, Qt.AlignVCenter)
             overlay.addStretch(1)
+            btn.setCheckable(True)
+            btn.setAccessibleName(r["name"])
             btn.setProperty("hasBadge", True)
             badge = QLabel(i18n.num(r["c"]))
             badge.setObjectName("NavBadge")
@@ -1128,6 +1205,8 @@ class MainWindow(QMainWindow):
         def _apply(btn, is_act: bool) -> None:
             was_act = bool(btn.property("active"))
             btn.setProperty("active", is_act)
+            if hasattr(btn, "setChecked"):
+                btn.setChecked(is_act)
             ind = getattr(btn, "_indicator", None)
             if ind is not None:
                 if not is_act:
@@ -1205,6 +1284,8 @@ class MainWindow(QMainWindow):
         is_cards = (mode == "cards")
         self.btn_view_table.setProperty("active", not is_cards)
         self.btn_view_cards.setProperty("active", is_cards)
+        self.btn_view_table.setChecked(not is_cards)
+        self.btn_view_cards.setChecked(is_cards)
         self.btn_view_table.setIcon(icons.icon(
             "list", theme.PALETTE["muted"] if is_cards else theme.PALETTE["selection_text"], 16))
         self.btn_view_cards.setIcon(icons.icon(
@@ -1252,6 +1333,18 @@ class MainWindow(QMainWindow):
             empty.setAlignment(Qt.AlignCenter)
             self.card_grid.addWidget(empty, 0, 0, 1, cols, Qt.AlignCenter)
             self._card_empty_label = empty
+            import_btn = QPushButton(tr("btn_import"))
+            import_btn.setObjectName("Secondary")
+            import_btn.setAccessibleName(tr("btn_import"))
+            import_btn.clicked.connect(self.open_import_dialog)
+            self.card_grid.addWidget(
+                import_btn, 1, 0, 1, cols, Qt.AlignCenter)
+            clear_btn = QPushButton(tr("empty_clear_filters"))
+            clear_btn.setObjectName("Secondary")
+            clear_btn.setAccessibleName(tr("empty_clear_filters"))
+            clear_btn.clicked.connect(self._clear_all_filters)
+            self.card_grid.addWidget(
+                clear_btn, 2, 0, 1, cols, Qt.AlignCenter)
         for idx, row in enumerate(self.last_rows[:limit]):
             card = QFrame()
             card.setObjectName("FileCard")
@@ -1259,6 +1352,10 @@ class MainWindow(QMainWindow):
             card.setFocusPolicy(Qt.StrongFocus)
             card.setProperty("file_id", row["id"])
             card.setAccessibleName(row["original_name"])
+            # The tooltip lives on the card itself: its children are
+            # mouse-transparent, so hover events land on the card and a
+            # label-only tooltip would never appear.
+            card.setToolTip(row["original_name"])
             c_layout = QVBoxLayout(card)
             c_layout.setContentsMargins(12, 10, 12, 10)
             c_layout.setSpacing(6)
@@ -1307,6 +1404,9 @@ class MainWindow(QMainWindow):
             # the same actions as the table row menu.
             card.mouseDoubleClickEvent = lambda e, r=row: self._open_card_file(r)
             card.keyPressEvent = lambda e, i=idx: self._card_key_pressed(i, e)
+            # Focus/press on a card syncs the hidden table selection to
+            # the same file (see eventFilter), so edit/delete act on it.
+            card.installEventFilter(self)
             card.setContextMenuPolicy(Qt.CustomContextMenu)
             card.customContextMenuRequested.connect(
                 lambda pos, r=row, c=card: self._show_card_menu(
@@ -1340,6 +1440,7 @@ class MainWindow(QMainWindow):
             more = QPushButton(tr("cards_show_more").format(
                 shown=i18n.num(shown), total=i18n.num(total)))
             more.setObjectName("Secondary")
+            more.setAccessibleName(more.text())
             more.clicked.connect(self._show_more_cards)
             self.card_grid.addWidget(more, last_row, 0, 1, cols, Qt.AlignCenter)
             self._card_more_button = more
@@ -1359,48 +1460,86 @@ class MainWindow(QMainWindow):
         # repopulation removes, so let the click finish first.
         QTimer.singleShot(0, self, self._populate_card_grid)
 
+    def _table_row_for_file_id(self, file_id) -> int:
+        """The table row holding `file_id` (column 0 carries the id), or -1.
+
+        The table may be sorted differently from the result order, so a
+        file is always located by its id, never by a positional index.
+        """
+        for r in range(self.table.rowCount()):
+            item = self.table.item(r, 0)
+            if item is not None and item.data(Qt.UserRole) == file_id:
+                return r
+        return -1
+
+    def _select_table_file(self, file_id) -> bool:
+        """Select `file_id` in the (hidden) table and make it current."""
+        r = self._table_row_for_file_id(file_id)
+        if r < 0:
+            return False
+        self.table.clearSelection()
+        self.table.setCurrentCell(r, 0)
+        self.table.selectRow(r)
+        return True
+
     def _card_key_pressed(self, index: int, event) -> None:
-        """Keyboard on a focused card: Enter/Space open; arrows move."""
+        """Keyboard on a focused card: Enter/Space open; arrows move;
+        Delete removes the focused card's file."""
         key = event.key()
+        widgets = getattr(self, "_card_widgets", [])
+        card = widgets[index] if 0 <= index < len(widgets) else None
+        file_id = card.property("file_id") if card is not None else None
         if key in (Qt.Key_Return, Qt.Key_Enter, Qt.Key_Space):
-            if 0 <= index < len(self.last_rows):
-                self._open_card_file(self.last_rows[index])
+            row = next((r for r in self.last_rows
+                        if r["id"] == file_id), None)
+            if row is not None:
+                self._open_card_file(row)
+            event.accept()
+            return
+        if key == Qt.Key_Delete:
+            if file_id is not None and self._select_table_file(file_id):
+                self.delete_selected_files()
             event.accept()
             return
         cols = 3
-        delta = {Qt.Key_Right: 1, Qt.Key_Left: -1,
+        # Arrow keys follow the VISUAL direction: in RTL the Right arrow
+        # moves focus right on screen, which is the previous card.
+        right_delta = -1 if self.layoutDirection() == Qt.RightToLeft else 1
+        delta = {Qt.Key_Right: right_delta, Qt.Key_Left: -right_delta,
                  Qt.Key_Down: cols, Qt.Key_Up: -cols}.get(key)
         if delta is None:
             event.ignore()
             return
         target = index + delta
-        widgets = getattr(self, "_card_widgets", [])
         if 0 <= target < len(widgets):
             widgets[target].setFocus()
         event.accept()
 
     def _show_card_menu(self, row, global_pos) -> None:
-        """Right-click a card: sync the table selection to that file,
-        then offer the same menu as a table row."""
-        file_id = row["id"]
-        for i, candidate in enumerate(self.last_rows):
-            if candidate["id"] == file_id:
-                self.table.clearSelection()
-                self.table.selectRow(i)
-                break
+        """Right-click a card: sync the table selection to that file
+        (by id — the table order may differ), then offer the same menu
+        as a table row."""
+        self._select_table_file(row["id"])
         menu, actions = self.create_row_menu([row])
         chosen = menu.exec(global_pos)
         if chosen is not None:
             self._dispatch_row_menu_action(chosen, actions)
 
-    def _open_stored_path(self, path, display_name: str) -> bool:
+    def _open_stored_path(self, path, display_name: str,
+                          stored_name: str | None = None) -> bool:
         """Open a stored file with the OS default handler.
 
         Executable suffixes need an explicit confirmation first
-        (opening one runs code); a failed openUrl is reported in the
-        status bar instead of failing silently.
+        (opening one runs code); BOTH the displayed name and the stored
+        name are checked — a file shown as a document whose stored file
+        is a program must still warn. A failed openUrl is reported in
+        the status bar instead of failing silently.
         """
-        if needs_open_confirmation(display_name or str(path)):
+        displayed = display_name or str(path)
+        stored = stored_name or str(path)
+        if (needs_open_confirmation(displayed)
+                or needs_open_confirmation(stored)
+                or has_dangerous_suffix(displayed, stored)):
             answer = QMessageBox.question(
                 self, APP_NAME,
                 tr("open_exec_confirm").format(name=display_name),
@@ -1417,12 +1556,16 @@ class MainWindow(QMainWindow):
         if not stored:
             self.statusBar().showMessage(tr("err_file_gone"), 3000)
             return
-        p = self.lib.stored_path(row)
+        try:
+            p = self.lib.stored_path(row)
+        except ValueError:
+            self.statusBar().showMessage(tr("err_file_unavailable"), 3000)
+            return
         if not p.is_file():
             self.statusBar().showMessage(tr("err_file_gone"), 3000)
             self.refresh()
             return
-        self._open_stored_path(p, row["original_name"])
+        self._open_stored_path(p, row["original_name"], stored)
 
     def _update_clear_button(self, text: str) -> None:
         wanted = bool(text)
@@ -1571,7 +1714,34 @@ class MainWindow(QMainWindow):
             kind=snap["kind"], school_year=snap["school_year"],
             unclassified_only=snap["unclassified_only"], limit=TABLE_CAP)
         self._search_worker.done.connect(self._search_finished)
+        failed = getattr(self._search_worker, "failed", None)
+        if failed is not None:
+            failed.connect(self._search_failed)
         self._search_thread = start_worker(self._search_worker, parent=self)
+
+    def _search_failed(self, _message="") -> None:
+        """A failed background search keeps the last good rows on
+        screen and says so, instead of blanking the library into an
+        empty state that looks like every file was deleted."""
+        sender = self.sender()
+        current = getattr(self, "_search_worker", None)
+        if sender is not None and current is not None \
+                and sender is not current:
+            self.statusBar().showMessage(tr("search_failed"), 5000)
+            return          # a newer search owns the window now
+        self._search_worker = None
+        thread = getattr(self, "_search_thread", None)
+        self._search_thread = None
+        if thread is not None:
+            try:
+                thread.quit()
+            except Exception:
+                pass
+        self.statusBar().showMessage(tr("search_failed"), 5000)
+        pending = getattr(self, "_refresh_pending", None)
+        self._refresh_pending = None
+        if pending is not None:
+            self._start_search(pending)
 
     def _search_finished(self, rows, total, generation) -> None:
         self._search_worker = None
@@ -1601,6 +1771,9 @@ class MainWindow(QMainWindow):
     def _apply_search_rows(self, rows, total_filtered, snap) -> None:
         subject_data = snap["subject_data"]
         year = snap["school_year"]
+        # Bounded apply: never itemise more than the display cap, no
+        # matter what the caller handed us.
+        rows = list(rows)[:TABLE_CAP]
         self.last_rows = rows
         # Perf audit F2.2–F2.3: this fill runs on every debounced keystroke,
         # so mid-fill repaints are off and only column 0 carries the file id
@@ -1696,7 +1869,17 @@ class MainWindow(QMainWindow):
                 self.nav_unclassified.setText(
                     f"{base} ({i18n.num(unclassified)})" if unclassified > 0 else base
                 )
-        self._reload_nav_subjects()
+        # Coalesced shelf reload: several applies in a row schedule
+        # ONE nav reload instead of rerunning it synchronously on
+        # every refresh. The lambda looks the method up at fire time.
+        nav_timer = getattr(self, "_nav_reload_timer", None)
+        if nav_timer is None:
+            nav_timer = QTimer(self)
+            nav_timer.setSingleShot(True)
+            nav_timer.timeout.connect(
+                lambda: self._reload_nav_subjects())
+            self._nav_reload_timer = nav_timer
+        nav_timer.start(50)
 
         # If card view is currently active, re-populate cards
         if hasattr(self, "card_scroll") and self.card_scroll.isVisible():
@@ -1861,6 +2044,15 @@ class MainWindow(QMainWindow):
         self._set_hover_row(row, animate=animate, repaint=repaint)
 
     def eventFilter(self, obj, event) -> bool:
+        # A press/focus on a card selects the same file in the hidden
+        # table (by id), so edit/delete/Ctrl+E act on the focused card.
+        # Never consumed — the card still gets its own press/focus.
+        if (isinstance(obj, QWidget) and obj.objectName() == "FileCard"
+                and event.type() in (QEvent.FocusIn, QEvent.MouseButtonPress)):
+            file_id = obj.property("file_id")
+            if file_id is not None:
+                self._select_table_file(file_id)
+            return False
         if (event.type() == QEvent.MouseButtonPress
                 and event.button() == Qt.LeftButton
                 and isinstance(obj, QWidget)
@@ -1950,6 +2142,11 @@ class MainWindow(QMainWindow):
                 return
             if table.isAncestorOf(watched):  # covers the table itself
                 return
+            card_scroll = getattr(self, "card_scroll", None)
+            if card_scroll is not None and (
+                    watched is card_scroll
+                    or card_scroll.isAncestorOf(watched)):
+                return          # a card press selects by id (eventFilter)
             if isinstance(watched, QAbstractButton) and watched.menu() is not None:
                 return
         table.clearSelection()
@@ -2681,12 +2878,67 @@ class MainWindow(QMainWindow):
             "grid", p["selection_text"] if is_cards else p["muted"], 16))
         self.refresh()
 
-    def _restart_now(self) -> None:
-        """Close fully, then relaunch via the sequenced restart helper
-        (lock released before the new process spawns)."""
-        from .app import restart_application
-        self.close()
-        restart_application()
+    def _restart_now(self, spawn=None, quit_app=None) -> bool:
+        """Relaunch safely and honestly.
+
+        Parked background writers finish first (the new process must
+        never open the library while an old import is still writing
+        it), the single-instance lock is released, a fresh copy is
+        spawned, and only a successful spawn may quit this one. A
+        failed spawn tells the user and leaves the app running.
+        Steps are injectable for tests."""
+        from .app import (release_instance_lock, spawn_detached)
+        if spawn is None:
+            spawn = spawn_detached
+        if quit_app is None:
+            def quit_app():
+                self.close()
+                app = QApplication.instance()
+                if app is not None:
+                    app.quit()
+        for thread in list(LINGERING_THREADS):
+            try:
+                thread.quit()
+            except Exception:
+                pass
+            wait = getattr(thread, "wait", None)
+            for _ in range(600):
+                try:
+                    running = thread.isRunning()
+                except Exception:
+                    break
+                if not running:
+                    break
+                if wait is None:
+                    break
+                try:
+                    wait(100)
+                except Exception:
+                    break
+        try:
+            release_instance_lock(QApplication.instance())
+        except Exception:
+            pass
+        try:
+            spawned = bool(spawn())
+        except Exception:
+            spawned = False
+        if not spawned:
+            # Still sitting here with no lock and no new copy: take
+            # the lock back so a second launch cannot double-open
+            # the library, and say plainly what happened.
+            try:
+                from .app import acquire_instance_lock
+                app = QApplication.instance()
+                if app is not None:
+                    app._instance_lock = acquire_instance_lock(
+                        self.lib.root)
+            except Exception:
+                pass
+            QMessageBox.critical(self, APP_NAME, tr("restart_failed"))
+            return False
+        quit_app()
+        return True
 
     def _offer_restart_for_library_change(self) -> None:
         """The library folder only takes effect after a restart (H6):
@@ -2722,7 +2974,9 @@ class MainWindow(QMainWindow):
             # F4 (perf audit): the http/ssl/email import chain is only
             # needed when sharing actually starts
             from ..web.server import ShareServer
-            self.share_server = ShareServer(str(self.lib.root))
+            self.share_server = ShareServer(
+                str(self.lib.root),
+                read_only=bool(getattr(self, "_share_read_only", True)))
             try:
                 urls = self.share_server.start()
             except OSError as exc:
@@ -2738,25 +2992,48 @@ class MainWindow(QMainWindow):
                            f"port={self.share_server.port}")
             except sqlite3.OperationalError:
                 pass
-            # Update Fluent InfoBar banner
-            if hasattr(self, "info_bar"):
-                self.info_bar_icon.setPixmap(
-                    icons.tinted_pixmap("share-2", theme.PALETTE["accent"], 18))
-                self.info_bar_label.setText(
-                    tr("infobar_share_active").format(
-                        pin=dialogs.latin_pin_text(self.share_server.pin)))
-                self._show_info_bar()
             self._update_share_button()
             self._share_urls = list(urls)
             self._share_file_count = self._catalog_file_count()
+            self._share_new_count = 0
             self._share_watch_timer.start()
             # Modeless card: the user may close/minimise it and keep
             # working while sharing continues behind the InfoBar. It is
             # reopened from that bar (or the share toolbar button, which
             # toggles the session itself), not by exec()-ing it here.
             self._show_share_dialog()
+            # The card's mode choice (view-only vs sync) applies to the
+            # live server at once and is named in the banner.
+            dlg = getattr(self, "_share_dialog", None)
+            chosen = getattr(dlg, "read_only", None) \
+                if dlg is not None else None
+            if isinstance(chosen, bool):
+                self.share_server.read_only = chosen
+                self._share_read_only = chosen
+            if hasattr(self, "info_bar"):
+                self.info_bar_icon.setPixmap(
+                    icons.tinted_pixmap("share-2", theme.PALETTE["accent"], 18))
+                self._refresh_share_info_bar()
+                self._show_info_bar()
         else:
             self.stop_share()
+
+    def _share_mode_text(self, read_only: bool) -> str:
+        return tr("share_mode_viewonly") if read_only \
+            else tr("share_mode_sync")
+
+    def _refresh_share_info_bar(self) -> None:
+        """Banner text for the live share: PIN, current mode, and the
+        plain note that clears/deletes do not sync yet."""
+        server = getattr(self, "share_server", None)
+        if server is None or not hasattr(self, "info_bar_label"):
+            return
+        read_only = bool(getattr(server, "read_only", False))
+        self.info_bar_label.setText(
+            tr("infobar_share_active").format(
+                pin=dialogs.latin_pin_text(server.pin))
+            + f" — {self._share_mode_text(read_only)}"
+            + f" — {tr('share_clears_not_synced')}")
 
     def _update_share_button(self) -> None:
         """The toolbar button says what it will do: start sharing, or
@@ -2835,7 +3112,17 @@ class MainWindow(QMainWindow):
             self.stop_share()
             return
         count = self._catalog_file_count()
-        if count >= 0 and self._share_file_count >= 0 and count != self._share_file_count:
+        if count >= 0 and self._share_file_count >= 0 \
+                and count != self._share_file_count:
+            if count > self._share_file_count:
+                # Session-cumulative: batches add up, never reset to
+                # just the latest batch.
+                self._share_new_count = getattr(
+                    self, "_share_new_count", 0) \
+                    + (count - self._share_file_count)
+                self.statusBar().showMessage(
+                    tr("share_new_files").format(
+                        i18n.num(self._share_new_count)), 5000)
             self._share_file_count = count
             self.refresh()
 

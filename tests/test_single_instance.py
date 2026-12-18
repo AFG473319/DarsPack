@@ -75,3 +75,34 @@ def test_uncreatable_library_reports_permission_error(tmp_path, monkeypatch):
     lock, error = app_module._try_acquire_instance_lock(tmp_path / "no-access")
     assert lock is None
     assert error == QLockFile.PermissionError
+
+
+def test_smoke_helper_shows_processes_and_closes_without_exec():
+    """The hidden startup check: show the window, let one event pass run,
+    close again and report success — never the blocking event loop (the
+    fake app has no exec(), so entering it would fail here)."""
+    from darspack.ui.app import _smoke_run
+
+    order = []
+
+    class FakeWindow:
+        def show(self):
+            order.append("show")
+
+        def close(self):
+            order.append("close")
+
+    class FakeApp:
+        def processEvents(self):
+            order.append("process")
+
+    assert _smoke_run(FakeWindow(), FakeApp()) == 0
+    assert order == ["show", "process", "close"]
+
+
+def test_smoke_flag_detection():
+    from darspack.ui.app import _smoke_requested
+
+    assert _smoke_requested(["--smoke"]) is True
+    assert _smoke_requested(["-m", "darspack"]) is False
+    assert _smoke_requested([]) is False

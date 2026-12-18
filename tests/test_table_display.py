@@ -110,3 +110,86 @@ def test_copy_selected_names_and_paths(tmp_path, qapp):
         win.close()
         win.deleteLater()
         QApplication.processEvents()
+
+
+PERSIAN_DIGITS = "۰۱۲۳۴۵۶۷۸۹"
+
+
+def test_english_mode_cells_have_no_persian_digits(tmp_path, qapp):
+    """Date and year cells follow the active language: English mode shows
+    Latin digits everywhere, including the year filter labels."""
+    from darspack import i18n
+
+    i18n.set_language("en")
+    try:
+        with Library(tmp_path / "lib") as lib:
+            src = tmp_path / "notes.pdf"
+            src.write_bytes(b"notes")
+            import_file(lib, src, meta={"school_year": "1405-1406",
+                                        "kind": "جزوه"})
+            win = MainWindow(lib.root,
+                             {"language": "en", "font_size": 10,
+                              "library": str(lib.root)},
+                             tmp_path / "settings.json")
+            try:
+                win.refresh()
+                for col in (5, 6):                 # date, year
+                    text = win.table.item(0, col).text()
+                    assert not any(ch in PERSIAN_DIGITS for ch in text), text
+                year_texts = [win.year_combo.itemText(i)
+                              for i in range(win.year_combo.count())]
+                assert "1405-1406" in year_texts
+                assert not any(ch in PERSIAN_DIGITS
+                               for t in year_texts for ch in t)
+            finally:
+                win.lib.close()
+                win.close()
+                win.deleteLater()
+                QApplication.processEvents()
+    finally:
+        i18n.set_language("fa")
+
+
+def test_inline_kind_combo_labels_follow_active_language(tmp_path, qapp):
+    """The kind filter shows the active language's labels while the stored
+    filter value stays the catalogued kind."""
+    from darspack import i18n
+
+    i18n.set_language("en")
+    try:
+        win = MainWindow(tmp_path / "lib",
+                         {"language": "en", "font_size": 10,
+                          "library": str(tmp_path / "lib")},
+                         tmp_path / "settings.json")
+        try:
+            labels = [win.kind_combo.itemText(i)
+                      for i in range(win.kind_combo.count())]
+            assert i18n.tr("kind_notes") in labels
+            assert i18n.tr("kind_exam") in labels
+            values = [win.kind_combo.itemData(i)
+                      for i in range(win.kind_combo.count())]
+            assert "جزوه" in values and "نمونه‌سوال" in values
+        finally:
+            win.lib.close()
+            win.close()
+            win.deleteLater()
+            QApplication.processEvents()
+    finally:
+        i18n.set_language("fa")
+
+
+def test_jalali_datetime_includes_time_of_day():
+    """Activity stamps need a time of day, not only the date — and the
+    digits follow the active language like every other number."""
+    from darspack import i18n
+    from darspack.ui.main_window import jalali_datetime
+
+    i18n.set_language("fa")
+    try:
+        assert jalali_datetime("2026-10-24T13:05:00") == "۱۴۰۵/۰۸/۰۲ ۱۳:۰۵"
+    finally:
+        i18n.set_language("en")
+    try:
+        assert jalali_datetime("2026-10-24T13:05:00") == "1405/08/02 13:05"
+    finally:
+        i18n.set_language("fa")

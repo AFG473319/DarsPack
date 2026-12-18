@@ -1653,7 +1653,7 @@ def test_toggle_share_bind_failure_resets_state(window, monkeypatch):
                         lambda *a, **kw: boxes.append("crit"))
 
     class BusyServer:
-        def __init__(self, root):
+        def __init__(self, root, **kwargs):
             pass
 
         def start(self):
@@ -2003,3 +2003,395 @@ def test_detect_setting_reaches_the_import_worker(window, monkeypatch):
     window.settings["detect_from_content"] = True
     window.run_import_worker(["y.pdf"])
     assert captured[-1]["detect"] is True
+
+
+# --- invalid stored names stay safe in the window ----------------------------
+
+def _table_row_index(win, file_id):
+    from PySide6.QtCore import Qt as _Qt
+    for r in range(win.table.rowCount()):
+        item = win.table.item(r, 0)
+        if item is not None and item.data(_Qt.UserRole) == file_id:
+            return r
+    return -1
+
+
+def _seed_invalid_stored_row(window):
+    """One healthy file plus one whose catalog stored_name cannot be
+    resolved inside files/ (a separator is not a plain file name)."""
+    from darspack.core.importer import import_file
+    good = window.lib.root.parent / "good.pdf"
+    good.write_bytes(b"good")
+    bad = window.lib.root.parent / "bad.pdf"
+    bad.write_bytes(b"bad")
+    import_file(window.lib, good)
+    result = import_file(window.lib, bad)
+    with window.lib.conn:
+        window.lib.conn.execute(
+            "UPDATE files SET stored_name='../evil.pdf' WHERE id=?",
+            (result.file_id,))
+    window.refresh()
+    return result.file_id
+
+
+def test_open_invalid_stored_name_shows_unavailable(window):
+    from darspack.i18n import tr
+    bad_id = _seed_invalid_stored_row(window)
+    window.table.selectRow(_table_row_index(window, bad_id))
+    window.open_selected_file()       # must not raise
+    assert window.statusBar().currentMessage() == tr("err_file_unavailable")
+
+
+def test_reveal_invalid_stored_name_shows_unavailable(window):
+    from darspack.i18n import tr
+    bad_id = _seed_invalid_stored_row(window)
+    window.table.selectRow(_table_row_index(window, bad_id))
+    window.reveal_selected_file()     # must not raise
+    assert window.statusBar().currentMessage() == tr("err_file_unavailable")
+
+
+def test_copy_paths_skips_invalid_stored_names(window):
+    from PySide6.QtWidgets import QApplication
+    _seed_invalid_stored_row(window)
+    window.table.selectAll()
+    window.copy_selected_paths()
+    text = QApplication.clipboard().text()
+    assert "evil" not in text
+    assert ".." not in text
+    assert text.strip()           # the healthy file's path is still copied
+
+
+def test_delete_invalid_stored_name_removes_catalog_row(window):
+    bad_id = _seed_invalid_stored_row(window)
+    window.delete_file(bad_id)        # confirmation stubbed to Yes
+    assert window.lib.conn.execute(
+        "SELECT COUNT(*) c FROM files WHERE id=?", (bad_id,)
+    ).fetchone()["c"] == 0
+    assert window.table.rowCount() == 1      # the healthy file remains listed
+
+
+# --- opening checks the stored suffix, not only the displayed name ----------
+
+def test_open_warns_when_stored_suffix_is_executable(window, monkeypatch):
+    from darspack.core.importer import import_file
+    from darspack.i18n import tr
+    src = window.lib.root.parent / "report.pdf"
+    src.write_bytes(b"report")
+    result = import_file(window.lib, src)
+    with window.lib.conn:
+        window.lib.conn.execute(
+            "UPDATE files SET stored_name='000777.exe' WHERE id=?",
+            (result.file_id,))
+    (window.lib.files_dir / "000777.exe").write_bytes(b"MZ")
+    window.refresh()
+    window.table.selectRow(_table_row_index(window, result.file_id))
+
+    asked = []
+    opened = []
+    monkeypatch.setattr(
+        QMessageBox, "question",
+        staticmethod(lambda *a, **k: asked.append(a) or QMessageBox.No))
+    monkeypatch.setattr(mw_module.QDesktopServices, "openUrl",
+                        lambda url: opened.append(url) or True)
+    window.open_selected_file()
+    assert len(asked) == 1                     # warned before opening
+    assert asked[0][2] == tr("open_exec_confirm").format(name="report.pdf")
+    assert opened == []                        # «No» kept it closed
+
+
+def test_open_normal_pdf_does_not_warn(window, monkeypatch):
+    from darspack.core.importer import import_file
+    src = window.lib.root.parent / "notes.pdf"
+    src.write_bytes(b"notes")
+    result = import_file(window.lib, src)
+    window.refresh()
+    window.table.selectRow(_table_row_index(window, result.file_id))
+
+    asked = []
+    opened = []
+    monkeypatch.setattr(
+        QMessageBox, "question",
+        staticmethod(lambda *a, **k: asked.append(a) or QMessageBox.Yes))
+    monkeypatch.setattr(mw_module.QDesktopServices, "openUrl",
+                        lambda url: opened.append(url) or True)
+    window.open_selected_file()
+    assert asked == []
+    assert len(opened) == 1
+
+
+# --- a failed background search keeps the last good rows ---------------------
+
+def test_search_failure_keeps_rows_and_shows_error(window):
+    from darspack.core.importer import import_file
+    from darspack.i18n import tr
+    for name in ("one.pdf", "two.pdf"):
+        src = window.lib.root.parent / name
+        src.write_bytes(name.encode())
+        import_file(window.lib, src)
+    window.refresh()
+    shown_before = [r["id"] for r in window.last_rows]
+    window._search_failed("database exploded")
+    assert [r["id"] for r in window.last_rows] == shown_before
+    assert window.table.rowCount() == len(shown_before)
+    assert window.statusBar().currentMessage() == tr("search_failed")
+
+
+def test_search_worker_failure_signal_is_connected(window, monkeypatch):
+    """The worker may carry a `failed` signal; when it does, the window
+    listens to it (looked up defensively, so a worker without the signal
+    still works)."""
+    from darspack.core.importer import import_file
+    from darspack.i18n import tr
+    import darspack.ui.workers as workers_module
+    src = window.lib.root.parent / "one.pdf"
+    src.write_bytes(b"one")
+    import_file(window.lib, src)
+    window.refresh()
+
+    class FakeSearchWorker(QObject):
+        done = Signal(object, int, int)
+        failed = Signal(str)
+
+        def __init__(self, root, generation, **kwargs):
+            super().__init__()
+            self.generation = generation
+
+    class _FakeThread:
+        def isRunning(self):
+            return False
+
+        def quit(self):
+            pass
+
+        def wait(self, timeout=None):
+            return True
+
+    monkeypatch.setattr(workers_module, "SearchWorker", FakeSearchWorker)
+    monkeypatch.setattr(mw_module, "start_worker",
+                        lambda worker, parent=None: _FakeThread())
+    window._start_search(window._filter_snapshot())
+    worker = window._search_worker
+    worker.failed.emit("boom")
+    assert window.statusBar().currentMessage() == tr("search_failed")
+    assert window.table.rowCount() == 1         # last good rows stay
+
+
+# --- applying search results stays bounded -----------------------------------
+
+def _fake_row(fid):
+    return {"id": fid, "original_name": f"f{fid}.pdf", "subject_name": None,
+            "chapter": None, "lesson": None, "kind": None,
+            "size_bytes": 10, "imported_at": "2026-10-24T12:00:00",
+            "school_year": None, "stored_name": f"{fid:06d}.pdf",
+            "available": 1}
+
+
+def test_apply_search_rows_caps_itemised_rows(window):
+    from darspack import i18n
+    from darspack.i18n import tr
+    snap = {"subject_data": None, "school_year": None, "query": "",
+            "kind": None, "subject_id": None, "unclassified_only": False}
+    rows = [_fake_row(i + 1) for i in range(2500)]
+    window._apply_search_rows(rows, 2500, snap)
+    assert window.table.rowCount() == mw_module.TABLE_CAP
+    assert len(window.last_rows) == mw_module.TABLE_CAP
+    assert window.count_label.text() == tr("status_files_capped").format(
+        shown=i18n.num(mw_module.TABLE_CAP), total=i18n.num(2500))
+
+
+def test_nav_subject_reload_is_coalesced(window, qapp):
+    """Several applies in a row must schedule ONE shelf reload, not rerun
+    it synchronously on every apply."""
+    from darspack.core.importer import import_file
+    src = window.lib.root.parent / "one.pdf"
+    src.write_bytes(b"one")
+    import_file(window.lib, src)
+    window.refresh()
+    snap = window._filter_snapshot()
+    rows = list(window.last_rows)
+
+    timer = getattr(window, "_nav_reload_timer", None)
+    if timer is not None:
+        timer.stop()
+    calls = []
+    window._reload_nav_subjects = lambda: calls.append(1)
+    window._apply_search_rows(rows, len(rows), snap)
+    window._apply_search_rows(rows, len(rows), snap)
+    assert calls == []                          # nothing ran synchronously
+    qapp.processEvents()
+    assert calls == [1]                         # one coalesced reload
+
+
+# --- restart: spawn checked, old writers waited out ---------------------------
+
+def test_restart_failed_spawn_warns_and_does_not_quit(window, monkeypatch):
+    from darspack.i18n import tr
+    boxes = []
+    monkeypatch.setattr(
+        QMessageBox, "critical",
+        staticmethod(lambda *a, **k: boxes.append(a) or QMessageBox.Ok))
+    quit_calls = []
+    result = window._restart_now(spawn=lambda: False,
+                                 quit_app=lambda: quit_calls.append(1))
+    assert result is False
+    assert quit_calls == []                     # app path did not quit
+    assert boxes and boxes[0][2] == tr("restart_failed")
+
+
+def test_restart_waits_for_parked_thread_before_spawn(window, monkeypatch):
+    order = []
+
+    class FakeThread:
+        def __init__(self):
+            self.calls = 0
+            self._running = True
+
+        def isRunning(self):
+            return self._running
+
+        def quit(self):
+            order.append("quit")
+
+        def wait(self, timeout=None):
+            self.calls += 1
+            order.append("wait")
+            if self.calls >= 2:
+                self._running = False
+            return not self._running
+
+    fake = FakeThread()
+    monkeypatch.setattr(mw_module, "LINGERING_THREADS", [fake])
+    spawned_when_finished = []
+
+    def spawn():
+        order.append("spawn")
+        spawned_when_finished.append(not fake.isRunning())
+        return True
+
+    quit_calls = []
+    result = window._restart_now(spawn=spawn,
+                                 quit_app=lambda: quit_calls.append(1))
+    assert result is True
+    assert quit_calls == [1]
+    assert spawned_when_finished == [True]      # spawn saw a finished thread
+    assert order[-1] == "spawn" and "wait" in order[:-1]
+
+
+# --- sharing: mode choice reaches the server, count is cumulative ------------
+
+class _FakeShareServer:
+    captured: dict = {}
+
+    def __init__(self, root, read_only=True, **kwargs):
+        type(self).captured = {"read_only": read_only}
+        self.pin = "123456"
+        self.port = 9
+        self.read_only = read_only
+        self._running = False
+
+    def start(self):
+        self._running = True
+        return ["http://127.0.0.1:9/"]
+
+    def is_running(self):
+        return self._running
+
+    def stop(self):
+        self._running = False
+
+
+def test_share_passes_read_only_choice_and_names_the_mode(window, monkeypatch):
+    from PySide6.QtCore import QObject as _QObject
+    from darspack.i18n import tr
+
+    class FakeShareDialog(_QObject):
+        read_only = False                       # the other mode chosen
+
+        def __init__(self, parent, server, urls, on_close=None):
+            super().__init__(parent)
+            self.server = server
+
+        def show(self):
+            pass
+
+        def raise_(self):
+            pass
+
+        def activateWindow(self):
+            pass
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr("darspack.web.server.ShareServer", _FakeShareServer)
+    monkeypatch.setattr(mw_module.dialogs, "ShareDialog", FakeShareDialog)
+    try:
+        window.toggle_share()
+        # the view-only default reaches the constructor …
+        assert _FakeShareServer.captured["read_only"] is True
+        # … and the dialog's own choice is applied to the live server
+        assert window.share_server.read_only is False
+        text = window.info_bar_label.text()
+        assert tr("share_mode_sync") in text
+        assert tr("share_clears_not_synced") in text
+    finally:
+        window.stop_share(sync=True)
+
+
+def test_share_new_files_counter_is_session_cumulative(window):
+    from darspack import i18n
+    from darspack.core.importer import import_file
+    from darspack.i18n import tr
+    for name in ("a.pdf", "b.pdf", "c.pdf"):
+        src = window.lib.root.parent / name
+        src.write_bytes(name.encode())
+        import_file(window.lib, src)
+    server = _FakeShareServer(str(window.lib.root))
+    server._running = True
+    window.share_server = server
+    window._share_file_count = 1                # baseline when sharing began
+    window._share_new_count = 0
+    try:
+        window._check_share_session()
+        assert window._share_new_count == 2
+        src = window.lib.root.parent / "d.pdf"
+        src.write_bytes(b"d")
+        import_file(window.lib, src)
+        window._check_share_session()
+        assert window._share_new_count == 3     # batches add up, never reset
+        assert window.statusBar().currentMessage() == \
+            tr("share_new_files").format(i18n.num(3))
+    finally:
+        window.share_server = None
+
+
+# --- accessible names and real checked state ---------------------------------
+
+def test_toggle_controls_have_names_and_checked_state(window):
+    for btn in (window.clear_search_button, window.more_button,
+                window.btn_view_table, window.btn_view_cards,
+                window.nav_all, window.nav_unclassified, window.nav_trash):
+        assert btn.accessibleName(), btn.objectName()
+    assert window.btn_view_table.isCheckable()
+    assert window.btn_view_table.isChecked()
+    assert window.btn_view_cards.isCheckable()
+    assert not window.btn_view_cards.isChecked()
+
+    window._set_view_mode("cards")
+    assert window.btn_view_cards.isChecked()
+    assert not window.btn_view_table.isChecked()
+    window._set_view_mode("table")
+
+    assert window.nav_all.isCheckable() and window.nav_all.isChecked()
+    window._select_nav_filter(-1, None)
+    assert window.nav_unclassified.isChecked()
+    assert not window.nav_all.isChecked()
+
+
+# --- small screens: the minimum size fits the available screen ----------------
+
+def test_minimum_size_helper_caps_to_available_screen():
+    from darspack.ui.main_window import capped_minimum_size
+    assert capped_minimum_size(1920, 1080) == (1000, 600)
+    assert capped_minimum_size(800, 480) == (768, 448)
+    assert capped_minimum_size(320, 240) == (320, 240)
