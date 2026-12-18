@@ -416,6 +416,10 @@ STRINGS = {
         "chapter_word": "فصل",
         "lesson_word": "درس",
         "err_changed_elsewhere": "این اطلاعات از وقتی باز شد در جای دیگری تغییر کرده است؛ پنجره را ببندید و دوباره باز کنید.",
+        "err_import_file": "«{name}» وارد نشد.",
+        "err_search_failed": "جست‌وجو انجام نشد؛ دوباره تلاش کنید.",
+        "pkg_too_many_members": "این بسته بیش از حد فایل دارد: {count} فایل (حداکثر {cap}).",
+        "pkg_import_refused": "بسته معتبر نیست و وارد نشد.",
     },
     "en": {
         "app_title": "DarsPack",
@@ -821,6 +825,10 @@ STRINGS = {
         "chapter_word": "Chapter",
         "lesson_word": "Lesson",
         "err_changed_elsewhere": "This info changed elsewhere since this window opened; close and reopen it.",
+        "err_import_file": "{name} could not be imported.",
+        "err_search_failed": "Search failed; please try again.",
+        "pkg_too_many_members": "This package has too many files: {count} (maximum {cap}).",
+        "pkg_import_refused": "The package is not valid and was not imported.",
     },
 }
 

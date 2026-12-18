@@ -10,20 +10,23 @@ atomic JSON writes, package size checks, ``.zip`` suffix handling).
 from __future__ import annotations
 
 import os
-import re
 import shutil
 import sqlite3
 import tempfile
 import zipfile
 from pathlib import Path
 
+from ..core.content_safety import DANGEROUS_SUFFIXES, has_dangerous_suffix
 from ..i18n import tr
 
-# Suffixes that run code when opened with the OS default handler.
-EXECUTABLE_SUFFIXES = frozenset({
-    ".exe", ".msi", ".bat", ".cmd", ".ps1", ".com", ".scr", ".jar",
-    ".hta", ".lnk",
-})
+# Suffixes that run code when opened with the OS default handler: the
+# one shared set from core.content_safety (network/package ingress and
+# the open confirmation all judge by the same list).
+EXECUTABLE_SUFFIXES = DANGEROUS_SUFFIXES
+
+# Free-space reserve every package space check keeps spare on each
+# volume it examines, on top of the bytes the work itself needs.
+SPACE_RESERVE_BYTES = 64 * 1024 * 1024
 
 
 def user_error_text(exc) -> str:
@@ -37,6 +40,8 @@ def user_error_text(exc) -> str:
         return tr("err_unexpected")
     if isinstance(exc, NotEnoughSpaceError):
         return tr("err_disk_full")
+    if isinstance(exc, TooManyMembersError):
+        return too_many_members_text(exc)
     if isinstance(exc, PermissionError):
         return tr("err_permission")
     if isinstance(exc, FileNotFoundError):
@@ -58,10 +63,15 @@ def user_error_text(exc) -> str:
     return tr("err_unexpected")
 
 
-def needs_open_confirmation(name) -> bool:
-    """True when opening `name` would run code on this machine."""
-    suffix = Path(str(name)).suffix.lower()
-    return suffix in EXECUTABLE_SUFFIXES
+def needs_open_confirmation(*names) -> bool:
+    """True when opening any of `names` would run code on this machine.
+
+    Accepts one name (the historical call shape) or several — callers
+    pass the display name and, when available, the stored name; either
+    one ending in a dangerous suffix is enough to ask first.
+    """
+    return has_dangerous_suffix(
+        *[str(name) for name in names if name is not None])
 
 
 def atomic_write_text(path, text: str) -> None:
@@ -111,19 +121,98 @@ class NotEnoughSpaceError(OSError):
         self.free = free
 
 
-def check_package_space(zip_path, dest_dir) -> int:
-    """Refuse a package whose contents do not fit on the target disk.
+def _volume_key(path):
+    """Identity of the volume holding `path` (its nearest existing ancestor)."""
+    candidate = Path(path)
+    try:
+        candidate = candidate.resolve()
+    except OSError:
+        pass
+    if candidate.drive:
+        return candidate.drive.upper()
+    current = candidate
+    while not current.exists() and current != current.parent:
+        current = current.parent
+    try:
+        return f"dev{os.stat(current).st_dev}"
+    except OSError:
+        return str(candidate.anchor)
 
-    Returns the uncompressed total when it fits. Raises
-    NotEnoughSpaceError before anything is extracted. `dest_dir` only
-    needs to exist on the target volume (its parent is fine too) —
-    shutil.disk_usage resolves the volume either way.
+
+def _free_bytes(path) -> int:
+    candidate = Path(path)
+    while not candidate.exists() and candidate != candidate.parent:
+        candidate = candidate.parent
+    return shutil.disk_usage(candidate).free
+
+
+def check_space_for_sizes(declared: int, dest_dir, library_dir=None,
+                          reserve: int | None = None) -> int:
+    """Refuse unless both volumes can hold the whole operation.
+
+    `declared` is the package's total uncompressed size. The extraction
+    volume must hold twice that plus the reserve (the extracted copies
+    and the copies the import then makes of them); the library volume
+    must hold the declared size plus the reserve. When both dirs are on
+    the same volume the reserve is counted once and the extraction
+    requirement (which already includes the imported copies) decides.
+    Returns `declared`; raises NotEnoughSpaceError otherwise.
     """
-    needed = package_uncompressed_size(zip_path)
-    free = shutil.disk_usage(dest_dir).free
-    if needed > free:
-        raise NotEnoughSpaceError(needed, free)
-    return needed
+    if reserve is None:
+        reserve = SPACE_RESERVE_BYTES
+    declared = max(0, int(declared))
+    extraction_needed = 2 * declared + reserve
+    free_extract = _free_bytes(dest_dir)
+    if library_dir is not None \
+            and _volume_key(dest_dir) != _volume_key(library_dir):
+        library_needed = declared + reserve
+        free_library = _free_bytes(library_dir)
+        if free_library < library_needed:
+            raise NotEnoughSpaceError(library_needed, free_library)
+        if free_extract < extraction_needed:
+            raise NotEnoughSpaceError(extraction_needed, free_extract)
+        return declared
+    if free_extract < extraction_needed:
+        raise NotEnoughSpaceError(extraction_needed, free_extract)
+    return declared
+
+
+class TooManyMembersError(ValueError):
+    """The package carries more members than the core cap allows."""
+
+    def __init__(self, count: int, cap: int):
+        super().__init__(count, cap)
+        self.count = count
+        self.cap = cap
+
+
+def too_many_members_text(exc: TooManyMembersError) -> str:
+    """Localized refusal text for a member-count overflow."""
+    from ..i18n import num
+    return tr("pkg_too_many_members").format(
+        count=num(exc.count), cap=num(exc.cap))
+
+
+def check_package_space(zip_path, dest_dir, library_dir=None,
+                        reserve: int | None = None) -> int:
+    """Refuse a package that does not fit, before anything is extracted.
+
+    Returns the total uncompressed size when it fits. Raises
+    TooManyMembersError past the core member cap and
+    NotEnoughSpaceError when either volume is short (see
+    check_space_for_sizes). `dest_dir`/`library_dir` only need an
+    existing ancestor on their volume — the nearest one is measured.
+    """
+    from ..core import manifest as manifest_core
+
+    with zipfile.ZipFile(zip_path) as zf:
+        infos = zf.infolist()
+    cap = manifest_core.MAX_PACKAGE_MEMBERS
+    if len(infos) > cap:
+        raise TooManyMembersError(len(infos), cap)
+    declared = sum(info.file_size for info in infos)
+    return check_space_for_sizes(
+        declared, dest_dir, library_dir=library_dir, reserve=reserve)
 
 
 def not_enough_space_text(exc: NotEnoughSpaceError, format_size=None) -> str:
@@ -132,14 +221,6 @@ def not_enough_space_text(exc: NotEnoughSpaceError, format_size=None) -> str:
     fmt = format_size or (lambda n: num(n))
     return tr("pkg_not_enough_space").format(
         need=fmt(exc.needed), free=fmt(exc.free))
-
-
-_PACKAGE_PREFIX_RE = re.compile(r"^\d+\s*-\s*")
-
-
-def strip_package_prefix(name: str) -> str:
-    """Drop the ``NNN - `` numbering a package adds to stored names."""
-    return _PACKAGE_PREFIX_RE.sub("", name, count=1)
 
 
 def cap_size_to_screen(width: int, height: int, min_width: int,

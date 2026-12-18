@@ -221,3 +221,194 @@ def test_export_worker_error_preserves_preexisting_destination(tmp_path, qapp):
         assert out.read_bytes() == b"keep-my-bytes"
     finally:
         lib.close()
+
+
+# --- extraction worker: space policy, cancel inside a member, metas ----------
+
+
+def _zip_with_member(tmp_path, name="files/big.pdf", size=5000):
+    pkg = tmp_path / "pkg.zip"
+    with zipfile.ZipFile(pkg, "w") as zf:
+        zf.writestr(name, b"x" * size)
+    return pkg
+
+
+def _run_extract_direct(worker):
+    payloads = []
+    worker.done.connect(lambda result: payloads.append(result))
+    worker.run()
+    assert payloads
+    return payloads[0]
+
+
+def _fake_volumes(monkeypatch, tmp_path, free_extract, free_library,
+                  same_volume=False):
+    """Pin the space verdict: small reserve, per-volume free space.
+
+    The library volume is identified by its real path; the extraction
+    temp folder is whatever remains.
+    """
+    import shutil as shutil_mod
+    from types import SimpleNamespace
+
+    import darspack.ui.user_errors as user_errors
+
+    library_dir = tmp_path / "library"
+    library_dir.mkdir(exist_ok=True)
+    monkeypatch.setattr(user_errors, "SPACE_RESERVE_BYTES", 100)
+    if same_volume:
+        monkeypatch.setattr(user_errors, "_volume_key", lambda p: "same")
+    else:
+        monkeypatch.setattr(
+            user_errors, "_volume_key",
+            lambda p: "lib" if str(p) == str(library_dir) else "extract")
+
+    def fake_usage(path):
+        path_text = str(path)
+        if "library" in path_text or path_text == str(library_dir):
+            free = free_library
+        else:
+            free = free_extract
+        return SimpleNamespace(total=10**12, used=0, free=free)
+
+    monkeypatch.setattr(shutil_mod, "disk_usage", fake_usage)
+    return library_dir
+
+
+def test_extract_refuses_space_that_fits_extraction_but_not_import(
+        tmp_path, qapp, monkeypatch):
+    """Declared 5000 + reserve 100: extraction alone would fit in 6000,
+    but extraction+import needs twice the declared size plus reserve."""
+    from darspack.ui.workers import PackageExtractWorker
+
+    library_dir = _fake_volumes(monkeypatch, tmp_path,
+                                free_extract=6000, free_library=10**9)
+    worker = PackageExtractWorker(_zip_with_member(tmp_path),
+                                  {}, library_root=library_dir)
+    result = _run_extract_direct(worker)
+    assert "error" in result and "tmp" not in result
+    assert result["needed"] == 2 * 5000 + 100
+    assert result["declared_bytes"] == 5000
+
+
+def test_extract_refuses_when_library_volume_is_short(
+        tmp_path, qapp, monkeypatch):
+    from darspack.ui.workers import PackageExtractWorker
+
+    library_dir = _fake_volumes(monkeypatch, tmp_path,
+                                free_extract=10**9, free_library=5099)
+    worker = PackageExtractWorker(_zip_with_member(tmp_path),
+                                  {}, library_root=library_dir)
+    result = _run_extract_direct(worker)
+    assert "error" in result and "tmp" not in result
+    assert result["needed"] == 5000 + 100       # declared + reserve
+
+
+def test_extract_same_volume_counts_the_reserve_once(
+        tmp_path, qapp, monkeypatch):
+    import shutil as shutil_mod
+
+    from darspack.ui.workers import PackageExtractWorker
+
+    library_dir = _fake_volumes(monkeypatch, tmp_path,
+                                free_extract=2 * 5000 + 100,
+                                free_library=2 * 5000 + 100,
+                                same_volume=True)
+    worker = PackageExtractWorker(_zip_with_member(tmp_path),
+                                  {}, library_root=library_dir)
+    result = _run_extract_direct(worker)
+    try:
+        assert result.get("space_ok") is True   # 2x+reserve suffices once
+    finally:
+        if "tmp" in result:
+            shutil_mod.rmtree(result["tmp"], ignore_errors=True)
+
+    monkeypatch.setattr(
+        shutil_mod, "disk_usage",
+        lambda p: type("U", (), {"free": 2 * 5000 + 99})())
+    worker2 = PackageExtractWorker(_zip_with_member(tmp_path),
+                                   {}, library_root=library_dir)
+    result2 = _run_extract_direct(worker2)
+    assert "error" in result2 and "tmp" not in result2
+
+
+def test_extract_cancel_inside_one_huge_member(tmp_path, qapp):
+    """Cancel lands while the single member is still streaming: the
+    worker stops mid-member and leaves no temp folder behind."""
+    from darspack.ui.workers import PackageExtractWorker
+
+    pkg = _zip_with_member(tmp_path, name="files/big.bin", size=4_000_000)
+    worker = PackageExtractWorker(pkg, {})
+    worker.progress.connect(lambda *_a: worker.cancel())
+    result = _run_extract_direct(worker)
+    assert result.get("cancelled") is True
+    assert "tmp" not in result
+
+
+def test_extract_reads_metas_in_worker_thread(tmp_path, qapp):
+    """No metas handed in: the worker reads the manifest itself and
+    returns one entry per member, keyed by its archived path."""
+    import hashlib
+    import json
+    import shutil as shutil_mod
+    from pathlib import Path
+
+    from darspack.ui.workers import PackageExtractWorker
+
+    pkg = tmp_path / "many.zip"
+    entries = []
+    with zipfile.ZipFile(pkg, "w") as zf:
+        for i in range(40):
+            data = f"content-{i}".encode()
+            arc = f"files/{i + 1:03d} - فایل {i}.pdf"
+            entries.append({
+                "name": f"فایل {i}.pdf", "path": arc,
+                "sha256": hashlib.sha256(data).hexdigest(),
+                "size": len(data), "kind": "جزوه"})
+            zf.writestr(arc, data)
+        zf.writestr("manifest.json", json.dumps(
+            {"format": "darspack-package", "version": 1, "files": entries},
+            ensure_ascii=False).encode("utf-8"))
+
+    worker = PackageExtractWorker(pkg)
+    payloads = []
+    worker.done.connect(lambda result: payloads.append(result))
+    from darspack.ui.workers import start_worker
+    thread = start_worker(worker)
+    # join via the same poll loop shape as _run_worker
+    from PySide6.QtCore import QEventLoop, QTimer
+    loop = QEventLoop()
+    deadline = QTimer(); deadline.setSingleShot(True)
+    deadline.timeout.connect(loop.quit); deadline.start(30000)
+    poll = QTimer(); poll.setInterval(10)
+    poll.timeout.connect(lambda: loop.quit() if payloads else None)
+    poll.start(); loop.exec(); poll.stop(); deadline.stop()
+    assert payloads, "extract done never emitted"
+    import shiboken6
+    if shiboken6.isValid(thread):
+        thread.quit()
+        thread.wait(5000)
+    result = payloads[0]
+    try:
+        assert len(result["metas"]) == 40
+        assert result["metas"]["001 - فایل 0.pdf"]["name"] == "فایل 0.pdf"
+        extracted = (
+            Path(result["tmp"]) / "files" / "001 - فایل 0.pdf")
+        assert extracted.is_file()      # archived name kept verbatim
+    finally:
+        shutil_mod.rmtree(result.get("tmp", ""), ignore_errors=True)
+
+
+def test_extract_member_cap_from_core_constants(tmp_path, qapp, monkeypatch):
+    import darspack.core.manifest as manifest_core
+    from darspack.ui.workers import PackageExtractWorker
+
+    monkeypatch.setattr(manifest_core, "MAX_PACKAGE_MEMBERS", 3)
+    pkg = tmp_path / "pkg.zip"
+    with zipfile.ZipFile(pkg, "w") as zf:
+        for i in range(5):
+            zf.writestr(f"files/f{i}.pdf", b"x")
+    worker = PackageExtractWorker(pkg, {})
+    result = _run_extract_direct(worker)
+    assert "error" in result and "tmp" not in result
+    assert result["count"] == 5 and result["cap"] == 3

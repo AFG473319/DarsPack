@@ -888,7 +888,7 @@ QWidget#FilterBar { background: transparent; border: none; }
 /* Fluent Windows 11 Navigation Rail */
 QWidget#NavRail {
     background: $nav_bg;
-    border-left: 1px solid $nav_border_line;
+    border-$nav_rail_side: 1px solid $nav_border_line;
 }
 QToolButton#NavItem {
     background: transparent;
@@ -898,7 +898,7 @@ QToolButton#NavItem {
     padding: 6px 14px;
     font-size: 9.5pt;
     font-weight: 500;
-    text-align: right;
+    text-align: $nav_text_align;
 }
 QToolButton#NavItem:hover {
     background: $nav_hover_bg;
@@ -1038,12 +1038,12 @@ QFrame#SegmentGroup QToolButton#SegmentBtn[active="true"] {
 QFrame#InfoBar {
     background: $surface_2;
     border: 1px solid $border;
-    border-right: 4px solid $accent;
+    border-$infobar_side: 4px solid $accent;
     border-radius: 8px;
     padding: 6px 14px;
 }
 QFrame#InfoBar[type="success"] {
-    border-right: 4px solid $success;
+    border-$infobar_side: 4px solid $success;
 }
 QLabel#InfoBarText {
     color: $text;
@@ -1562,7 +1562,7 @@ QHeaderView::section:last {
     $header_last_border
 }
 QHeaderView::section:vertical {
-    background: $header; color: $muted; border: none; border-left: 1px solid $border;
+    background: $header; color: $muted; border: none; border-$vheader_side: 1px solid $border;
 }
 QTableCornerButton::section { background: $surface; border: none; }
 QAbstractScrollArea::corner { background: $surface; border: none; }
@@ -1701,13 +1701,47 @@ def scaled_int(value: int, font_size: float | None = None) -> int:
 _FONT_SIZE_RE = re.compile(r"(font-size:\s*)(\d+(?:\.\d+)?)pt\b")
 
 
-def build_qss(palette: dict | None = None, font_size: float | None = None) -> str:
+def _qss_is_rtl(direction=None) -> bool:
+    """Whether the stylesheet must be built for right-to-left layout.
+
+    An explicit `direction` (Qt.LayoutDirection or "rtl"/"ltr") wins;
+    otherwise the application's layout direction decides, so the
+    sheet follows the direction apply_theme() runs under. Before any
+    application exists the UI language is the fallback (Persian-first
+    RTL, matching the historical default).
+    """
+    if direction is not None:
+        if isinstance(direction, str):
+            return direction.strip().lower() in (
+                "rtl", "right", "righttoleft", "right-to-left")
+        return direction == Qt.LayoutDirection.RightToLeft
+    app = QApplication.instance()
+    if app is not None:
+        try:
+            return app.layoutDirection() == Qt.LayoutDirection.RightToLeft
+        except Exception:
+            pass
+    try:
+        from .. import i18n
+        return i18n.language() == "fa"
+    except Exception:
+        return True
+
+
+def build_qss(palette: dict | None = None, font_size: float | None = None,
+              direction=None) -> str:
     """The whole stylesheet, with optional palette overrides.
 
     `font_size` (the user's setting) scales every font-size in the sheet
     proportionally: an explicit QSS size overrides the application font,
     so scaling the sheet is what makes the setting reach the nav rail,
     titles, chips, dialogs — the whole UI, not just plain widgets.
+
+    Direction-sensitive rules (nav rail edge, nav text alignment, the
+    InfoBar accent edge, the vertical header edge and the asymmetric
+    paddings) are generated for the application's layout direction —
+    read from QApplication.layoutDirection() when `direction` is not
+    given — so LTR and RTL both render on the correct side.
     """
     values = dict(PALETTE)
     values.update(METRICS)
@@ -1718,14 +1752,16 @@ def build_qss(palette: dict | None = None, font_size: float | None = None) -> st
     values["chevron_down_icon"] = str(chevron_down_icon).replace("\\", "/")
     chevron_up_icon = asset_path("icons/chevron-up-muted.svg")
     values["chevron_up_icon"] = str(chevron_up_icon).replace("\\", "/")
-    try:
-        from .. import i18n
-        is_fa = (i18n.language() == "fa")
-    except Exception:
-        is_fa = True
-    values["menu_item_padding"] = "6px 14px 6px 14px" if is_fa else "6px 32px 6px 14px"
-    values["nav_badge_padding"] = "6px 16px 6px 38px" if is_fa else "6px 38px 6px 16px"
-    values["filter_dropdown_padding"] = "3px 10px 3px 26px" if is_fa else "3px 26px 3px 10px"
+    is_rtl = _qss_is_rtl(direction)
+    values["menu_item_padding"] = "6px 14px 6px 14px" if is_rtl else "6px 32px 6px 14px"
+    values["nav_badge_padding"] = "6px 16px 6px 38px" if is_rtl else "6px 38px 6px 16px"
+    values["filter_dropdown_padding"] = "3px 10px 3px 26px" if is_rtl else "3px 26px 3px 10px"
+    # The rail's inner edge faces the content: its left edge in RTL
+    # (rail on the right), its right edge in LTR (rail on the left).
+    values["nav_rail_side"] = "left" if is_rtl else "right"
+    values["nav_text_align"] = "right" if is_rtl else "left"
+    values["infobar_side"] = "right" if is_rtl else "left"
+    values["vheader_side"] = "left" if is_rtl else "right"
     values["combo_dropdown_pos"] = "center right"
     # Qt's :first/:last header pseudo-states follow VISUAL order (leftmost
     # section on screen), not logical column order — in RTL the leftmost

@@ -19,21 +19,25 @@ that never comes (the "stuck on importing" bug, 2026-10-24).
 """
 from __future__ import annotations
 
+import inspect
 import shutil
 import tempfile
 import traceback
+import urllib.request
 import zipfile
 from datetime import datetime
 from pathlib import Path
+from urllib.parse import urljoin, urlsplit
 
 from PySide6.QtCore import QObject, QThread, Signal, Slot
 
 from .user_errors import (
-    NotEnoughSpaceError, check_package_space, not_enough_space_text,
-    strip_package_prefix, user_error_text,
+    NotEnoughSpaceError, TooManyMembersError, check_space_for_sizes,
+    not_enough_space_text, too_many_members_text, user_error_text,
 )
 
 from .. import __version__          # for the FeedbackPoster User-Agent
+from ..i18n import language, tr
 from ..core.dedup import duplicate_groups, rename_hints, version_conflicts
 from ..core.importer import import_file, iter_files
 from ..core.library import Library
@@ -48,6 +52,13 @@ from ..core.stats import library_stats
 # finished→deleteLater wiring in start_worker cleans the object up; if
 # the process exits first, the OS reclaims it.
 LINGERING_THREADS: list[QThread] = []
+
+# Every thread handed out by start_worker stays referenced here until
+# it finishes. A caller that starts a worker fire-and-forget (the
+# module-level run_import_worker does exactly that) would otherwise
+# drop the only Python reference to a still-running QThread, and
+# destroying it mid-run aborts the process.
+_STARTED_THREADS: set[QThread] = set()
 
 
 def start_worker(worker, parent=None):
@@ -75,8 +86,64 @@ def start_worker(worker, parent=None):
     worker.done.connect(thread.quit)
     thread.finished.connect(worker.deleteLater)
     thread.finished.connect(thread.deleteLater)
+    _STARTED_THREADS.add(thread)
+    thread.finished.connect(
+        lambda: _STARTED_THREADS.discard(thread))
+    try:
+        worker._qthread = thread
+    except Exception:
+        pass
     thread.start()
     return thread
+
+
+def run_import_worker(worker, parent=None) -> bool:
+    """Start an import worker on its thread.
+
+    Returns True when the worker started, False when there is nothing
+    to start (worker is None). Callers that hand a temp folder's
+    ownership to the worker must only do so on a True return, so a
+    rejected start never strands the folder with nobody to clean it.
+    """
+    if worker is None:
+        return False
+    start_worker(worker, parent=parent)
+    return True
+
+
+def _supported_kwargs(func, kwargs: dict) -> dict:
+    """The subset of `kwargs` that `func`'s signature accepts.
+
+    Core entry points grow optional progress/cancel parameters over
+    time; filtering by signature lets this layer pass them whenever
+    the installed core supports them and omit them otherwise, without
+    ever calling a function twice.
+    """
+    try:
+        params = inspect.signature(func).parameters
+    except (TypeError, ValueError):
+        return {}
+    if any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()):
+        return dict(kwargs)
+    return {k: v for k, v in kwargs.items() if k in params}
+
+
+def _call_core(func, *args, **kwargs):
+    """Call a core function, passing only the kwargs it accepts.
+
+    A TypeError that names an unexpected keyword (a signature that
+    changed underneath the filter) retries once with positional args
+    only; any other TypeError propagates unchanged.
+    """
+    chosen = _supported_kwargs(func, kwargs)
+    try:
+        return func(*args, **chosen)
+    except TypeError as exc:
+        message = str(exc)
+        if not chosen or ("unexpected keyword" not in message
+                          and "got an unexpected" not in message):
+            raise
+        return func(*args)
 
 
 class ImportWorker(QObject):
@@ -98,6 +165,13 @@ class ImportWorker(QObject):
     `detect` (opt-in setting, default off): let the importer read the
     first pages of each new file and add its guesses to the same
     pre-fill. Off unless settings.json says otherwise.
+
+    `package_path`: import a درس‌پک through the core package path
+    (re-verify, stage the manifest members only, re-hash the staged
+    copies, then import under the manifest display names). The bytes
+    imported are the bytes verified — a package file changed after
+    verification is refused by the core before anything is imported.
+    When `package_path` is given, `paths` is ignored.
     """
 
     progress = Signal(int, int, str)          # done, total, current name
@@ -105,7 +179,7 @@ class ImportWorker(QObject):
 
     def __init__(self, library_root, paths, keep_duplicates=False,
                  metas=None, meta_base=None, cleanup_dir=None,
-                 detect=False):
+                 detect=False, package_path=None, zip_path=None):
         super().__init__()
         self.library_root = library_root
         self.paths = list(paths)
@@ -114,53 +188,40 @@ class ImportWorker(QObject):
         self.meta_base = Path(meta_base) if meta_base else None
         self.cleanup_dir = Path(cleanup_dir) if cleanup_dir else None
         self.detect = bool(detect)
+        chosen = package_path if package_path is not None else zip_path
+        self.package_path = str(chosen) if chosen is not None else None
         self.result_prefills: dict = {}      # file_id → {"subject", "tags", …}
         self._cancelled = False
 
     def cancel(self) -> None:
-        """Ask the worker to stop after the file it is currently on.
+        """Ask the worker to stop as soon as the current step allows.
 
         Closing the window while an import runs must never destroy a
         running thread (Qt aborts the process). The flag is checked
-        between files; `done` still fires, so the UI never hangs.
+        between files and handed to the importer for long files;
+        `done` still fires, so the UI never hangs.
         """
         self._cancelled = True
 
+    def _is_cancelled(self) -> bool:
+        return self._cancelled
+
     @Slot()
     def run(self) -> None:
-        imported = duplicates = errors = 0
-        messages: list[str] = []
-        new_ids: list[int] = []
+        tally = {"imported": 0, "duplicates": 0, "errors": 0,
+                 "messages": [], "new_ids": []}
         lib = None
         try:
             lib = Library.for_background(self.library_root)
-            files = list(iter_files(self.paths))
-            for i, path in enumerate(files, start=1):
-                if self._cancelled:
-                    break
-                self.progress.emit(i, len(files), path.name)
-                try:
-                    result = import_file(lib, path,
-                                         meta=self._meta_for(path),
-                                         keep_duplicate=self.keep_duplicates,
-                                         detect=self.detect)
-                except Exception as exc:      # one bad file ≠ a dead batch
-                    errors += 1
-                    messages.append(f"{path.name}: {user_error_text(exc)}")
-                    continue
-                if result.status == "imported":
-                    imported += 1
-                    new_ids.append(result.file_id)
-                    if result.prefill:
-                        self.result_prefills[result.file_id] = result.prefill
-                elif result.status == "duplicate":
-                    duplicates += 1
-                else:
-                    errors += 1
-                    messages.append(result.message_fa)
+            if self.package_path is not None:
+                self._run_package_import(lib, tally)
+            else:
+                self._run_batch_import(lib, tally)
+        except _ImportCancelled:
+            pass                    # cancelled mid-hash: stop cleanly
         except Exception as exc:              # catastrophic — still report
-            errors += 1
-            messages.append(user_error_text(exc))
+            tally["errors"] += 1
+            tally["messages"].append(user_error_text(exc))
             self._write_error_log()
         finally:
             if lib is not None:
@@ -168,9 +229,142 @@ class ImportWorker(QObject):
                     lib.close()
                 except Exception:
                     pass
-            self.done.emit(imported, duplicates, errors, messages, new_ids)
+            self.done.emit(tally["imported"], tally["duplicates"],
+                           tally["errors"], tally["messages"],
+                           tally["new_ids"])
             if self.cleanup_dir is not None:
                 shutil.rmtree(self.cleanup_dir, ignore_errors=True)
+
+    def _iter_paths(self, lib):
+        """Lazy file iterator with library pruning where supported."""
+        try:
+            return iter_files(self.paths, lib=lib)
+        except TypeError:
+            return iter_files(self.paths)
+
+    def _subject_vocabulary(self, lib):
+        """The library's subject list, read once for the whole batch."""
+        try:
+            from ..core.importer import _subject_names
+            return _subject_names(lib.conn)
+        except Exception:
+            return None
+
+    def _hash_progress(self, index: int, path: Path):
+        """Importer progress adapter: polls cancel during the hash.
+
+        The per-file progress line itself is emitted once by
+        _run_batch_import before the import starts; re-emitting it at
+        hash completion would only duplicate that line.
+        """
+        def _progress(done_bytes: int, total_bytes: int) -> None:
+            if self._cancelled:
+                raise _ImportCancelled()
+        return _progress
+
+    def _run_batch_import(self, lib, tally: dict) -> None:
+        subject_names = self._subject_vocabulary(lib)
+        for index, path in enumerate(self._iter_paths(lib), start=1):
+            if self._cancelled:
+                break
+            self.progress.emit(index, 0, path.name)
+            kwargs = dict(
+                meta=self._meta_for(path),
+                keep_duplicate=self.keep_duplicates,
+                detect=self.detect,
+                progress=self._hash_progress(index, path),
+                cancel=self._is_cancelled)
+            if subject_names is not None:
+                kwargs["subject_names"] = subject_names
+            try:
+                result = _call_core(import_file, lib, path, **kwargs)
+            except _ImportCancelled:
+                break
+            except Exception as exc:      # one bad file ≠ a dead batch
+                tally["errors"] += 1
+                tally["messages"].append(
+                    f"{path.name}: {user_error_text(exc)}")
+                continue
+            self._absorb_result(result, path, tally)
+            if self._cancelled:
+                break
+
+    def _run_package_import(self, lib, tally: dict) -> None:
+        """Import a package through the core path (see class docstring)."""
+        from ..core import manifest as manifest_core
+
+        try:
+            results = _call_core(
+                manifest_core.import_package, lib, self.package_path,
+                keep_duplicate=self.keep_duplicates,
+                progress=self._package_progress,
+                detect=self.detect,
+                cancel=self._is_cancelled)
+        except _PackageCancelled:
+            return                  # cancelled: tally what finished
+        except InterruptedError:
+            return                  # core cancel signal: tally what finished
+        except ValueError as exc:
+            # The core refused the archive (changed bytes, extra or
+            # missing members, …) before importing anything.
+            tally["errors"] += 1
+            tally["messages"].append(self._package_refusal_text(exc))
+            return
+        for result in results:
+            shown = getattr(result, "path", None) or self.package_path
+            self._absorb_result(result, Path(shown), tally)
+            if self._cancelled:
+                break
+
+    def _package_progress(self, *args) -> None:
+        """Accept the core's progress shapes and re-emit (done, total, name)."""
+        if self._cancelled:
+            raise _PackageCancelled()
+        if len(args) == 3:
+            done, total, name = args
+            self.progress.emit(int(done or 0), int(total or 0), str(name or ""))
+        elif len(args) == 2 and all(isinstance(a, int) for a in args):
+            self.progress.emit(args[0], args[1], "")
+        elif args:
+            self.progress.emit(0, 0, str(args[0]))
+
+    def _package_refusal_text(self, exc: ValueError) -> str:
+        """The refusal line: full core detail in Persian, generic in English."""
+        if language() == "fa":
+            detail = str(exc).strip()
+            if detail:
+                return detail
+        return tr("pkg_import_refused")
+
+    def _absorb_result(self, result, path: Path, tally: dict) -> None:
+        if result.status == "imported":
+            tally["imported"] += 1
+            tally["new_ids"].append(result.file_id)
+            if getattr(result, "prefill", None):
+                self.result_prefills[result.file_id] = result.prefill
+        elif result.status == "duplicate":
+            tally["duplicates"] += 1
+        elif not self._cancelled:
+            tally["errors"] += 1
+            tally["messages"].append(self._result_error_text(result, path))
+
+    @staticmethod
+    def _result_error_text(result, path: Path) -> str:
+        """Per-file error line in the UI language.
+
+        English mode uses the result's English message when it carries
+        one, else a generic localized line naming the file — a Persian
+        core message must never surface in English mode.
+        """
+        if language() == "en":
+            message_en = getattr(result, "message_en", None)
+            if message_en:
+                return message_en
+            return tr("err_import_file").format(name=path.name)
+        message_fa = getattr(result, "message_fa", None)
+        if message_fa:
+            return message_fa
+        return tr("err_import_file").format(name=path.name)
 
     def _meta_for(self, path: Path) -> dict | None:
         """The manifest entry for this extracted file, keyed by its path
@@ -192,6 +386,10 @@ class ImportWorker(QObject):
                         f"import crashed\n{traceback.format_exc()}\n")
         except OSError:
             pass
+
+
+class _ImportCancelled(Exception):
+    """Raised from the hash-progress callback to stop a batch import."""
 
 
 class _PackageCancelled(Exception):
@@ -244,18 +442,30 @@ class PackageWorker(QObject):
         lib = None
         try:
             if self.kind == "verify":
-                report = manifest_core.verify_package(
-                    self.path, progress=self._verify_progress)
+                report = _call_core(
+                    manifest_core.verify_package, self.path,
+                    progress=self._verify_progress,
+                    cancel=lambda: self._cancelled)
                 self.done.emit({"kind": "verify", "report": report})
             else:
                 lib = Library.for_background(self.library_root)
-                info = manifest_core.export_package(
+                info = _call_core(
+                    manifest_core.export_package,
                     lib.conn, lib.files_dir, self.file_ids, self.path,
-                    progress=self._export_progress)
+                    progress=self._export_progress,
+                    cancel=lambda: self._cancelled)
                 self.done.emit({"kind": "export", "info": info})
         except _PackageCancelled:
             self._discard_partial()
             self.done.emit({"cancelled": True})
+        except InterruptedError as exc:
+            # The core raises this when its cancel callable fires;
+            # it is a cancellation, not a file-access failure.
+            self._discard_partial()
+            if self._cancelled:
+                self.done.emit({"cancelled": True})
+            else:
+                self.done.emit({"error": user_error_text(exc)})
         except Exception as exc:
             self._discard_partial()
             self.done.emit({"error": user_error_text(exc)})
@@ -354,19 +564,82 @@ class DuplicatesWorker(QObject):
             self.done.emit(report if not self._cancelled else None)
 
 
+_LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
+
+
+def _feedback_redirect_allowed(original: str, new: str) -> bool:
+    """Whether a redirect from `original` to `new` may be followed.
+
+    Same host (including port) only; https either way, except that a
+    configured http loopback endpoint may stay on http to the same
+    loopback host. Cross-host redirects and https→http downgrades are
+    refused, so a hijacked or captive-portal answer can never steer
+    the payload to another machine.
+    """
+    try:
+        src = urlsplit(original)
+        dst = urlsplit(new)
+        src_port = src.port
+        dst_port = dst.port
+    except ValueError:
+        return False
+    if dst.scheme not in ("http", "https") or not dst.hostname:
+        return False
+
+    def _effective(parts, port) -> int:
+        if port is not None:
+            return port
+        return 443 if parts.scheme == "https" else 80
+
+    if not src.hostname or dst.hostname.lower() != src.hostname.lower():
+        return False
+    if _effective(dst, dst_port) != _effective(src, src_port):
+        return False
+    if src.scheme == "https":
+        return dst.scheme == "https"
+    if src.scheme == "http":
+        return (src.hostname.lower() in _LOOPBACK_HOSTS
+                and dst.scheme in ("http", "https"))
+    return False
+
+
+class _FeedbackRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Follow only same-host, non-downgrading redirects (see above)."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        # A relative Location inherits the request's own host by
+        # construction; absolute targets are judged on their own.
+        target = urljoin(req.full_url, newurl)
+        if not _feedback_redirect_allowed(req.full_url, target):
+            return None
+        if req.get_method() in ("GET", "HEAD"):
+            return super().redirect_request(
+                req, fp, code, msg, headers, target)
+        # urllib refuses to re-POST after a redirect by default. The
+        # same-host, non-downgrading check above is what makes
+        # carrying the payload to the target acceptable at all, so
+        # rebuild the request explicitly instead of dropping to GET.
+        kept = {
+            key: value for key, value in req.headers.items()
+            if key.lower() not in ("host", "content-length")
+        }
+        return urllib.request.Request(
+            target, data=req.data, headers=kept, method=req.get_method())
+
+
 class FeedbackPoster(QObject):
     """POST one feedback payload to the configured endpoint (background).
 
     Network must never run on the UI thread. done(ok: bool) — True only
     on a 2xx answer within the timeout; anything else (dead Wi-Fi, a
-    captive portal, a 4xx/5xx answer, a too-large body) is the same
-    False the dialog turns into a «ارسال دوباره» prompt on the UI
-    thread. The payload is queued on the device BEFORE this thread
-    starts, so a failure never loses feedback — the dialog (not this
-    class) drives re-sending. A firmer timeout than a desktop would
-    need, because students often are on phone hotspots. The dialog
-    runs this on a thread parented to the main window, so closing the
-    form never deletes a running thread.
+    captive portal, a 4xx/5xx answer, a too-large body, a refused
+    redirect) is the same False the dialog turns into a retry prompt
+    on the UI thread. The payload is queued on the device BEFORE this
+    thread starts, so a failure never loses feedback — the dialog (not
+    this class) drives re-sending. A firmer timeout than a desktop
+    would need, because students often are on phone hotspots. The
+    dialog runs this on a thread parented to the main window, so
+    closing the form never deletes a running thread.
     """
 
     done = Signal(bool)
@@ -380,7 +653,12 @@ class FeedbackPoster(QObject):
     @Slot()
     def run(self) -> None:
         import json as _json
-        import urllib.request
+
+        from ..feedback_config import validate_feedback_endpoint
+
+        if not validate_feedback_endpoint(self.endpoint):
+            self.done.emit(False)
+            return
         try:
             req = urllib.request.Request(
                 self.endpoint,
@@ -390,102 +668,136 @@ class FeedbackPoster(QObject):
                     "User-Agent": "DarsPack/" + __version__,
                 },
                 method="POST")
-            with urllib.request.urlopen(req, timeout=self.timeout) as res:
+            opener = urllib.request.build_opener(_FeedbackRedirectHandler())
+            with opener.open(req, timeout=self.timeout) as res:
                 ok = 200 <= res.status < 300
         except Exception:
             ok = False
         self.done.emit(ok)
 
 
-class PackageExtractWorker(QObject):
-    """Extract a درس‌پک ZIP off the UI thread, with a space check first.
+class _ExtractCancelled(Exception):
+    """Raised mid-member to stop a streaming extraction cleanly."""
 
-    `done` carries {"tmp": str, "metas": {...}} on success (ownership
-    of the temp folder passes to the caller/import worker),
-    {"cancelled": True}, or {"error": localized text}. The total
-    uncompressed size is compared with the free disk space BEFORE any
-    member is written, and members that would land outside the temp
-    folder are refused. Extracted files lose their ``NNN - `` package
-    numbering (metas keys are remapped to match).
+
+_EXTRACT_CHUNK = 1024 * 1024
+
+
+class PackageExtractWorker(QObject):
+    """Extract a درس‌پک ZIP off the UI thread, with checks first.
+
+    Everything the dialog used to do on the UI thread happens here:
+    the member-count cap, the dual-volume space verdict (extraction
+    volume and, when `library_root` is given, the library volume), and
+    reading the manifest metas. Members are then stream-copied in
+    chunks — progress is byte-level and cancel lands inside a member,
+    not just between members — and each member must land inside the
+    temp folder. Extracted names are kept exactly as archived
+    (including any ``NNN - `` package numbering); `metas` keys are the
+    posix paths relative to the extracted ``files/`` folder.
+
+    `done` carries {"tmp": str, "metas": {...}, "declared_bytes": int,
+    "space_ok": True} on success (ownership of the temp folder passes
+    to the caller), {"cancelled": True}, or {"error": localized text}
+    (with "needed"/"free"/"declared_bytes" or "count"/"cap" details
+    where relevant).
     """
 
-    progress = Signal(int, int, str)   # done, total, current name
+    progress = Signal(int, int, str)   # done bytes, total bytes, current name
     done = Signal(object)
 
-    def __init__(self, zip_path, metas=None):
+    def __init__(self, zip_path, metas=None, library_root=None):
         super().__init__()
         self.zip_path = str(zip_path)
-        self.metas = dict(metas or {})
+        self.metas = metas
+        self.library_root = str(library_root) if library_root else None
         self._cancelled = False
 
     def cancel(self) -> None:
         self._cancelled = True
 
+    def _metas_for(self) -> dict:
+        """Metas keyed by posix path under ``files/``.
+
+        Caller-supplied metas (keyed the same way) pass through with
+        normalized keys; otherwise the manifest is read here, in the
+        worker. A ZIP without a readable manifest extracts with no
+        metas rather than failing the whole extraction.
+        """
+        if self.metas is not None:
+            return {str(key).replace("\\", "/"): meta
+                    for key, meta in dict(self.metas).items()}
+        try:
+            from ..core.manifest import read_manifest
+            entries = read_manifest(self.zip_path)
+        except Exception:
+            return {}
+        return {entry["path"].removeprefix("files/"): entry
+                for entry in entries}
+
     @Slot()
     def run(self) -> None:
         tmp = None
         try:
+            from ..core import manifest as manifest_core
+
             tmp = tempfile.mkdtemp(prefix="darspack-pkg-")
-            try:
-                check_package_space(self.zip_path, tmp)
-            except NotEnoughSpaceError as exc:
-                shutil.rmtree(tmp, ignore_errors=True)
-                self.done.emit({"error": not_enough_space_text(exc)})
-                return
             root = Path(tmp).resolve()
             with zipfile.ZipFile(self.zip_path) as zf:
-                members = zf.infolist()
-                for i, info in enumerate(members, start=1):
+                infos = zf.infolist()
+                cap = manifest_core.MAX_PACKAGE_MEMBERS
+                if len(infos) > cap:
+                    exc = TooManyMembersError(len(infos), cap)
+                    shutil.rmtree(tmp, ignore_errors=True)
+                    self.done.emit({
+                        "error": too_many_members_text(exc),
+                        "count": len(infos), "cap": cap})
+                    return
+                declared = sum(info.file_size for info in infos)
+                try:
+                    check_space_for_sizes(
+                        declared, tmp, library_dir=self.library_root)
+                except NotEnoughSpaceError as exc:
+                    shutil.rmtree(tmp, ignore_errors=True)
+                    self.done.emit({
+                        "error": not_enough_space_text(exc),
+                        "needed": exc.needed, "free": exc.free,
+                        "declared_bytes": declared})
+                    return
+                metas = self._metas_for()
+                done_bytes = 0
+                for info in infos:
                     if self._cancelled:
-                        shutil.rmtree(tmp, ignore_errors=True)
-                        self.done.emit({"cancelled": True})
-                        return
+                        raise _ExtractCancelled()
                     dest = (root / info.filename).resolve()
                     if not dest.is_relative_to(root):
                         raise zipfile.BadZipFile(info.filename)
-                    self.progress.emit(i, len(members), info.filename)
-                    zf.extract(info, tmp)
-            metas = self._strip_numbering(Path(tmp))
-            self.done.emit({"tmp": tmp, "metas": metas})
+                    if info.is_dir():
+                        dest.mkdir(parents=True, exist_ok=True)
+                        continue
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    with zf.open(info) as src, open(dest, "wb") as dst:
+                        while True:
+                            if self._cancelled:
+                                raise _ExtractCancelled()
+                            chunk = src.read(_EXTRACT_CHUNK)
+                            if not chunk:
+                                break
+                            dst.write(chunk)
+                            done_bytes += len(chunk)
+                            self.progress.emit(
+                                done_bytes, declared, info.filename)
+                    self.progress.emit(done_bytes, declared, info.filename)
+            self.done.emit({"tmp": tmp, "metas": metas,
+                            "declared_bytes": declared, "space_ok": True})
+        except _ExtractCancelled:
+            if tmp is not None:
+                shutil.rmtree(tmp, ignore_errors=True)
+            self.done.emit({"cancelled": True})
         except Exception as exc:
             if tmp is not None:
                 shutil.rmtree(tmp, ignore_errors=True)
             self.done.emit({"error": user_error_text(exc)})
-
-    def _strip_numbering(self, tmp: Path) -> dict:
-        """Rename extracted files without their ``NNN - `` prefix and
-        remap the manifest meta keys to the new relative paths."""
-        files_dir = tmp / "files"
-        remapped: dict = {}
-        if not files_dir.is_dir():
-            return dict(self.metas)
-        # Deepest paths first so renamed parents cannot stale children.
-        paths = sorted(files_dir.rglob("*"), key=lambda p: len(str(p)),
-                       reverse=True)
-        rename_map: dict[Path, Path] = {}
-        for path in paths:
-            if not path.is_file():
-                continue
-            clean = strip_package_prefix(path.name)
-            if clean == path.name:
-                continue
-            target = path.with_name(clean)
-            if target.exists():
-                continue          # collision: keep the numbered name
-            try:
-                path.rename(target)
-            except OSError:
-                continue
-            rename_map[path] = target
-        for key, meta in self.metas.items():
-            old = files_dir / key
-            new_path = rename_map.get(old, old)
-            try:
-                new_key = str(new_path.relative_to(files_dir))
-            except ValueError:
-                new_key = key
-            remapped[new_key] = meta
-        return remapped
 
 
 class BackupWorker(QObject):
@@ -519,8 +831,9 @@ class BackupWorker(QObject):
         lib = None
         try:
             lib = Library.for_background(self.library_root)
-            info = backup_library(lib, self.out_path,
-                                  progress=self._progress)
+            info = _call_core(backup_library, lib, self.out_path,
+                              progress=self._progress,
+                              cancel=lambda: self._cancelled)
             self.done.emit({"info": info})
         except _PackageCancelled:
             self.done.emit({"cancelled": True})
@@ -542,9 +855,14 @@ class SearchWorker(QObject):
     filtered total from search_total, so the status bar can say when
     the displayed list hit its cap. The generation echoes the
     caller's snapshot counter so stale results can be dropped.
+
+    On any failure `failed` carries a user-facing message instead and
+    no (empty) rows result is emitted — an empty list would look
+    exactly like "no matches" and clear a healthy table.
     """
 
     done = Signal(object, int, int)    # rows, total, generation
+    failed = Signal(str)
 
     def __init__(self, library_root, generation: int, query: str = "",
                  subject_id=None, kind=None, school_year=None,
@@ -566,6 +884,7 @@ class SearchWorker(QObject):
         lib = None
         rows: list = []
         total = 0
+        failed_message = None
         try:
             lib = Library.for_background(self.library_root)
             kwargs = dict(
@@ -576,11 +895,14 @@ class SearchWorker(QObject):
             rows = [dict(r) for r in search(
                 lib.conn, self.query, limit=self.limit, **kwargs)]
         except Exception:
-            rows, total = [], 0
+            failed_message = tr("err_search_failed")
         finally:
             if lib is not None:
                 try:
                     lib.close()
                 except Exception:
                     pass
+        if failed_message is not None:
+            self.failed.emit(failed_message)
+        else:
             self.done.emit(rows, total, self.generation)

@@ -51,11 +51,29 @@ def _win32_reduced_motion() -> bool:
         return False
 
 
+# Cache for the OS query: SystemParametersInfoW on every check is
+# wasted work when dozens of widgets ask per frame. The cache is keyed
+# by the query function's identity, so replacing it (tests, a future
+# platform source) recomputes instead of serving a stale verdict, and
+# refresh_reduced_motion() forces a fresh read on demand.
+_reduced_motion_cache: tuple | None = None
+
+
+def refresh_reduced_motion() -> None:
+    """Drop the cached OS preference; the next check re-reads it."""
+    global _reduced_motion_cache
+    _reduced_motion_cache = None
+
+
 def reduced_motion() -> bool:
     """The user's motion preference: env override or the OS setting."""
+    global _reduced_motion_cache
     if os.environ.get("DARSPACK_NO_MOTION"):
         return True
-    return _win32_reduced_motion()
+    query = _win32_reduced_motion
+    if _reduced_motion_cache is None or _reduced_motion_cache[0] is not query:
+        _reduced_motion_cache = (query, bool(query()))
+    return _reduced_motion_cache[1]
 
 
 def animations_enabled() -> bool:
@@ -73,28 +91,54 @@ def animations_enabled() -> bool:
     return app.platformName() not in ("offscreen", "minimal")
 
 
+# Live animation tokens, keyed by (widget id, property). Starting a new
+# animation on a widget+property supersedes the previous one: its token
+# no longer matches, so a stale fallback timer (or a finish emitted by
+# stopping it) can never complete the newer fade with the old callback.
+_animation_tokens: dict = {}
+_active_anims: dict = {}
+
+
 def animate(widget: QWidget, prop: bytes, start, end,
             duration: int = DURATION,
             easing: QEasingCurve.Type = QEasingCurve.Type.OutCubic,
             on_finished=None) -> QPropertyAnimation | None:
-    """Animate one Qt property; no-op (final value applied) when motion is off."""
+    """Animate one Qt property; no-op (final value applied) when motion is off.
+
+    The finish callback is token-guarded: only the most recent
+    animation on this widget+property may run it, exactly once.
+    """
     if not animations_enabled():
         widget.setProperty(prop.decode(), end)
         if on_finished is not None:
             on_finished()
         return None
+    key = (id(widget), prop)
+    token = _animation_tokens.get(key, 0) + 1
+    _animation_tokens[key] = token
+    previous = _active_anims.pop(key, None)
+    if previous is not None:
+        try:
+            previous.stop()
+        except RuntimeError:
+            pass                # already deleted; nothing to stop
     anim = QPropertyAnimation(widget, prop, widget)
     anim.setDuration(duration)
     anim.setStartValue(start)
     anim.setEndValue(end)
     anim.setEasingCurve(easing)
+    _active_anims[key] = anim
     if on_finished is not None:
         fired = []
 
         def _once() -> None:
             if fired:
                 return
+            if _animation_tokens.get(key) != token:
+                return          # superseded by a newer animation
             fired.append(True)
+            _active_anims.pop(key, None)
+            _animation_tokens.pop(key, None)
             on_finished()
 
         anim.finished.connect(_once)

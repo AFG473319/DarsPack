@@ -27,6 +27,8 @@ from PySide6.QtCore import (
 from PySide6.QtGui import QWheelEvent
 from PySide6.QtWidgets import QAbstractItemView, QAbstractScrollArea, QScrollBar
 
+from . import motion
+
 
 class SmoothScroller(QObject):
     """Event filter that adds browser-like smooth scrolling to a scroll area."""
@@ -98,6 +100,13 @@ class SmoothScroller(QObject):
 
         if etype == QEvent.Wheel:
             assert isinstance(event, QWheelEvent)
+            # Reduced motion: no smoothing at all, and never swallow
+            # the event — not even at the scroll limit — so the native
+            # scroll (and any parent scroll area) still sees it.
+            if motion.reduced_motion():
+                self._stop_v()
+                self._stop_h()
+                return False
             # High-resolution precision trackpads / touch devices provide pixelDelta
             # natively. Allow Qt's ScrollPerPixel to handle them directly for 1:1 tracking.
             if not event.pixelDelta().isNull():
