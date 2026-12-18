@@ -11,7 +11,7 @@ from pathlib import Path
 
 import pytest
 
-from darspack.core import db, importer
+from darspack.core import db, importer, library as library_module
 from darspack.core.dedup import duplicate_groups
 from darspack.core.importer import import_file, import_paths
 from darspack.core.library import Library, safe_member_path
@@ -499,3 +499,317 @@ def test_import_paths_queries_subjects_once(lib, tmp_path, monkeypatch):
     results = import_paths(lib, files)
     assert [r.status for r in results] == ["imported"] * 3
     assert calls["n"] == 1
+
+
+# --- library store, sweep and trash hardening -------------------------------
+
+@pytest.mark.parametrize("bad", [
+    "../../escape.pdf", "C:\\escape.pdf", "a/b.pdf", "", "   ", b"\xff\xfe",
+    "CON", "name.", "x.txt:stream", ".trash", ".trash_meta/notes",
+])
+def test_move_to_trash_invalid_stored_name_drops_row_only(lib, tmp_path, bad):
+    outside = tmp_path / "escape.pdf"
+    outside.write_bytes(b"outside")
+    lib.conn.execute(
+        """INSERT INTO files(stored_name, original_name, name_norm,
+           size_bytes, sha256, imported_at, available)
+           VALUES (?, 'e.pdf', 'e', 7, 's', 't', 1)""", (bad,))
+    lib.conn.commit()
+    fid = lib.conn.execute("SELECT id FROM files").fetchone()["id"]
+    res = lib.move_to_trash(fid)
+    assert res["id"] == fid and res["trash_name"] == ""
+    assert lib.conn.execute(
+        "SELECT COUNT(*) c FROM files").fetchone()["c"] == 0
+    assert outside.read_bytes() == b"outside"
+    if lib.trash_dir.exists():
+        assert list(lib.trash_dir.iterdir()) == []
+
+
+def test_first_open_of_foreign_folder_does_not_sweep(tmp_path):
+    root = tmp_path / "lib"
+    files = root / "files"
+    files.mkdir(parents=True)
+    foreign = files / "000001.pdf"
+    foreign.write_bytes(b"foreign")
+    old = time.time() - 3600
+    os.utime(foreign, (old, old))
+    with Library(root) as opened:
+        assert foreign.is_file()
+        assert not (opened.trash_dir / "000001.pdf").exists()
+    with Library(root) as reopened:
+        assert not foreign.exists()
+        assert (reopened.trash_dir / "000001.pdf").read_bytes() == b"foreign"
+
+
+def test_sweep_keeps_fresh_numbered_final_and_trashes_stale(tmp_path):
+    root = tmp_path / "lib"
+    with Library(root):
+        pass
+    files = root / "files"
+    fresh = files / "000123.pdf"
+    fresh.write_bytes(b"fresh")
+    stale = files / "000124.pdf"
+    stale.write_bytes(b"stale")
+    old = time.time() - 3600
+    os.utime(stale, (old, old))
+    with Library(root) as lib:
+        assert fresh.exists()
+        assert not stale.exists()
+        assert (lib.trash_dir / "000124.pdf").read_bytes() == b"stale"
+        assert not (lib.trash_dir / "000123.pdf").exists()
+
+
+def test_sweep_reports_unknown_directory(tmp_path):
+    root = tmp_path / "lib"
+    with Library(root):
+        pass
+    sub = root / "files" / "notes"
+    sub.mkdir()
+    (sub / "inside.txt").write_text("x", encoding="utf-8")
+    with Library(root) as lib:
+        assert (sub / "inside.txt").read_text(encoding="utf-8") == "x"
+        row = lib.conn.execute(
+            "SELECT detail FROM activity_log WHERE action='sweep_skip'"
+            " AND detail LIKE '%unknown directory%'").fetchone()
+        assert row is not None and "notes" in row["detail"]
+
+
+def test_sweep_hashes_unknown_file_once(lib, monkeypatch):
+    lib.conn.execute(
+        """INSERT INTO files(stored_name, original_name, name_norm,
+           size_bytes, sha256, imported_at, available)
+           VALUES ('000099.pdf', 'gone.pdf', 'gone', 1, 'deadbeef', 't', 0)""")
+    lib.conn.commit()
+    dropped = lib.files_dir / "dropped.pdf"
+    dropped.write_bytes(b"dropped-unknown")
+    calls = []
+    real_sha = library_module.sha256_file
+
+    def counting(path):
+        calls.append(Path(path).name)
+        return real_sha(path)
+
+    monkeypatch.setattr(library_module, "sha256_file", counting)
+    lib.sweep_orphans()
+    assert calls.count("dropped.pdf") == 1
+    assert (lib.trash_dir / "dropped.pdf").exists()
+
+
+def test_sweep_never_hashes_or_rescues_fresh_files(lib, monkeypatch):
+    fresh_tmp = lib.files_dir / "tmp_fresh_abc.pdf"
+    fresh_tmp.write_bytes(b"fresh-content")
+    fresh_numbered = lib.files_dir / "000050.pdf"
+    fresh_numbered.write_bytes(b"fresh-content")
+    digest = library_module.sha256_file(fresh_tmp)
+    lib.conn.execute(
+        """INSERT INTO files(stored_name, original_name, name_norm,
+           size_bytes, sha256, imported_at, available)
+           VALUES ('000099.pdf', 'gone.pdf', 'gone', 13, ?, 't', 0)""",
+        (digest,))
+    lib.conn.commit()
+    calls = []
+    real = library_module.sha256_file
+
+    def fail_sha(path):
+        calls.append(Path(path).name)
+        return real(path)
+
+    monkeypatch.setattr(library_module, "sha256_file", fail_sha)
+    lib.sweep_orphans()
+    assert calls == []
+    assert fresh_tmp.exists() and fresh_numbered.exists()
+    assert not (lib.files_dir / "000099.pdf").exists()
+
+
+def test_list_and_restore_ignore_oversized_sidecar(tmp_path):
+    with Library(tmp_path / "lib") as lib:
+        lib.trash_dir.mkdir(exist_ok=True)
+        lib.trash_meta_dir.mkdir(exist_ok=True)
+        (lib.trash_dir / "big.pdf").write_bytes(b"big")
+        (lib.trash_meta_dir / "big.pdf.json").write_text(
+            '{"original_name": "' + "x" * (300 * 1024) + '"}',
+            encoding="utf-8")
+        items = lib.list_trash()
+        assert len(items) == 1
+        assert items[0]["original_name"] == "big.pdf"
+        assert items[0]["meta"] == {}
+        res = lib.restore_trash_file("big.pdf")
+        row = lib.conn.execute(
+            "SELECT original_name FROM files WHERE id=?",
+            (res["id"],)).fetchone()
+        assert row["original_name"] == "big.pdf"
+
+
+def test_move_to_trash_does_not_clobber_existing_sidecar_claim(lib, tmp_path):
+    src = _write(tmp_path, "claim.pdf", b"claim-bytes")
+    fid = import_file(lib, src).file_id
+    lib.trash_dir.mkdir(exist_ok=True)
+    lib.trash_meta_dir.mkdir(exist_ok=True)
+    sentinel = lib.trash_meta_dir / "000001.pdf.json"
+    sentinel.write_text('{"sentinel": true}', encoding="utf-8")
+    moved = lib.move_to_trash(fid)
+    assert moved["trash_name"] != "000001.pdf"
+    assert sentinel.read_text(encoding="utf-8") == '{"sentinel": true}'
+    assert (lib.trash_dir / moved["trash_name"]).read_bytes() == b"claim-bytes"
+    assert not (lib.trash_dir / "000001.pdf").exists()
+
+
+def test_move_to_trash_sidecar_failure_cleans_up(lib, tmp_path, monkeypatch):
+    src = _write(tmp_path, "meta.pdf", b"meta-bytes")
+    fid = import_file(lib, src).file_id
+    real_replace = os.replace
+
+    def fail_meta_replace(s, d):
+        if str(d).endswith(".json"):
+            raise OSError("disk full")
+        return real_replace(s, d)
+
+    monkeypatch.setattr(library_module.os, "replace", fail_meta_replace)
+    with pytest.raises(OSError):
+        lib.move_to_trash(fid)
+    assert lib.conn.execute(
+        "SELECT COUNT(*) c FROM files WHERE id=?", (fid,)).fetchone()["c"] == 1
+    assert list(lib.trash_dir.iterdir()) == []
+    assert list(lib.trash_meta_dir.iterdir()) == []
+
+
+def test_trash_symlink_escape_is_never_followed(lib, tmp_path, monkeypatch):
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    victim = outside / "victim.pdf"
+    victim.write_bytes(b"victim")
+    try:
+        os.symlink(outside, lib.trash_dir, target_is_directory=True)
+    except (OSError, NotImplementedError, PermissionError):
+        pytest.skip("symlinks not available")
+    assert lib.list_trash() == []
+    with pytest.raises(FileNotFoundError):
+        lib.restore_trash_file("victim.pdf")
+    assert lib.empty_trash() == {"deleted": 0, "failed": 0,
+                                  "failed_names": []}
+    assert lib.delete_trash_files(["victim.pdf"]) == {
+        "deleted": 0, "failed": 0, "failed_names": []}
+    src = _write(tmp_path, "keep.pdf", b"keep-bytes")
+    fid = import_file(lib, src).file_id
+    with pytest.raises(OSError):
+        lib.move_to_trash(fid)
+    assert lib.conn.execute(
+        "SELECT COUNT(*) c FROM files").fetchone()["c"] == 1
+    assert (lib.files_dir / "000001.pdf").read_bytes() == b"keep-bytes"
+    assert victim.read_bytes() == b"victim"
+    assert sorted(p.name for p in outside.iterdir()) == ["victim.pdf"]
+
+
+def test_trash_meta_symlink_escape_is_never_followed(lib, tmp_path):
+    outside = tmp_path / "outside_meta"
+    outside.mkdir()
+    lib.trash_dir.mkdir(exist_ok=True)
+    src = _write(tmp_path, "safe.pdf", b"safe-bytes")
+    fid = import_file(lib, src).file_id
+    try:
+        os.symlink(outside, lib.trash_meta_dir, target_is_directory=True)
+    except (OSError, NotImplementedError, PermissionError):
+        pytest.skip("symlinks not available")
+    with pytest.raises(OSError):
+        lib.move_to_trash(fid)
+    assert lib.conn.execute(
+        "SELECT COUNT(*) c FROM files").fetchone()["c"] == 1
+    assert list(outside.iterdir()) == []
+    assert list(lib.trash_dir.iterdir()) == []
+
+
+def test_restore_heals_missing_twin_from_trash(lib, tmp_path):
+    src = _write(tmp_path, "heal.pdf", b"heal-bytes")
+    fid = import_file(lib, src).file_id
+    subject_id = db.get_or_create(lib.conn, "subjects", "ریاضی")
+    lib.conn.execute(
+        "UPDATE files SET subject_id=?, note='یادداشت' WHERE id=?",
+        (subject_id, fid))
+    lib.conn.commit()
+    original = dict(lib.conn.execute(
+        "SELECT * FROM files WHERE id=?", (fid,)).fetchone())
+    trash_name = lib.move_to_trash(fid)["trash_name"]
+    # a later re-import left the same content in the catalog with its file missing
+    lib.conn.execute(
+        """INSERT INTO files(stored_name, original_name, name_norm,
+           size_bytes, sha256, imported_at, subject_id, note, available)
+           VALUES ('000007.pdf', 'reimport.pdf', 'reimport.pdf', ?, ?, 't2', ?, 'keep', 0)""",
+        (len(b"heal-bytes"), original["sha256"], subject_id))
+    lib.conn.commit()
+    twin_id = lib.conn.execute(
+        "SELECT id FROM files WHERE stored_name='000007.pdf'").fetchone()["id"]
+    res = lib.restore_trash_file(trash_name)
+    assert res["id"] == twin_id
+    row = lib.conn.execute(
+        "SELECT * FROM files WHERE id=?", (twin_id,)).fetchone()
+    assert row["available"] == 1 and row["note"] == "keep"
+    assert row["original_name"] == "reimport.pdf"
+    assert row["imported_at"] == "t2"
+    assert (lib.files_dir / "000007.pdf").read_bytes() == b"heal-bytes"
+    assert not (lib.trash_dir / trash_name).exists()
+    assert not (lib.trash_meta_dir / f"{trash_name}.json").exists()
+    assert lib.conn.execute("SELECT COUNT(*) c FROM files").fetchone()["c"] == 1
+
+
+def test_restore_heals_corrupt_same_size_twin_from_trash(lib, tmp_path):
+    src = _write(tmp_path, "corrupt.pdf", b"good-bytes")
+    fid = import_file(lib, src).file_id
+    trash_name = lib.move_to_trash(fid)["trash_name"]
+    lib.conn.execute(
+        """INSERT INTO files(stored_name, original_name, name_norm,
+           size_bytes, sha256, imported_at, available)
+           VALUES ('000008.pdf', 'twin.pdf', 'twin.pdf', 10, ?, 't', 1)""",
+        (library_module.sha256_file(lib.trash_dir / trash_name),))
+    lib.conn.commit()
+    (lib.files_dir / "000008.pdf").write_bytes(b"BAD!-bytes")
+    res = lib.restore_trash_file(trash_name)
+    row = lib.conn.execute(
+        "SELECT * FROM files WHERE id=?", (res["id"],)).fetchone()
+    assert row["stored_name"] == "000008.pdf"
+    assert row["size_bytes"] == 10 and row["sha256"] == library_module.sha256_file(src)
+    assert (lib.files_dir / "000008.pdf").read_bytes() == b"good-bytes"
+
+
+def test_restore_caps_overlong_sidecar_tags_and_subject(lib, tmp_path):
+    lib.trash_dir.mkdir(exist_ok=True)
+    lib.trash_meta_dir.mkdir(exist_ok=True)
+    (lib.trash_dir / "caps.pdf").write_bytes(b"caps-bytes")
+    meta = {
+        "subject_name": "س" * 300,
+        "tags": ["t" * 200] + [f"tag{i}" for i in range(100)],
+        "note": "n" * 5000,
+        "chapter": 0,
+        "lesson": 0,
+        "school_year": "y" * 200,
+    }
+    (lib.trash_meta_dir / "caps.pdf.json").write_text(
+        json.dumps(meta, ensure_ascii=False), encoding="utf-8")
+    res = lib.restore_trash_file("caps.pdf")
+    row = lib.conn.execute(
+        "SELECT * FROM files WHERE id=?", (res["id"],)).fetchone()
+    assert row["chapter"] is None and row["lesson"] is None
+    assert row["note"] == "n" * 2000
+    assert len(row["school_year"]) <= 64
+    subject = lib.conn.execute(
+        "SELECT name FROM subjects WHERE id=?",
+        (row["subject_id"],)).fetchone()
+    assert subject is not None and len(subject["name"]) <= 120
+    tags = lib.conn.execute(
+        "SELECT t.name FROM tags t JOIN file_tags ft ON ft.tag_id=t.id"
+        " WHERE ft.file_id=?", (res["id"],)).fetchall()
+    assert len(tags) == 50
+    assert all(len(t["name"]) <= 64 for t in tags)
+
+
+def test_list_trash_skips_symlinks_without_following(lib, tmp_path):
+    outside = _write(tmp_path, "outside_real.pdf", b"outside")
+    lib.trash_dir.mkdir(exist_ok=True)
+    try:
+        os.symlink(outside, lib.trash_dir / "link.pdf")
+    except (OSError, NotImplementedError, PermissionError):
+        pytest.skip("symlinks not available")
+    assert lib.list_trash() == []
+    res = lib.empty_trash()
+    assert res == {"deleted": 0, "failed": 0, "failed_names": []}
+    assert outside.read_bytes() == b"outside"
+    assert (lib.trash_dir / "link.pdf").is_symlink()
