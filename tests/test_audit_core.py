@@ -126,9 +126,10 @@ def test_duplicate_fills_blank_metadata_only(lib, tmp_path):
                            (first.file_id,)).fetchone()
     assert row["chapter"] == 7 and row["kind"] == "جزوه"
     assert row["original_name"] == "plain.pdf"      # names never merge
-    # school_year is auto-stamped at import, so it is not blank and a
-    # package value must not overwrite it; a truly blank one fills.
-    assert row["school_year"] != "1404-1405"
+    # import leaves the school year blank (a year is only a guess
+    # until confirmed), so the package value fills it; a filled
+    # value is then never overwritten by a later package.
+    assert row["school_year"] == "1404-1405"
     lib.conn.execute("UPDATE files SET school_year=NULL WHERE id=?",
                      (first.file_id,))
     lib.conn.commit()

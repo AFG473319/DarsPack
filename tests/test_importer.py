@@ -9,7 +9,6 @@ from darspack.core import importer
 from darspack.core.importer import import_file, import_paths
 from darspack.core.library import Library
 from darspack.core.normalize import match_key
-from darspack.core.schoolyear import current_school_year
 
 
 @pytest.fixture()
@@ -34,8 +33,10 @@ def test_import_creates_row_and_file(lib, sample):
     assert row["original_name"] == "نمونه سوال ریاضی فصل 3.pdf"
     assert row["stored_name"] == "000001.pdf"
     assert (lib.files_dir / "000001.pdf").exists()
-    assert row["kind"] == "نمونه‌سوال"          # suggestion applied
-    assert row["chapter"] == 3
+    # Filename guesses are suggestions for the classify dialog, never
+    # stored values: kind/chapter stay blank until the user confirms.
+    assert row["kind"] is None and row["chapter"] is None
+    assert row["school_year"] is None
 
 
 def test_identical_file_is_reported_as_duplicate(lib, sample):
@@ -135,13 +136,14 @@ def test_batch_survives_a_missing_file(lib, tmp_path):
 
 
 def test_catalog_stamps_match_key_and_school_year(lib, sample):
-    # search and dedup silently depend on both stamps being written at
-    # import time — this file name is typed with Arabic ك and ي on purpose
+    # search and dedup depend on the match-key stamp written at import
+    # time — this file name is typed with Arabic ك and ي on purpose.
+    # The school year is a guess until confirmed, so it stays blank.
     name = "كاربرگ فيزيك.pdf"
     import_file(lib, sample(name))
     row = lib.conn.execute("SELECT name_norm, school_year FROM files").fetchone()
     assert row["name_norm"] == match_key(name)
-    assert row["school_year"] == current_school_year()
+    assert row["school_year"] is None
 
 
 def test_display_name_drives_catalog_and_suggestion(lib, tmp_path):
@@ -155,7 +157,9 @@ def test_display_name_drives_catalog_and_suggestion(lib, tmp_path):
         "SELECT original_name, name_norm, kind, chapter FROM files").fetchone()
     assert row["original_name"] == "کاربرگ فیزیک فصل 2.pdf"
     assert row["name_norm"] == match_key("کاربرگ فیزیک فصل 2.pdf")
-    assert row["kind"] == "کاربرگ" and row["chapter"] == 2
+    # the filename suggestion is not stored; the classify dialog
+    # pre-fills from it and only a confirmed save writes values
+    assert row["kind"] is None and row["chapter"] is None
 
 
 def test_meta_overrides_suggestions(lib, sample):
@@ -182,15 +186,17 @@ def test_reopen_sweeps_orphans_but_keeps_real_files(tmp_path, sample):
         assert real.exists()
         (lib.files_dir / "tmp_7.pdf").write_bytes(b"tmp leftover")
         (lib.files_dir / "999999.pdf").write_bytes(b"orphan of a rolled-back row")
-        # the tmp copy must be stale for the sweep to touch it: a fresh
-        # tmp_* may be an in-flight import from another process
+        # both leftovers must be stale for the sweep to touch them: a
+        # fresh tmp_* or numbered file may be an in-flight import from
+        # another process whose row has not committed yet
         old = time.time() - 3600
         os.utime(lib.files_dir / "tmp_7.pdf", (old, old))
+        os.utime(lib.files_dir / "999999.pdf", (old, old))
 
     with Library(tmp_path / "lib") as lib:
         assert not (lib.files_dir / "tmp_7.pdf").exists()
-        # an orphaned numbered file is no longer deleted silently: it is
-        # moved to .trash with a log record (M5)
+        # an orphaned numbered file is not deleted silently: it is
+        # moved to .trash with a log record
         assert not (lib.files_dir / "999999.pdf").exists()
         assert (lib.files_dir / ".trash" / "999999.pdf").exists()
         assert real.exists() and real.read_bytes() == b"lesson-content"
@@ -211,10 +217,12 @@ def test_duplicate_message_names_the_existing_file(lib, sample):
 
 def test_lesson_suggestion_is_stored(lib, sample):
     # «درس» is parsed like «فصل» but lands in its OWN column (design
-    # decision 2026-10-24: a file may have درس, فصل, both, or neither)
+    # decision 2026-10-24: a file may have درس, فصل, both, or neither).
+    # A filename guess alone is never stored: both stay blank until
+    # the user confirms in the classify dialog.
     import_file(lib, sample("فارسی درس 3.pdf"))
     row = lib.conn.execute("SELECT chapter, lesson FROM files").fetchone()
-    assert row["lesson"] == 3 and row["chapter"] is None
+    assert row["lesson"] is None and row["chapter"] is None
 
 
 def test_meta_lesson_override(lib, sample):
@@ -394,7 +402,9 @@ def test_import_file_unknown_manifest_kind_and_none_path(lib, sample):
     res = import_file(lib, sample("جزوه جدید.pdf"), meta={"kind": "badkind"})
     assert res.status == "imported"
     row = lib.conn.execute("SELECT kind FROM files WHERE id=?", (res.file_id,)).fetchone()
-    assert row["kind"] == "جزوه"
+    # an unknown manifest kind is dropped, and the filename guess is
+    # not stored either: kind stays blank until confirmed
+    assert row["kind"] is None
 
 
 def test_import_paths_skips_unreadable_subdirs(lib, tmp_path, monkeypatch):
