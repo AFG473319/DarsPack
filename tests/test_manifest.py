@@ -515,3 +515,250 @@ def test_index_html_renders_chapter_and_empty_list():
     assert "فصل 5" in page and "ریاضی" in page
     empty = make_index_html({"created": "2026-10-24T10:00:00", "files": []})
     assert "0 فایل" in empty
+
+
+# --- Regression tests: untrusted catalog rows and hostile packages ---
+
+def _insert_row(lib, stored, original, data=b"x"):
+    import hashlib as _hl
+    lib.conn.execute(
+        "INSERT INTO files(stored_name, original_name, name_norm,"
+        " size_bytes, sha256, imported_at) VALUES (?,?,?,?,?,?)",
+        (stored, original, original, len(data),
+         _hl.sha256(data).hexdigest(), "2026-01-01T00:00:00"))
+    lib.conn.commit()
+    return lib.conn.execute("SELECT last_insert_rowid()").fetchone()[0]
+
+
+def test_export_never_reads_outside_files(tmp_path):
+    secret = tmp_path / "secret.txt"
+    secret.write_bytes(b"top secret bytes")
+    with Library(tmp_path / "lib") as lib:
+        good = tmp_path / "good.pdf"
+        good.write_bytes(b"good content")
+        import_file(lib, good)
+        bad_id = _insert_row(lib, "../../secret.txt", "innocent.pdf")
+        ids = [r["id"] for r in lib.conn.execute("SELECT id FROM files")]
+        out = tmp_path / "out.zip"
+        info = export_package(lib.conn, lib.files_dir, ids, out,
+                              skip_missing=True)
+        assert info["count"] == 1
+        assert "innocent.pdf" in info["missing"]
+        assert "innocent.pdf" in info["invalid"]
+        with zipfile.ZipFile(out) as zf:
+            payload = b"".join(zf.read(n) for n in zf.namelist()
+                               if n.startswith("files/"))
+        assert b"top secret" not in payload
+        assert verify_package(out).ok
+
+
+def test_export_reports_swapped_bytes_same_size(tmp_path):
+    with Library(tmp_path / "lib") as lib:
+        src = tmp_path / "a.pdf"
+        src.write_bytes(b"original-bytes")
+        result = import_file(lib, src)
+        stored = lib.conn.execute(
+            "SELECT stored_name FROM files WHERE id=?",
+            (result.file_id,)).fetchone()[0]
+        (lib.files_dir / stored).write_bytes(b"swapped--bytes")
+        out = tmp_path / "out.zip"
+        info = export_package(lib.conn, lib.files_dir, [result.file_id],
+                              out, skip_missing=True)
+        assert info["count"] == 0
+        assert info["invalid"] == ["a.pdf"]
+        with pytest.raises(RuntimeError):
+            export_package(lib.conn, lib.files_dir, [result.file_id],
+                           tmp_path / "out2.zip")
+
+
+def test_export_refuses_destination_inside_library_root(tmp_path):
+    with Library(tmp_path / "lib") as lib:
+        src = tmp_path / "a.pdf"
+        src.write_bytes(b"data")
+        result = import_file(lib, src)
+        with pytest.raises(ValueError):
+            export_package(lib.conn, lib.files_dir, [result.file_id],
+                           lib.root / "settings.json")
+
+
+def _write_raw_package(path, members, manifest):
+    with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as zf:
+        for name, data in members.items():
+            zf.writestr(name, data)
+        zf.writestr("manifest.json", json.dumps(manifest,
+                                                 ensure_ascii=False))
+        zf.writestr("index.html", "<html></html>")
+    return path
+
+
+def _manifest(entries, version=1):
+    return {"format": "darspack-package", "version": version,
+            "created": "2026-01-01T00:00:00", "files": entries}
+
+
+def _entry(path, data, name="a.pdf", sha=None, size=None, **extra):
+    import hashlib as _hl
+    entry = {"path": path, "name": name,
+             "sha256": sha if sha is not None else _hl.sha256(data).hexdigest(),
+             "size": len(data) if size is None else size}
+    entry.update(extra)
+    return entry
+
+
+def test_verify_rejects_unsupported_version(tmp_path):
+    data = b"payload"
+    pkg = _write_raw_package(tmp_path / "v999.zip",
+                             {"files/a.pdf": data},
+                             _manifest([_entry("files/a.pdf", data)],
+                                       version=999))
+    report = verify_package(pkg)
+    assert not report.ok
+    assert any("نسخه" in p for p in report.problems)
+
+
+def test_verify_rejects_entry_outside_files(tmp_path):
+    data = b"payload"
+    pkg = _write_raw_package(tmp_path / "evil.zip", {"evil.pdf": data},
+                             _manifest([_entry("evil.pdf", data)]))
+    report = verify_package(pkg)
+    assert not report.ok
+    assert any("files/" in p for p in report.problems)
+
+
+def test_verify_rejects_dangerous_member_and_long_paths(tmp_path):
+    data = b"MZ payload"
+    long_arc = "files/" + "a" * 300 + ".pdf"
+    pkg = _write_raw_package(
+        tmp_path / "exe.zip",
+        {"files/001 - جزوه.exe": data, long_arc: data},
+        _manifest([_entry("files/001 - جزوه.exe", data, name="جزوه.exe"),
+                   _entry(long_arc, data, name="long.pdf")]))
+    report = verify_package(pkg)
+    assert not report.ok
+    assert any("اجرایی" in p for p in report.problems)
+    assert any("طولانی" in p for p in report.problems)
+
+
+def test_verify_refuses_oversized_catalog_without_extracting(tmp_path,
+                                                             monkeypatch):
+    import darspack.core.manifest as manifest_mod
+    monkeypatch.setattr(manifest_mod, "MAX_CATALOG_BYTES", 1024)
+    data = b"x"
+    pkg = _write_raw_package(
+        tmp_path / "bigcat.zip",
+        {"files/a.pdf": data, "catalog.db": b"\0" * 4096},
+        _manifest([_entry("files/a.pdf", data)]))
+    report = verify_package(pkg)
+    assert not report.ok
+    assert any("بزرگ" in p for p in report.problems)
+
+
+def test_verify_survives_hostile_manifest_numbers(tmp_path):
+    sha = "a" * 64
+    raw = ('{"format":"darspack-package","version":1,"files":['
+           '{"path":"files/a.pdf","name":"a.pdf",'
+           '"sha256":"' + sha + '","size":1' + "9" * 5000 + "}]}")
+    pkg = tmp_path / "hostile.zip"
+    with zipfile.ZipFile(pkg, "w") as zf:
+        zf.writestr("files/a.pdf", b"x")
+        zf.writestr("manifest.json", raw)
+        zf.writestr("index.html", "<html></html>")
+    report = verify_package(pkg)   # must report, never raise
+    assert not report.ok
+
+
+def test_verify_cancel_stops_promptly(tmp_path):
+    data = b"z" * (2 * 1024 * 1024)
+    pkg = _write_raw_package(tmp_path / "big.zip", {"files/a.pdf": data},
+                             _manifest([_entry("files/a.pdf", data)]))
+    calls = {"n": 0}
+
+    def cancel():
+        calls["n"] += 1
+        return calls["n"] > 2
+
+    report = verify_package(pkg, cancel=cancel)
+    assert not report.ok
+    assert any("لغو" in p for p in report.problems)
+
+
+def test_export_long_and_dotted_names_verify_ok(tmp_path):
+    with Library(tmp_path / "lib") as lib:
+        for index, name in enumerate(("الف" * 160 + ".pdf", "notes...")):
+            src = tmp_path / f"src-{index}.pdf"
+            src.write_bytes(b"content-" + name.encode()[:8])
+            import_file(lib, src, display_name=name)
+        ids = [r["id"] for r in lib.conn.execute("SELECT id FROM files")]
+        out = tmp_path / "names.zip"
+        info = export_package(lib.conn, lib.files_dir, ids, out)
+        assert info["count"] == 2
+        assert verify_package(out).ok
+
+
+def test_import_package_blank_overlong_fields_keeps_rest(tmp_path):
+    from darspack.core.manifest import import_package
+    data1, data2 = b"first", b"second"
+    entries = [
+        _entry("files/a.pdf", data1, name="a.pdf",
+               teacher="معلم" * 200, note="یادداشت" * 3000,
+               subject="ریاضی"),
+        _entry("files/b.pdf", data2, name="b.pdf", subject="علوم"),
+    ]
+    pkg = _write_raw_package(tmp_path / "overlong.zip",
+                             {"files/a.pdf": data1, "files/b.pdf": data2},
+                             _manifest(entries))
+    with Library(tmp_path / "receiver") as lib:
+        results = import_package(lib, pkg)
+        assert [r.status for r in results] == ["imported", "imported"]
+        row = lib.conn.execute(
+            "SELECT teacher_id, note FROM files WHERE original_name='a.pdf'"
+        ).fetchone()
+        assert row["teacher_id"] is None
+        assert row["note"] == ""
+
+
+def test_backup_catalog_swapped_from_other_backup_fails_verify(tmp_path):
+    from darspack.core.backup import backup_library
+    backups = []
+    for tag in ("one", "two"):
+        with Library(tmp_path / tag) as lib:
+            src = tmp_path / f"{tag}.pdf"
+            src.write_bytes(f"content-{tag}".encode())
+            import_file(lib, src)
+            out = tmp_path / f"backup-{tag}.zip"
+            backup_library(lib, out)
+            backups.append(out)
+    assert verify_package(backups[0]).ok
+    # Splice the other backup's catalog.db into the first backup.
+    forged = tmp_path / "forged.zip"
+    with zipfile.ZipFile(backups[1]) as zin:
+        other_catalog = zin.read("catalog.db")
+    with zipfile.ZipFile(backups[0]) as zin, \
+            zipfile.ZipFile(forged, "w", zipfile.ZIP_DEFLATED) as zout:
+        for info in zin.infolist():
+            data = other_catalog if info.filename == "catalog.db" \
+                else zin.read(info.filename)
+            zout.writestr(info.filename, data)
+    report = verify_package(forged)
+    assert not report.ok
+    assert any("هم‌خوانی" in p for p in report.problems)
+
+
+def test_import_package_refuses_when_disk_cannot_hold_it(tmp_path,
+                                                         monkeypatch):
+    import darspack.core.manifest as manifest_mod
+    from darspack.core.manifest import import_package
+
+    class _Usage:
+        total = 10 ** 12
+        used = 0
+        free = 1024 * 1024  # 1 MiB free everywhere
+
+    monkeypatch.setattr(manifest_mod.shutil, "disk_usage",
+                        lambda _p: _Usage())
+    data = b"x" * (2 * 1024 * 1024)
+    pkg = _write_raw_package(tmp_path / "big.zip", {"files/a.pdf": data},
+                             _manifest([_entry("files/a.pdf", data)]))
+    with Library(tmp_path / "receiver") as lib:
+        with pytest.raises(ValueError, match="فضای خالی"):
+            import_package(lib, pkg)
