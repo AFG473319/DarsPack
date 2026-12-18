@@ -17,16 +17,23 @@ from pathlib import Path
 
 from ..core import db
 from ..core.backup import backup_library, backup_filename
+from ..core.content_safety import dangerous_suffix_of, has_dangerous_suffix
 from ..core.dedup import duplicate_groups, version_conflicts
 from ..core.importer import import_file
-from ..core.library import Library
-from ..core.manifest import export_package, verify_package
-from ..core.normalize import match_key
+from ..core.library import Library, safe_stored_path
+from ..core.manifest import (
+    MAX_MANIFEST_ENTRIES, MAX_PACKAGE_MEMBER_BYTES, MAX_PACKAGE_MEMBERS,
+    MAX_PACKAGE_TOTAL_BYTES, MAX_VERIFY_PROBLEMS, export_package,
+    verify_package,
+)
+from ..core.normalize import (
+    MAX_NOTE_LEN, MAX_SCHOOL_YEAR_LEN, MAX_SUBJECT_LEN, MAX_TAGS_PER_FILE,
+    MAX_TAG_LEN, match_key,
+)
 from ..core.search import search
 from ..core.stats import library_stats
 from ..core.suggest import suggest, learn_hint, load_hints
 from ..paths import default_library_path, user_documents_dir
-from ..web.sync import safe_stored_path
 from .extractor import extract_preview
 
 DEFAULT_LIBRARY_PATH = default_library_path()
@@ -42,7 +49,7 @@ SUPPORTED_PROTOCOL_VERSIONS = (
 )
 
 #: Tools that only read.  Advertised as ``readOnlyHint`` so clients can
-#: auto-approve them and so agents know they are safe to call freely.
+#: auto-approve them and so callers know they are safe to call freely.
 READ_ONLY_TOOLS = frozenset({
     "darspack_list_subjects",
     "darspack_get_unclassified_files",
@@ -52,6 +59,15 @@ READ_ONLY_TOOLS = frozenset({
     "darspack_check_duplicates",
     "darspack_verify_package",
     "darspack_get_stats",
+})
+
+#: Tools that can replace or add files/packages on disk.  Advertised as
+#: ``destructiveHint`` so clients can ask before running them.
+DESTRUCTIVE_TOOLS = frozenset({
+    "darspack_import_file",
+    "darspack_trash_file",
+    "darspack_export_package",
+    "darspack_backup_library",
 })
 
 
@@ -69,17 +85,24 @@ MAX_CHARS_MIN, MAX_CHARS_MAX = 100, 10_000
 MAX_BATCH_ITEMS = 200
 MAX_EXPORT_FILES = 200
 MAX_EXPORT_BYTES = 512 * 1024 * 1024
+MAX_BACKUP_FILES = MAX_PACKAGE_MEMBERS
+MAX_BACKUP_BYTES = MAX_PACKAGE_TOTAL_BYTES
 MAX_VERIFY_PACKAGE_BYTES = 1024 * 1024 * 1024
-MAX_VERIFY_MEMBERS = 10_000
-MAX_VERIFY_TOTAL_UNCOMPRESSED = 2 * 1024 * 1024 * 1024
+MAX_VERIFY_MEMBERS = MAX_PACKAGE_MEMBERS
+MAX_VERIFY_TOTAL_UNCOMPRESSED = MAX_PACKAGE_TOTAL_BYTES
 MAX_STDIO_LINE_BYTES = 1_000_000
 MAX_BATCH_REQUESTS = 100
+#: Aggregate cap on tools/call entries inside one JSON-RPC batch.  A batch
+#: must not multiply the per-tool bounds: read-only calls are capped in
+#: total here, and a write call is only allowed as the batch's single
+#: tools/call entry (see handle_request).
+MAX_BATCH_TOOL_CALLS = 20
 MAX_BATCH_DEPTH = 3
-MAX_SUBJECT_CHARS = 200
-MAX_TAG_CHARS = 100
-MAX_TAGS = 50
-MAX_NOTE_CHARS = 2_000
-MAX_SCHOOL_YEAR_CHARS = 50
+MAX_SUBJECT_CHARS = MAX_SUBJECT_LEN
+MAX_TAG_CHARS = MAX_TAG_LEN
+MAX_TAGS = MAX_TAGS_PER_FILE
+MAX_NOTE_CHARS = MAX_NOTE_LEN
+MAX_SCHOOL_YEAR_CHARS = MAX_SCHOOL_YEAR_LEN
 MAX_QUERY_CHARS = 500
 MAX_PATH_CHARS = 4_096
 MAX_LISTED_ITEMS = 1_000
@@ -158,6 +181,18 @@ def _is_valid_chapter_lesson(value) -> bool:
     )
 
 
+class LibraryNotInitialisedError(RuntimeError):
+    """The library folder has no catalog yet.
+
+    The desktop app creates and maintains the catalog on first open;
+    this headless server must never create, seed or sweep one itself.
+    """
+
+
+#: US spelling alias for the same error.
+LibraryNotInitializedError = LibraryNotInitialisedError
+
+
 class DarsPackMcpServer:
     """Core handler for MCP protocol methods."""
 
@@ -198,11 +233,43 @@ class DarsPackMcpServer:
                 pass
         return DEFAULT_LIBRARY_PATH
 
+    def _not_initialised(self) -> LibraryNotInitialisedError:
+        return LibraryNotInitialisedError(
+            "Library not initialised: open it in the desktop app first "
+            f"(library folder: {self.library_path})")
+
+    def _open_library(self) -> Library:
+        """Open the existing catalog without any maintenance passes.
+
+        Mirrors the LAN server: schema creation, seeding, orphan sweep
+        and the health check belong to the desktop app's open.  A folder
+        with no catalog (or a catalog file with no schema) is a clear
+        error here and is left exactly as found — nothing is created.
+        """
+        if self._lib is not None:
+            return self._lib
+        root = Path(self.library_path)
+        catalog = root / "catalog.db"
+        if not catalog.is_file():
+            raise self._not_initialised()
+        lib = Library(root, maintain=False)
+        try:
+            lib.open()
+            tables = {row[0] for row in lib.conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' "
+                "AND name IN ('files', 'subjects')")}
+        except Exception as exc:
+            lib.close()
+            raise self._not_initialised() from exc
+        if not {"files", "subjects"} <= tables:
+            lib.close()
+            raise self._not_initialised()
+        self._lib = lib
+        return self._lib
+
     @property
     def lib(self) -> Library:
-        if self._lib is None:
-            self._lib = Library(self.library_path).open()
-        return self._lib
+        return self._open_library()
 
     def close(self) -> None:
         if self._lib is not None:
@@ -298,7 +365,7 @@ class DarsPackMcpServer:
                         },
                         "note": {"type": ["string", "null"], "description": "Additional note"},
                     },
-                    "required": ["file_id", "subject"],
+                    "required": ["file_id"],
                 },
                 "handler": self.tool_classify_file,
             },
@@ -320,7 +387,7 @@ class DarsPackMcpServer:
                                     "school_year": {"type": ["string", "null"]},
                                     "tags": {"type": "array", "items": {"type": "string"}},
                                 },
-                                "required": ["file_id", "subject"],
+                                "required": ["file_id"],
                             },
                         }
                     },
@@ -396,6 +463,11 @@ class DarsPackMcpServer:
                             "type": "string",
                             "description": "Absolute output path for the .zip file",
                         },
+                        "overwrite": {
+                            "type": "boolean",
+                            "default": False,
+                            "description": "Replace an existing non-ZIP file at output_path",
+                        },
                     },
                     "required": ["file_ids", "output_path"],
                 },
@@ -460,8 +532,12 @@ class DarsPackMcpServer:
                 return {"error": "Subject name is too long "
                                  f"(max {MAX_SUBJECT_CHARS} characters)"}
             return {"error": "Subject name cannot be empty"}
+        if not match_key(name):
+            return {"error": "Subject name cannot be empty"}
         with self.lib.conn:
             sid = db.get_or_create(self.lib.conn, "subjects", name)
+        if sid is None:
+            return {"error": "Subject name cannot be empty"}
         return {"id": sid, "name": name, "status": "ok"}
 
     def tool_get_unclassified_files(self, args: dict) -> dict:
@@ -551,9 +627,10 @@ class DarsPackMcpServer:
 
         # A crafted catalog row must not turn the preview into a read
         # of a file outside the library's files/ folder.
-        stored_file = safe_stored_path(self.lib.files_dir,
-                                       row["stored_name"])
-        if stored_file is None:
+        try:
+            stored_file = safe_stored_path(self.lib.files_dir,
+                                           row["stored_name"])
+        except (ValueError, TypeError, OSError):
             return {"error": "stored file is unavailable"}
         max_chars = _clamp_int(
             args.get("max_chars", 1500), 1500, MAX_CHARS_MIN, MAX_CHARS_MAX
@@ -563,7 +640,6 @@ class DarsPackMcpServer:
         return {
             "id": fid,
             "original_name": row["original_name"],
-            "stored_name": row["stored_name"],
             "size_bytes": row["size_bytes"],
             "sha256": row["sha256"],
             "preview": preview_text,
@@ -573,15 +649,24 @@ class DarsPackMcpServer:
         fid = _strict_int_id(args.get("file_id"))
         if fid is None:
             return {"error": "file_id is required and must be an integer"}
-        raw_subject = args.get("subject")
-        subject = _bounded_text(raw_subject, MAX_SUBJECT_CHARS) \
-            if isinstance(raw_subject, str) else ""
-        if isinstance(raw_subject, str) and not subject and \
-                _strip_controls(raw_subject).strip():
-            return {"error": "Subject name is too long "
-                             f"(max {MAX_SUBJECT_CHARS} characters)"}
-        if not subject:
-            return {"error": "Subject name cannot be empty"}
+        # Subject is optional: absent or null leaves it unchanged.  A
+        # present but empty subject is rejected outright; a present name
+        # with no searchable text (diacritics only) is passed through and
+        # reported below as not applied, changing nothing.
+        subject_requested = "subject" in args and args.get("subject") is not None
+        subject = None
+        subject_applied = False
+        if subject_requested:
+            raw_subject = args.get("subject")
+            if not isinstance(raw_subject, str):
+                return {"error": "Subject name cannot be empty"}
+            subject = _bounded_text(raw_subject, MAX_SUBJECT_CHARS)
+            if subject is None:
+                return {"error": "Subject name is too long "
+                                 f"(max {MAX_SUBJECT_CHARS} characters)"}
+            if not subject:
+                return {"error": "Subject name cannot be empty"}
+            subject_applied = bool(match_key(subject))
         chapter = args.get("chapter")
         lesson = args.get("lesson")
         if not _is_valid_chapter_lesson(chapter):
@@ -608,19 +693,22 @@ class DarsPackMcpServer:
             school_year = _bounded_text(school_year, MAX_SCHOOL_YEAR_CHARS)
             if school_year is None:
                 return {"error": "school_year is too long"}
+        # Tags absent or null leaves them; [] clears them; a list replaces.
         raw_tags = args.get("tags")
-        if raw_tags is not None and not isinstance(raw_tags, list):
-            return {"error": "tags must be a list of strings"}
-        if raw_tags is not None and len(raw_tags) > MAX_TAGS:
-            return {"error": f"tags exceeds the maximum of {MAX_TAGS}"}
-        tags = []
-        for raw_t in raw_tags or []:
-            if not isinstance(raw_t, str):
+        tags = None
+        if raw_tags is not None:
+            if not isinstance(raw_tags, list):
                 return {"error": "tags must be a list of strings"}
-            cleaned_tag = _bounded_text(raw_t, MAX_TAG_CHARS)
-            if cleaned_tag is None:
-                return {"error": "tag is too long"}
-            tags.append(cleaned_tag)
+            if len(raw_tags) > MAX_TAGS:
+                return {"error": f"tags exceeds the maximum of {MAX_TAGS}"}
+            tags = []
+            for raw_t in raw_tags:
+                if not isinstance(raw_t, str):
+                    return {"error": "tags must be a list of strings"}
+                cleaned_tag = _bounded_text(raw_t, MAX_TAG_CHARS)
+                if cleaned_tag is None:
+                    return {"error": "tag is too long"}
+                tags.append(cleaned_tag)
         note = args.get("note")
         if note is not None:
             if not isinstance(note, str):
@@ -629,59 +717,80 @@ class DarsPackMcpServer:
             if note is None:
                 return {"error": "note is too long"}
 
-        conn = self.lib.conn
-        # Fetch the file FIRST: creating the subject before this check used
-        # to leave a junk subject behind when the file id was wrong, and
-        # the early return inside `with conn:` committed that insert.
-        cur_row = conn.execute("SELECT * FROM files WHERE id=?", (fid,)).fetchone()
-        if not cur_row:
+        # Only fields the caller actually specified are handed to the
+        # core; unspecified (or null) fields keep their current values
+        # because the core update touches nothing else.  The core reads
+        # the row inside its own transaction, so a concurrent edit to an
+        # unspecified field is never reverted from a stale snapshot here.
+        fields: dict = {}
+        applied: list[str] = []
+        if subject_requested and subject_applied:
+            applied.append("subject")
+        if chapter is not None:
+            fields["chapter"] = chapter
+            applied.append("chapter")
+        if lesson is not None:
+            fields["lesson"] = lesson
+            applied.append("lesson")
+        if resolved_kind is not None:
+            fields["kind"] = resolved_kind
+            applied.append("kind")
+        if school_year is not None:
+            fields["school_year"] = school_year
+            applied.append("school_year")
+        if note is not None:
+            fields["note"] = note
+            applied.append("note")
+        if tags is not None:
+            applied.append("tags")
+
+        try:
+            updated = self.lib.update_file_metadata(
+                fid, tags=tags,
+                subject_name=subject if subject_requested else None,
+                **fields)
+        except KeyError:
             return {"error": f"File with id {fid} not found"}
+        except ValueError as exc:
+            return {"error": str(exc)}
 
-        with conn:
-            subject_id = db.get_or_create(conn, "subjects", subject)
+        # The stored subject name (not the caller's spelling) is reported,
+        # so a name that resolved to nothing plainly shows as not applied.
+        row = self.lib.conn.execute(
+            "SELECT s.name FROM files f LEFT JOIN subjects s "
+            "ON s.id=f.subject_id WHERE f.id=?", (fid,)).fetchone()
+        actual_subject = row[0] if row is not None else None
 
-            # Unspecified fields keep their current values — classifying by
-            # subject only must never wipe chapter/lesson.
-            final_kind = resolved_kind or cur_row["kind"]
-            final_year = school_year if school_year is not None else cur_row["school_year"]
-            final_note = note if note is not None else cur_row["note"]
-            final_chapter = chapter if chapter is not None else cur_row["chapter"]
-            final_lesson = lesson if lesson is not None else cur_row["lesson"]
+        if subject_requested and subject_applied and actual_subject:
+            try:
+                with self.lib.conn:
+                    for token in match_key(
+                            Path(updated["original_name"]).stem).split():
+                        if len(token) >= 3:
+                            learn_hint(self.lib.conn, token, actual_subject)
+                    db.log(self.lib.conn, "mcp_classify",
+                           f"file {fid} → {actual_subject}")
+            except Exception:
+                pass
 
-            conn.execute(
-                """UPDATE files
-                   SET subject_id=?, chapter=?, lesson=?, kind=?, school_year=?, note=?
-                   WHERE id=?""",
-                (subject_id, final_chapter, final_lesson, final_kind, final_year, final_note, fid),
-            )
-
-            # Update tags if provided
-            if tags:
-                conn.execute("DELETE FROM file_tags WHERE file_id=?", (fid,))
-                for t in tags:
-                    if t:
-                        tag_id = db.get_or_create(conn, "tags", t)
-                        if tag_id is not None:
-                            conn.execute(
-                                "INSERT OR IGNORE INTO file_tags(file_id, tag_id) VALUES (?,?)",
-                                (fid, tag_id),
-                            )
-
-            # Learn hint tokens
-            for token in match_key(Path(cur_row["original_name"]).stem).split():
-                if len(token) >= 3:
-                    learn_hint(conn, token, subject)
-
-            db.log(conn, "mcp_classify", f"file {fid} → {subject}")
-
-        return {
+        result = {
             "status": "success",
             "file_id": fid,
-            "subject": subject,
-            "chapter": final_chapter,
-            "lesson": final_lesson,
-            "kind": final_kind,
+            "subject": actual_subject,
+            "subject_applied": bool(subject_requested and subject_applied),
+            "applied": applied,
+            "chapter": updated["chapter"],
+            "lesson": updated["lesson"],
+            "kind": updated["kind"],
+            "school_year": updated.get("school_year"),
+            "note": updated.get("note"),
         }
+        if subject_requested and not subject_applied:
+            result["not_applied"] = ["subject"]
+            result["warnings"] = [
+                "subject was not applied: no searchable text after "
+                "normalization"]
+        return result
 
     def tool_batch_classify(self, args: dict) -> dict:
         items = args.get("items")
@@ -713,6 +822,11 @@ class DarsPackMcpServer:
         keep_dup = args.get("keep_duplicate", False)
         if not isinstance(keep_dup, bool):
             return {"error": "keep_duplicate must be a boolean"}
+        # Network/agent ingress never stores code-running files: the
+        # same suffix list the LAN upload and package import refuse.
+        if dangerous_suffix_of(src_path):
+            return {"error": "refusing to import a dangerous file "
+                             "type that runs code when opened"}
         res = import_file(self.lib, src_path, keep_duplicate=keep_dup)
         return {
             "status": res.status,
@@ -733,9 +847,18 @@ class DarsPackMcpServer:
         }
 
     def tool_list_trash(self, args: dict) -> dict:
+        # Typed, bounded fields only: the internal stored name and the
+        # raw sidecar dict are library internals, never disclosed.
+        fields = ("trash_name", "original_name", "size", "deleted_at",
+                  "subject_name", "kind", "chapter", "lesson",
+                  "school_year", "sha256", "note")
         items = self.lib.list_trash()
+        projected = [
+            {key: item.get(key) for key in fields
+             if key in item} for item in items
+        ]
         return {"count": len(items),
-                "items": items[:MAX_LISTED_ITEMS],
+                "items": projected[:MAX_LISTED_ITEMS],
                 "truncated": len(items) > MAX_LISTED_ITEMS}
 
     def tool_restore_trash_file(self, args: dict) -> dict:
@@ -803,17 +926,35 @@ class DarsPackMcpServer:
         out_path = Path(raw_out)
         if not file_ids:
             return {"error": "file_ids cannot be empty"}
-        # Bounds before any zip is written: catalogued bytes, and only
-        # plain contained stored names may be packed.
+        overwrite = args.get("overwrite", False)
+        if not isinstance(overwrite, bool):
+            return {"error": "overwrite must be a boolean"}
+        # Never silently destroy a non-archive file that happens to
+        # sit at the output path; replacing an existing package ZIP
+        # is the normal re-export workflow and stays allowed.
+        try:
+            if out_path.is_file() and not overwrite \
+                    and not zipfile.is_zipfile(out_path):
+                return {"error": "output_path already exists and is "
+                                 "not a ZIP package; pass "
+                                 "overwrite=true to replace it"}
+        except OSError:
+            return {"error": "output_path cannot be checked"}
+        # Bounds before any zip is written, measured on the bytes
+        # actually on disk: a catalogued size that lies small must
+        # not smuggle an unbounded export past the cap.
         marks = ",".join("?" * len(file_ids))
         total_bytes = 0
         for row in self.lib.conn.execute(
                 f"SELECT stored_name, size_bytes FROM files "
                 f"WHERE id IN ({marks})", file_ids):
-            if safe_stored_path(self.lib.files_dir,
-                                row["stored_name"]) is None:
+            try:
+                stored_file = safe_stored_path(self.lib.files_dir,
+                                               row["stored_name"])
+                actual_bytes = stored_file.stat().st_size
+            except (ValueError, TypeError, OSError):
                 return {"error": "a selected file is unavailable"}
-            total_bytes += row["size_bytes"] or 0
+            total_bytes += actual_bytes
         if total_bytes > MAX_EXPORT_BYTES:
             return {"error": f"export exceeds the maximum of "
                              f"{MAX_EXPORT_BYTES} bytes"}
@@ -871,14 +1012,37 @@ class DarsPackMcpServer:
                                     or len(raw_dir) > MAX_PATH_CHARS):
             return {"error": "output_dir must be a string path"}
         out_dir = Path(raw_dir or user_documents_dir())
+        # Bound the snapshot by the bytes actually on disk before
+        # writing anything: a backup is a full unencrypted copy of the
+        # library, so its size/count limits are enforced here just
+        # like the export limits.
+        total_bytes = 0
+        file_count = 0
+        for row in self.lib.conn.execute(
+                "SELECT stored_name FROM files"):
+            file_count += 1
+            try:
+                stored_file = safe_stored_path(self.lib.files_dir,
+                                               row["stored_name"])
+                total_bytes += stored_file.stat().st_size
+            except (ValueError, TypeError, OSError):
+                continue        # missing bytes are reported by the backup
+        if file_count > MAX_BACKUP_FILES:
+            return {"error": f"backup exceeds the maximum of "
+                             f"{MAX_BACKUP_FILES} files"}
+        if total_bytes > MAX_BACKUP_BYTES:
+            return {"error": f"backup exceeds the maximum of "
+                             f"{MAX_BACKUP_BYTES} bytes"}
         out_dir.mkdir(parents=True, exist_ok=True)
         out_file = out_dir / backup_filename(directory=out_dir)
         info = backup_library(self.lib, out_file)
+        claimed_path = info.get("path") or str(out_file)
         with self.lib.conn:
-            db.log(self.lib.conn, "mcp_backup", f"snapshot saved to {out_file.name}")
+            db.log(self.lib.conn, "mcp_backup",
+                   f"snapshot saved to {Path(claimed_path).name}")
         return {
             "status": "success",
-            "path": str(out_file),
+            "path": claimed_path,
             "file_count": info["count"],
             "missing_count": info.get("missing_count", 0),
             "missing": info.get("missing", []),
@@ -910,6 +1074,29 @@ class DarsPackMcpServer:
             # nested array is one error reply instead of recursion.
             if len(req) > MAX_BATCH_REQUESTS or _depth > MAX_BATCH_DEPTH \
                     or (_depth == 0 and _batch_depth_exceeds(req)):
+                return {
+                    "jsonrpc": "2.0",
+                    "id": None,
+                    "error": {"code": -32600, "message": "Invalid Request"},
+                }
+            # Aggregate work budget across the batch: per-tool bounds
+            # assume one call per approval, so a batch must not
+            # multiply them. Read-only calls are capped in total, and
+            # a write call may ride in a batch only as its single
+            # entry — anything else is refused before anything runs.
+            tool_calls = [
+                item for item in req
+                if isinstance(item, dict)
+                and item.get("method") == "tools/call"
+            ]
+            def _called_tool(item):
+                params = item.get("params")
+                return params.get("name") if isinstance(params, dict) \
+                    else None
+            if len(tool_calls) > MAX_BATCH_TOOL_CALLS or (
+                    len(req) > 1 and any(
+                        _called_tool(item) not in READ_ONLY_TOOLS
+                        for item in tool_calls)):
                 return {
                     "jsonrpc": "2.0",
                     "id": None,
@@ -983,7 +1170,7 @@ class DarsPackMcpServer:
                 else:
                     entry["annotations"] = {
                         "readOnlyHint": False,
-                        "destructiveHint": name == "darspack_trash_file",
+                        "destructiveHint": name in DESTRUCTIVE_TOOLS,
                     }
                 tools_list.append(entry)
             return {"jsonrpc": "2.0", "id": msg_id, "result": {"tools": tools_list}}
