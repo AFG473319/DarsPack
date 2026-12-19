@@ -2061,9 +2061,12 @@ def test_copy_paths_skips_invalid_stored_names(window):
     assert text.strip()           # the healthy file's path is still copied
 
 
-def test_delete_invalid_stored_name_removes_catalog_row(window):
+def test_delete_invalid_stored_name_removes_catalog_row(window, monkeypatch):
+    from PySide6.QtWidgets import QMessageBox
+    monkeypatch.setattr(QMessageBox, "question",
+                        staticmethod(lambda *a, **k: QMessageBox.Yes))
     bad_id = _seed_invalid_stored_row(window)
-    window.delete_file(bad_id)        # confirmation stubbed to Yes
+    window.delete_file(bad_id)        # confirmation answered Yes here
     assert window.lib.conn.execute(
         "SELECT COUNT(*) c FROM files WHERE id=?", (bad_id,)
     ).fetchone()["c"] == 0

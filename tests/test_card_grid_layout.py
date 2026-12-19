@@ -59,7 +59,7 @@ def _cards_window(tmp_path, names):
         src = tmp_path / name
         src.write_bytes(name.encode())
         srcs.append(src)
-    lib = Library(tmp_path / "lib")
+    lib = Library(tmp_path / "lib").open()
     for src in srcs:
         import_file(lib, src)
     win = mw_module.MainWindow(lib.root,

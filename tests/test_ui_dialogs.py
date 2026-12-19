@@ -408,6 +408,7 @@ def test_settings_dialog_writes_json(tmp_path, qapp):
                      "follow_system": False,
                      "detect_from_content": False,
                      "library": str(tmp_path),
+                     "feedback_enabled": False,
                      "feedback_endpoint": "https://example.test/fb",
                      "feedback_form_url": ""}
 

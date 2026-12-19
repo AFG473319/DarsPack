@@ -42,7 +42,6 @@ def _pins_from_lines(lines):
         pins[name] = line[len(name):].strip() if not line.lower().startswith(name) else line.strip()
         # Normalise to "name==version" for comparison across files.
         spec = line.strip()
-        head = spec.split("==", 1)[0].strip()
         pins[name] = f"{name}=={spec.split('==', 1)[1].strip()}" if "==" in spec else spec
     return pins
 

@@ -24,12 +24,10 @@ from pathlib import Path
 from . import db
 from . import detect as detect_mod
 from .hashing import sha256_file
-from .library import _row_file_present, safe_member_path
+from .library import safe_member_path
 from .normalize import (MAX_NAME_LEN, MAX_SCHOOL_YEAR_LEN, MAX_SUBJECT_LEN,
                         MAX_TAG_LEN, clean_int_value, match_key,
                         sanitize_text, strip_controls)
-from .suggest import suggest
-from .schoolyear import current_school_year
 
 
 @dataclass
@@ -340,6 +338,8 @@ def _subject_names(conn) -> list[str] | None:
     A fresh library has no subjects yet; detect() then falls back to
     the junior-high default list, exactly like the filename heuristic.
     """
+    if conn is None:
+        return None
     from .suggest import active_subjects
     rows = conn.execute("SELECT name FROM subjects ORDER BY name").fetchall()
     return active_subjects([row["name"] for row in rows])
@@ -406,11 +406,6 @@ def import_file(lib, src, meta: dict | None = None,
     if not shown_name:
         shown_name = sanitize_text(
             src.name, MAX_NAME_LEN, field="file name").strip() or "file"
-    # Same vocabulary as detect() below, so the two paths agree on what a
-    # subject is (the subject itself is still never stored here).
-    subjects_vocab = (subject_names if subject_names is not None
-                      else _subject_names(conn))
-    suggestion = suggest(Path(shown_name).stem, subjects=subjects_vocab)
     meta = meta if isinstance(meta, dict) else {}
     clean = _clean_meta(meta)
     # Resolve any incoming kind through the canonical CHECK list so an

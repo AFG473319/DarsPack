@@ -378,11 +378,17 @@ def test_extract_reads_metas_in_worker_thread(tmp_path, qapp):
     # join via the same poll loop shape as _run_worker
     from PySide6.QtCore import QEventLoop, QTimer
     loop = QEventLoop()
-    deadline = QTimer(); deadline.setSingleShot(True)
-    deadline.timeout.connect(loop.quit); deadline.start(30000)
-    poll = QTimer(); poll.setInterval(10)
+    deadline = QTimer()
+    deadline.setSingleShot(True)
+    deadline.timeout.connect(loop.quit)
+    deadline.start(30000)
+    poll = QTimer()
+    poll.setInterval(10)
     poll.timeout.connect(lambda: loop.quit() if payloads else None)
-    poll.start(); loop.exec(); poll.stop(); deadline.stop()
+    poll.start()
+    loop.exec()
+    poll.stop()
+    deadline.stop()
     assert payloads, "extract done never emitted"
     import shiboken6
     if shiboken6.isValid(thread):
@@ -391,10 +397,10 @@ def test_extract_reads_metas_in_worker_thread(tmp_path, qapp):
     result = payloads[0]
     try:
         assert len(result["metas"]) == 40
-        assert result["metas"]["001 - فایل 0.pdf"]["name"] == "فایل 0.pdf"
+        assert result["metas"]["فایل 0.pdf"]["name"] == "فایل 0.pdf"
         extracted = (
-            Path(result["tmp"]) / "files" / "001 - فایل 0.pdf")
-        assert extracted.is_file()      # archived name kept verbatim
+            Path(result["tmp"]) / "files" / "فایل 0.pdf")
+        assert extracted.is_file()      # package numbering stripped
     finally:
         shutil_mod.rmtree(result.get("tmp", ""), ignore_errors=True)
 

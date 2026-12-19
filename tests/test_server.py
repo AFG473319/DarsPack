@@ -599,7 +599,7 @@ def test_check_pin_global_budget_trips_across_ips(tmp_path):
     # failures spread over many IPs still trip one shared budget, so
     # rotating source addresses cannot multiply the guessing rate
     share = ShareServer(str(tmp_path / "lib"))
-    for i in range(share.global_fail_limit() + 1):
+    for i in range(share.global_fail_limit + 1):
         assert not share.check_pin(f"10.1.0.{i}", "000000")
     assert not share.check_pin("10.9.9.9", share.pin)
 

@@ -608,14 +608,15 @@ def test_classify_empty_subject_rejected_and_keeps_subject(mcp_server, tmp_path)
 
 
 def test_classify_chapter_lesson_range_validated(mcp_server, tmp_path):
-    """C1: chapter/lesson must be integers in 1..40 (schema promise)."""
+    """Chapter/lesson must be integers in the one range every editor
+    accepts (1..999); 0 is the blank sentinel, never a stored value."""
     fid = _import_sample(mcp_server, tmp_path, "range.txt")
     _call_tool(mcp_server, "darspack_classify_file", {
         "file_id": fid, "subject": "ریاضی", "chapter": 3, "lesson": 2,
     })
 
-    for bad in ({"chapter": 0}, {"chapter": 41}, {"lesson": 0}, {"lesson": 99},
-                {"chapter": "3"}, {"lesson": 2.5}):
+    for bad in ({"chapter": 0}, {"chapter": 1000}, {"lesson": 0},
+                {"lesson": 1000}, {"chapter": "3"}, {"lesson": 2.5}):
         args = {"file_id": fid, "subject": "ریاضی"}
         args.update(bad)
         res = _call_tool(mcp_server, "darspack_classify_file", args)
@@ -623,10 +624,10 @@ def test_classify_chapter_lesson_range_validated(mcp_server, tmp_path):
 
     # Boundaries are accepted, and the stored values survive the bad calls.
     res = _call_tool(mcp_server, "darspack_classify_file", {
-        "file_id": fid, "subject": "ریاضی", "chapter": 40, "lesson": 1,
+        "file_id": fid, "subject": "ریاضی", "chapter": 999, "lesson": 1,
     })
     assert res["status"] == "success"
-    assert res["chapter"] == 40
+    assert res["chapter"] == 999
     assert res["lesson"] == 1
 
 

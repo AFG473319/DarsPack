@@ -483,7 +483,9 @@ def test_short_request_timeout_closes_stalled_client(tmp_path):
 
 @pytest.fixture()
 def mcp(tmp_path):
+    from darspack.core.library import Library
     from darspack.mcp.server import DarsPackMcpServer
+    Library(tmp_path / "lib").open().close()
     server = DarsPackMcpServer(tmp_path / "lib")
     src = tmp_path / "sample.txt"
     src.write_text("متن نمونه", encoding="utf-8")

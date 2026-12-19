@@ -33,7 +33,8 @@ from PySide6.QtCore import QObject, QThread, Signal, Slot
 
 from .user_errors import (
     NotEnoughSpaceError, TooManyMembersError, check_space_for_sizes,
-    not_enough_space_text, too_many_members_text, user_error_text,
+    not_enough_space_text, strip_package_prefix, too_many_members_text,
+    user_error_text,
 )
 
 from .. import __version__          # for the FeedbackPoster User-Agent
@@ -692,9 +693,11 @@ class PackageExtractWorker(QObject):
     reading the manifest metas. Members are then stream-copied in
     chunks — progress is byte-level and cancel lands inside a member,
     not just between members — and each member must land inside the
-    temp folder. Extracted names are kept exactly as archived
-    (including any ``NNN - `` package numbering); `metas` keys are the
-    posix paths relative to the extracted ``files/`` folder.
+    temp folder. Members under ``files/`` lose their ``NNN - ``
+    package numbering on extraction (a name that would collide
+    keeps its number instead of overwriting); `metas` keys are the
+    posix paths relative to the extracted ``files/`` folder, remapped
+    to the extracted names.
 
     `done` carries {"tmp": str, "metas": {...}, "declared_bytes": int,
     "space_ok": True} on success (ownership of the temp folder passes
@@ -766,16 +769,40 @@ class PackageExtractWorker(QObject):
                     return
                 metas = self._metas_for()
                 done_bytes = 0
+                extracted_keys: dict[str, str] = {}
+                used_dests: set[str] = set()
                 for info in infos:
                     if self._cancelled:
                         raise _ExtractCancelled()
-                    dest = (root / info.filename).resolve()
+                    dest_rel = info.filename.replace("\\", "/")
+                    rel_parts = dest_rel.split("/")
+                    member_key = "/".join(rel_parts[1:]) \
+                        if len(rel_parts) > 1 and rel_parts[0] == "files" \
+                        else None
+                    # Members under files/ lose their ``NNN - ``
+                    # package numbering on extraction (the manifest
+                    # name is the display name); a stripped name that
+                    # would collide keeps its numbered name instead
+                    # of overwriting the earlier member.
+                    if member_key is not None:
+                        stripped = strip_package_prefix(rel_parts[-1])
+                        if stripped and stripped != rel_parts[-1]:
+                            candidate = "/".join(
+                                rel_parts[:-1] + [stripped])
+                            if candidate not in used_dests:
+                                dest_rel = candidate
+                    dest = (root / dest_rel).resolve()
                     if not dest.is_relative_to(root):
                         raise zipfile.BadZipFile(info.filename)
+                    used_dests.add(dest_rel)
                     if info.is_dir():
                         dest.mkdir(parents=True, exist_ok=True)
                         continue
                     dest.parent.mkdir(parents=True, exist_ok=True)
+                    if member_key is not None:
+                        actual_rel = dest.relative_to(root).as_posix()
+                        extracted_keys[member_key] = \
+                            actual_rel.removeprefix("files/")
                     with zf.open(info) as src, open(dest, "wb") as dst:
                         while True:
                             if self._cancelled:
@@ -788,6 +815,11 @@ class PackageExtractWorker(QObject):
                             self.progress.emit(
                                 done_bytes, declared, info.filename)
                     self.progress.emit(done_bytes, declared, info.filename)
+                metas = {
+                    extracted_keys.get(str(key).replace("\\", "/"),
+                                       str(key).replace("\\", "/")): meta
+                    for key, meta in metas.items()
+                }
             self.done.emit({"tmp": tmp, "metas": metas,
                             "declared_bytes": declared, "space_ok": True})
         except _ExtractCancelled:

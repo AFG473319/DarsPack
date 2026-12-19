@@ -12,7 +12,6 @@ import os
 import sqlite3
 import subprocess
 import sys
-import time
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -1629,15 +1628,14 @@ class MainWindow(QMainWindow):
         self.kind_combo.clear()
         self.kind_combo.addItem(tr("all_kinds"), None)
         for kind in KINDS:
-            self.kind_combo.addItem(kind, kind)
+            self.kind_combo.addItem(kind_display(kind), kind)
         self.year_combo.clear()
         self.year_combo.addItem(tr("all_years"), None)
-        from ..core.normalize import persian_digits
         years = sorted({r["school_year"] for r in self.lib.conn.execute(
             "SELECT DISTINCT school_year FROM files WHERE school_year IS NOT NULL")},
             reverse=True)
         for y in years:
-            self.year_combo.addItem(persian_digits(y), y)
+            self.year_combo.addItem(i18n.num(y), y)
 
         for combo, prev in (
             (self.subject_combo, prev_subject),
@@ -1906,10 +1904,16 @@ class MainWindow(QMainWindow):
         if nav_timer is None:
             nav_timer = QTimer(self)
             nav_timer.setSingleShot(True)
-            nav_timer.timeout.connect(
-                lambda: self._reload_nav_subjects())
+
+            def _fire_nav_reload() -> None:
+                try:
+                    self._reload_nav_subjects()
+                except RuntimeError:
+                    pass        # window already destroyed at teardown
+
+            nav_timer.timeout.connect(_fire_nav_reload)
             self._nav_reload_timer = nav_timer
-        nav_timer.start(50)
+        nav_timer.start(0)
 
         # If card view is currently active, re-populate cards. The
         # show-more limit survives refreshes: rebuilding the grid
@@ -2949,9 +2953,8 @@ class MainWindow(QMainWindow):
         if quit_app is None:
             def quit_app():
                 self.close()
-                app = QApplication.instance()
-                if app is not None:
-                    app.quit()
+                if QApplication.instance() is not None:
+                    QApplication.quit()
         for thread in list(LINGERING_THREADS):
             try:
                 thread.quit()

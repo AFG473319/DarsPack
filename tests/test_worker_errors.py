@@ -225,8 +225,6 @@ def _handmade_package(zip_path, entries_members):
 
 
 def _run_import_worker(worker, timeout=30):
-    from darspack.ui.workers import start_worker
-
     captured_prefills = {}
     worker.done.connect(
         lambda *_a: captured_prefills.update(

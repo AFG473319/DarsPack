@@ -17,13 +17,13 @@ from pathlib import Path
 
 from ..core import db
 from ..core.backup import backup_library, backup_filename
-from ..core.content_safety import dangerous_suffix_of, has_dangerous_suffix
+from ..core.content_safety import dangerous_suffix_of
 from ..core.dedup import duplicate_groups, version_conflicts
 from ..core.importer import import_file
 from ..core.library import Library, safe_stored_path
 from ..core.manifest import (
-    MAX_MANIFEST_ENTRIES, MAX_PACKAGE_MEMBER_BYTES, MAX_PACKAGE_MEMBERS,
-    MAX_PACKAGE_TOTAL_BYTES, MAX_VERIFY_PROBLEMS, export_package,
+    MAX_PACKAGE_MEMBERS,
+    MAX_PACKAGE_TOTAL_BYTES, export_package,
     verify_package,
 )
 from ..core.normalize import (

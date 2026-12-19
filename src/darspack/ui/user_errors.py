@@ -10,6 +10,7 @@ atomic JSON writes, package size checks, ``.zip`` suffix handling).
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import sqlite3
 import tempfile
@@ -96,6 +97,14 @@ def atomic_write_text(path, text: str) -> None:
         except OSError:
             pass
         raise
+
+
+_PACKAGE_PREFIX_RE = re.compile(r"^\d+\s*-\s*")
+
+
+def strip_package_prefix(name: str) -> str:
+    """Drop the ``NNN - `` numbering a package adds to stored names."""
+    return _PACKAGE_PREFIX_RE.sub("", name, count=1)
 
 
 def ensure_zip_suffix(path) -> str:

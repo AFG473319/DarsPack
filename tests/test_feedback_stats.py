@@ -19,6 +19,17 @@ import pytest
 from darspack.core.library import Library
 
 
+@pytest.fixture(autouse=True)
+def _feedback_storage(tmp_path, monkeypatch):
+    """Feedback sidecars live in the app-data folder, never the
+    library root; point that folder at a per-test temp dir."""
+    import darspack.ui.dialogs as dialogs_module
+
+    (tmp_path / "storage").mkdir()
+    monkeypatch.setattr(dialogs_module, "_feedback_dir",
+                        lambda parent: tmp_path / "storage")
+
+
 # ---- feedback payload + local save --------------------------------------
 
 def test_payload_shape_and_local_mirror(tmp_path):
@@ -35,7 +46,7 @@ def test_payload_shape_and_local_mirror(tmp_path):
     parent = SimpleNamespace(lib=lib)
     save_feedback(parent, payload)
     lib.close()
-    line = (tmp_path / "lib" / "feedback.jsonl").read_text(
+    line = (tmp_path / "storage" / "feedback.jsonl").read_text(
         encoding="utf-8").strip()
     assert json.loads(line) == payload        # exact same shape as the POST
 
@@ -373,7 +384,7 @@ def test_pending_queue_tolerates_a_corrupt_file(tmp_path):
 
     from darspack.ui.dialogs import load_pending
     lib = Library(tmp_path / "lib").open()
-    (tmp_path / "lib" / "feedback_pending.json").write_text("{oops")
+    (tmp_path / "storage" / "feedback_pending.json").write_text("{oops")
     assert load_pending(SimpleNamespace(lib=lib)) == []   # worn file == empty
     lib.close()
 
@@ -411,7 +422,7 @@ def test_feedback_dialog_restores_the_draft(tmp_path, qapp):
     assert dlg.contact.text() == "@arian"
     assert dlg.category.currentData() == "fb_cat_idea"
     assert dlg.notice.text() == tr("fb_draft_restored")
-    draft_path = tmp_path / "lib" / "feedback_draft.json"
+    draft_path = tmp_path / "storage" / "feedback_draft.json"
     dlg._submitted = True
     dlg._flush_draft()                        # a submitted draft is removed
     assert not draft_path.exists()
@@ -433,7 +444,7 @@ def test_message_counter_blocks_over_limit(tmp_path, qapp, fake_boxes):
 
     dlg._submit()                             # the click must be a no-op
     assert fake_boxes.popped[-1][0] == "warning"   # an explanatory box, not
-    jsonl = tmp_path / "lib" / "feedback.jsonl"    # a silent queue entry
+    jsonl = tmp_path / "storage" / "feedback.jsonl"    # a silent queue entry
     assert not jsonl.exists() and len(load_pending(parent)) == pending_before
     _flush_dialog(dlg)
 
@@ -459,7 +470,7 @@ def test_submit_is_idempotent_and_failures_keep_the_entry(
     dlg._submit()
     assert dlg._posting and not dlg.submit.isEnabled()
     assert dlg.submit.text() == tr("fb_sending")
-    jsonl = tmp_path / "lib" / "feedback.jsonl"
+    jsonl = tmp_path / "storage" / "feedback.jsonl"
     assert len(jsonl.read_text(encoding="utf-8").strip().splitlines()) == 1
     assert len(load_pending(parent)) == 1      # queued for the network
     assert len(stub_poster) == 1               # exactly one post started
@@ -482,7 +493,7 @@ def test_submit_is_idempotent_and_failures_keep_the_entry(
     assert fake_boxes.popped[-1][0] == "info"  # the thanks message
     assert dlg.result() == QDialog.DialogCode.Accepted
     dlg._flush_draft()
-    assert not (tmp_path / "lib" / "feedback_draft.json").exists()
+    assert not (tmp_path / "storage" / "feedback_draft.json").exists()
     _wait_poster_threads(dlg)               # both stub posters must be
     _flush_dialog(dlg)                      # done before the parent dies
 
@@ -536,7 +547,7 @@ def test_real_network_failure_then_retry_success(tmp_path, qapp, fake_boxes):
             "the network failure must surface as a retry prompt"
         assert fake_boxes.popped[-1][0] == "info"   # the thanks
         assert load_pending(parent) == []           # queue emptied
-        jsonl = tmp_path / "lib" / "feedback.jsonl"
+        jsonl = tmp_path / "storage" / "feedback.jsonl"
         assert len(jsonl.read_text(encoding="utf-8").strip().splitlines()) == 1
         _flush_dialog(dlg)
     finally:
@@ -663,7 +674,7 @@ def test_submit_without_endpoint_offers_the_form_button(tmp_path, qapp,
                     if b.text() == tr("fb_open_form")]
     form_button.click()
     assert opened == ["https://example.test/form"]
-    jsonl = tmp_path / "lib" / "feedback.jsonl"
+    jsonl = tmp_path / "storage" / "feedback.jsonl"
     assert len(jsonl.read_text(encoding="utf-8").strip().splitlines()) == 1
     _flush_dialog(dlg)
 
@@ -710,7 +721,7 @@ def test_successful_post_repairs_a_missing_jsonl_mirror(tmp_path, qapp,
     payload = build_feedback_payload(3, "fb_cat_bug", "عکس ذخیره نشده بود", "")
     assert queue_pending(parent, payload, mirrored=False)
     assert load_pending(parent)[0]["mirrored"] is False
-    assert not (tmp_path / "lib" / "feedback.jsonl").exists()
+    assert not (tmp_path / "storage" / "feedback.jsonl").exists()
 
     monkeypatch.setattr(dialogs_module.QMessageBox, "information",
                         staticmethod(lambda *a, **kw: None))
@@ -719,7 +730,7 @@ def test_successful_post_repairs_a_missing_jsonl_mirror(tmp_path, qapp,
     dlg._post_done(True)                    # the network send succeeded
 
     assert load_pending(parent) == []
-    lines = (tmp_path / "lib" / "feedback.jsonl").read_text(
+    lines = (tmp_path / "storage" / "feedback.jsonl").read_text(
         encoding="utf-8").strip().splitlines()
     assert [json.loads(line) for line in lines] == [payload]
     _flush_dialog(dlg)

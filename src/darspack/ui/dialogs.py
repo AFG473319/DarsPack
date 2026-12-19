@@ -10,9 +10,7 @@ from __future__ import annotations
 
 import json
 import re
-import shutil
 import sqlite3
-import tempfile
 from datetime import datetime
 from pathlib import Path
 
@@ -42,14 +40,14 @@ from ..core.stats import library_stats as library_stats   # re-exported for call
 from ..core.suggest import learn_hint, load_hints, suggest
 from ..i18n import STRINGS, num, tr
 from .workers import (
-    LINGERING_THREADS, FeedbackPoster, PackageExtractWorker, PackageWorker,
+    LINGERING_THREADS, FeedbackPoster, PackageWorker,
     start_worker,
 )
 from .smooth_scroll import enable_smooth_scroll
 from .delegates import FileNameDelegate, FileNameLabel, KeycapDelegate, KindBadgeDelegate
 from .user_errors import (
-    atomic_write_text, cap_size_to_screen, check_package_space,
-    ensure_zip_suffix, not_enough_space_text, user_error_text,
+    atomic_write_text, cap_size_to_screen,
+    ensure_zip_suffix,
 )
 from . import icons, theme, motion
 
@@ -623,7 +621,7 @@ class FeedbackDialog(QDialog):
             star.setIconSize(QSize(28, 28))
             star.setIcon(icons.icon("star", theme.PALETTE["muted"], 28))
             star.setCursor(Qt.PointingHandCursor)
-            set_accessible(star, tr("fb_star").format(num(i)))
+            set_accessible(star, tr("fb_star").format(count=num(i)))
             star.clicked.connect(lambda checked, n=i: self._toggle_star(n))
             stars.addWidget(star)
             self.star_buttons.append(star)
@@ -1787,9 +1785,12 @@ class ClassifyDialog(QDialog):
         values = {
             "subject": (file_row["subject_name"] or prefill.get("subject")
                         or suggested["subject"] or ""),
-            "chapter": prefill.get("chapter") or file_row["chapter"] or 0,
-            "kind": prefill.get("kind") or file_row["kind"] or "",
-            "lesson": prefill.get("lesson") or file_row["lesson"] or 0,
+            "chapter": (prefill.get("chapter") or file_row["chapter"]
+                        or suggested["chapter"] or 0),
+            "kind": (prefill.get("kind") or file_row["kind"]
+                     or suggested["kind"] or ""),
+            "lesson": (prefill.get("lesson") or file_row["lesson"]
+                       or suggested["lesson"] or 0),
             "year": year,
             "tags": "، ".join(prefill.get("tags")
                               or list(self._open_tags.get(fid, []))),
@@ -2342,6 +2343,16 @@ class VerifyReportDialog(QDialog):
                 and self.parent_window._worker_thread.isRunning()):
             QMessageBox.information(self, self.windowTitle(), tr("import_running_busy"))
             return
+        # Cheap manifest read (no extraction, no hashing): an archive
+        # with no manifest entries has nothing to import, so say so
+        # before starting a worker.
+        try:
+            metas = package_metas(self.path)
+        except Exception:
+            metas = {}
+        if not metas:
+            QMessageBox.information(self, self.windowTitle(), tr("pkg_empty"))
+            return
         started = self.parent_window.run_import_worker(
             [], package_path=str(self.path))
         if started is False:
@@ -2396,7 +2407,6 @@ class DuplicatesDialog(QDialog):
             else:
                 listing = QListWidget()
                 enable_smooth_scroll(listing)
-                label_keys = ("dups_tab1", "dups_tab2", "dups_tab3")
                 for group in groups:
                     names = " ، ".join(
                         i18n.bidi_filename(r["original_name"]) for r in group.rows)
@@ -2404,8 +2414,12 @@ class DuplicatesDialog(QDialog):
                     # table, never the core's Persian strings.
                     if tab_idx == 0:
                         label_txt = tr("dups_tab1")
-                        wasted = (len(group.rows) - 1) * (
-                            group.rows[0]["size_bytes"] or 0) \
+                        try:
+                            first_size = group.rows[0]["size_bytes"] \
+                                if group.rows else 0
+                        except (KeyError, TypeError, IndexError):
+                            first_size = 0
+                        wasted = (len(group.rows) - 1) * (first_size or 0) \
                             if group.rows else 0
                         detail_txt = tr("dups_detail_exact").format(
                             count=num(len(group.rows)), size=num(wasted))

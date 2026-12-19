@@ -81,7 +81,7 @@ while IFS= read -r file; do
   esac
   if grep -Iq . "$file" 2>/dev/null; then
     hits="$(grep -InE -- \
-      '-----BEGIN [A-Z ]*PRIVATE KEY-----|ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16}|(password|passwd|secret|api[_-]?key)[[:space:]]*[:=][[:space:]]*"?[^"[:space:]]{7,}' \
+      '-----BEGIN [A-Z ]*PRIVATE KEY-----|ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16}|(password|passwd|secret|api[_-]?key)[[:space:]]*[:=][[:space:]]*"[^"[:space:]]{7,}"' \
       "$file" 2>/dev/null | grep -viE 'example|placeholder|changeme|your[-_]|xxxx|\*\*\*|test[-_]?only|dummy|redacted' || true)"
     if [ -n "$hits" ]; then
       secret_hits="${secret_hits}

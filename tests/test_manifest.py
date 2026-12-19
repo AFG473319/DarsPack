@@ -257,7 +257,9 @@ def test_export_manifest_carries_school_year_and_lesson(tmp_path):
     with Library(tmp_path / "lib") as lib:
         src = tmp_path / "فارسی درس 3.pdf"
         src.write_bytes(b"lesson content")
-        import_file(lib, src, meta={"school_year": "1404-1405"})
+        # a confirmed lesson (a filename guess alone is never stored)
+        import_file(lib, src, meta={"school_year": "1404-1405",
+                                    "lesson": 3})
         fid = lib.conn.execute("SELECT id FROM files").fetchone()["id"]
         out = tmp_path / "pk.zip"
         export_package(lib.conn, lib.files_dir, [fid], out)
@@ -537,7 +539,7 @@ def test_export_never_reads_outside_files(tmp_path):
         good = tmp_path / "good.pdf"
         good.write_bytes(b"good content")
         import_file(lib, good)
-        bad_id = _insert_row(lib, "../../secret.txt", "innocent.pdf")
+        _insert_row(lib, "../../secret.txt", "innocent.pdf")
         ids = [r["id"] for r in lib.conn.execute("SELECT id FROM files")]
         out = tmp_path / "out.zip"
         info = export_package(lib.conn, lib.files_dir, ids, out,

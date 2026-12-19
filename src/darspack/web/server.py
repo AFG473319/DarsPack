@@ -653,7 +653,7 @@ class ShareServer:
                              if now - t < LOCKOUT_SECONDS]
             self._fails_global = global_recent
             return len(recent) >= MAX_FAILS \
-                or len(global_recent) >= self.global_fail_limit()
+                or len(global_recent) >= self.global_fail_limit
 
     def _record_fail(self, ip: str) -> None:
         with self._fails_lock:
@@ -1010,7 +1010,8 @@ def _make_handler(server: ShareServer):
             # M10: executables and scripts never reach the library — a
             # classmate taps "download" once and runs it. Checked before
             # the body is read, so the rejected bytes never arrive.
-            if Path(name).suffix.lower() in _BLOCKED_UPLOAD_EXTS:
+            if Path(name).suffix.lower() in _BLOCKED_UPLOAD_EXTS \
+                    or has_dangerous_suffix(name):
                 self.close_connection = True   # body (partly) unread
                 self._json({"error": "type"}, 415)
                 return
