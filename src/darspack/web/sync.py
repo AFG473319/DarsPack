@@ -329,9 +329,14 @@ def _rows_for_sha(conn: sqlite3.Connection, sha: str,
 
 
 def _canonical_key(entry: dict):
-    """Deterministic representative order: on-disk first, then the most
-    completely classified row, then the lowest id."""
-    return (not entry["available"], -_filled_count(entry), entry["id"])
+    """Stable representative order: on-disk first, then the lowest id.
+
+    Completeness deliberately does NOT participate: classifying a
+    twin more fully must not flip which row represents the content
+    between syncs (that flip re-advertised different twins'
+    metadata over time and kept conflicts from converging).
+    """
+    return (not entry["available"], entry["id"])
 
 
 def _insert_tags(conn: sqlite3.Connection, file_id: int, tags) -> None:
@@ -491,8 +496,8 @@ def sync_manifest(conn: sqlite3.Connection, trashed=None, files_dir=None,
     with the metadata a peer needs to merge or to catalog a download.
 
     Duplicates (same sha, several rows) collapse to ONE canonical row:
-    an available one when any exists, then the most completely
-    classified, then the lowest id — deterministic. Every advertised
+    an available one when any exists, then the lowest id — stable
+    across calls while nothing changes. Every advertised
     field (scalars and tags alike) comes from that single row; fields
     are never borrowed across twins, which would fabricate a hybrid
     record that exists in no catalog. ``available`` reflects the disk

@@ -96,6 +96,23 @@ def test_sync_manifest_uses_one_canonical_row_not_a_hybrid(tmp_path):
         assert entry["tags"] == ["الف"]
 
 
+def test_sync_manifest_canonical_row_is_stable_when_twin_classified(tmp_path):
+    # Classifying the OTHER twin more fully must not flip which row
+    # represents the content between syncs.
+    from darspack.web.sync import sync_manifest
+    with Library(tmp_path / "lib") as lib:
+        src = tmp_path / "a.pdf"
+        src.write_bytes(b"stable-bytes")
+        r1 = import_file(lib, src)
+        src2 = tmp_path / "b.pdf"
+        src2.write_bytes(b"stable-bytes")
+        r2 = import_file(lib, src2, keep_duplicate=True)
+        first = sync_manifest(lib.conn, files_dir=lib.files_dir)["files"][0]
+        _classify(lib, r2.file_id, subject="علوم", chapter=9, note="پر")
+        second = sync_manifest(lib.conn, files_dir=lib.files_dir)["files"][0]
+        assert first["id"] == second["id"] == r1.file_id
+
+
 def test_sync_manifest_marks_missing_file_unavailable(tmp_path):
     from darspack.web.sync import sync_manifest
     with Library(tmp_path / "lib") as lib:
