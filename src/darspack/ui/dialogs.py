@@ -623,6 +623,7 @@ class FeedbackDialog(QDialog):
             star.setIconSize(QSize(28, 28))
             star.setIcon(icons.icon("star", theme.PALETTE["muted"], 28))
             star.setCursor(Qt.PointingHandCursor)
+            set_accessible(star, tr("fb_star").format(num(i)))
             star.clicked.connect(lambda checked, n=i: self._toggle_star(n))
             stars.addWidget(star)
             self.star_buttons.append(star)
@@ -2323,78 +2324,30 @@ class VerifyReportDialog(QDialog):
         polish_dialog(self, 520)
 
     def _import_contents(self) -> None:
-        """Extract to a temp folder and import through the normal pipeline.
+        """Import through the core package path, on the import worker.
 
-        A5: the manifest's kind/chapter/lesson/school_year apply like
-        filename suggestions, and its subject/tags come back as pre-fill
-        for the classify dialog — never auto-applied. Extraction runs
-        in a PackageExtractWorker (the window must stay responsive
-        and cancellable); the extracted temp folder is removed by the
-        import worker after it finishes (the worker outlives this
-        dialog, which returns right away). A cheap header-only space
-        check refuses an oversized package before extraction starts.
+        The worker re-verifies the archive at import time, stages
+        only the manifest members, re-hashes the staged copies and
+        imports them under the manifest display names with manifest
+        note/teacher/date restore and duplicate blank-filling — so
+        the bytes imported are exactly the bytes verified, even if
+        the file at this path changed since the report was shown.
+        Extra members, case-colliding members and dangerous suffixes
+        never reach the catalog. The report dialog closes as soon as
+        the worker starts; its progress dialog (on the main window)
+        owns cancel from there.
         """
         if getattr(self.parent_window, "_import_busy", False) or (
                 getattr(self.parent_window, "_worker_thread", None) is not None
                 and self.parent_window._worker_thread.isRunning()):
             QMessageBox.information(self, self.windowTitle(), tr("import_running_busy"))
             return
-        old_thread = getattr(self, "_pkg_thread", None)
-        if old_thread is not None and old_thread.isRunning():
-            QMessageBox.information(self, self.windowTitle(), tr("op_in_progress"))
+        started = self.parent_window.run_import_worker(
+            [], package_path=str(self.path))
+        if started is False:
+            QMessageBox.information(self, self.windowTitle(),
+                                    tr("import_running_busy"))
             return
-        try:
-            metas = package_metas(self.path)
-        except Exception as exc:
-            QMessageBox.warning(self, self.windowTitle(), user_error_text(exc))
-            return
-        if not metas:
-            QMessageBox.information(self, self.windowTitle(), tr("pkg_empty"))
-            return
-        try:
-            check_package_space(self.path, tempfile.gettempdir())
-        except Exception as exc:
-            from .user_errors import NotEnoughSpaceError
-            if isinstance(exc, NotEnoughSpaceError):
-                from .main_window import human_size
-                text = not_enough_space_text(exc, human_size)
-            else:
-                text = user_error_text(exc)
-            QMessageBox.warning(self, self.windowTitle(), text)
-            return
-        self._pkg_worker = PackageExtractWorker(self.path, metas)
-        progress = PackageProgressDialog(
-            self, tr("btn_verify"), tr("pkg_extracting"),
-            worker_attr="_pkg_worker")
-        self._pkg_progress = progress
-        self._pkg_worker.progress.connect(progress.set_progress)
-        self._pkg_worker.done.connect(self._extract_finished)
-        self._pkg_thread = start_worker(self._pkg_worker, parent=self)
-        progress.exec()
-
-    def _extract_finished(self, result: dict) -> None:
-        progress = getattr(self, "_pkg_progress", None)
-        if progress is not None:      # already closed by Esc / cancel
-            progress.accept()
-        self._pkg_worker = None
-        self._pkg_thread = None
-        self._pkg_progress = None
-        if result.get("cancelled"):
-            QMessageBox.information(
-                self, self.windowTitle(), tr("pkg_cancelled"))
-            return
-        if "error" in result:
-            QMessageBox.warning(self, self.windowTitle(), result["error"])
-            return
-        tmp = Path(result["tmp"])
-        files_dir = tmp / "files"
-        if not files_dir.is_dir():
-            shutil.rmtree(tmp, ignore_errors=True)
-            QMessageBox.information(self, self.windowTitle(), tr("pkg_empty"))
-            return
-        self.parent_window.run_import_worker(
-            [files_dir], metas=result["metas"], meta_base=files_dir,
-            cleanup_dir=tmp)
         self.accept()
 
     def reject(self) -> None:
@@ -2443,11 +2396,30 @@ class DuplicatesDialog(QDialog):
             else:
                 listing = QListWidget()
                 enable_smooth_scroll(listing)
+                label_keys = ("dups_tab1", "dups_tab2", "dups_tab3")
                 for group in groups:
                     names = " ، ".join(
                         i18n.bidi_filename(r["original_name"]) for r in group.rows)
-                    detail_txt = persian_digits(group.detail_fa) if i18n.language() == "fa" else group.detail_fa
-                    item = QListWidgetItem(f"[{group.label_fa}] {names}\n    {detail_txt}")
+                    # Labels/details come from the active language
+                    # table, never the core's Persian strings.
+                    if tab_idx == 0:
+                        label_txt = tr("dups_tab1")
+                        wasted = (len(group.rows) - 1) * (
+                            group.rows[0]["size_bytes"] or 0) \
+                            if group.rows else 0
+                        detail_txt = tr("dups_detail_exact").format(
+                            count=num(len(group.rows)), size=num(wasted))
+                    elif tab_idx == 1:
+                        label_txt = tr("dups_tab2")
+                        detail_txt = tr("dups_detail_version")
+                    elif tab_idx == 2:
+                        label_txt = tr("dups_tab3")
+                        detail_txt = tr("dups_detail_rename")
+                    else:
+                        label_txt = group.label_fa
+                        detail_txt = persian_digits(group.detail_fa) \
+                            if i18n.language() == "fa" else group.detail_fa
+                    item = QListWidgetItem(f"[{label_txt}] {names}\n    {detail_txt}")
                     # The first row's id rides along so the jump never
                     # has to parse the rendered display text back.
                     first_id = group.rows[0]["id"] if group.rows else None
@@ -2455,6 +2427,7 @@ class DuplicatesDialog(QDialog):
                         item.setData(Qt.UserRole, first_id)
                     listing.addItem(item)
                 listing.itemDoubleClicked.connect(self._jump)
+                listing.itemActivated.connect(self._jump)
                 tabs.addTab(listing, f"{title} ({num(len(groups))})")
         layout = QVBoxLayout(self)
         layout.addWidget(tabs)
@@ -2469,24 +2442,44 @@ class DuplicatesDialog(QDialog):
         polish_dialog(self, 700)
 
     def _jump(self, item) -> None:
-        # Preferred path: the stored file id → that file's real name
-        # from the parent's current rows (no display-text parsing).
+        """Jump to the item's first file: resolve its name by id in
+        the catalog (the visible rows may be filtered/capped), clear
+        the owner's filters so the file cannot hide behind them,
+        then search its name."""
         file_id = item.data(Qt.UserRole)
         parent = self.parent_window
+        name = None
         if file_id is not None:
-            for row in getattr(parent, "last_rows", []) or []:
+            conn = getattr(getattr(parent, "lib", None), "conn", None)
+            if conn is not None:
                 try:
-                    if row["id"] == file_id:
-                        parent.search_box.setText(row["original_name"])
-                        self.accept()
-                        return
-                except (KeyError, TypeError, IndexError):
-                    continue
-        # Fallback: item text: "[label] name1 ، name2\n    detail"
-        body = item.text().split("] ", 1)[1] if "] " in item.text() else item.text()
-        first = body.splitlines()[0].split(" ، ", 1)[0].strip()
-        first = first.translate(str.maketrans("", "", "\u200f\u2066\u2067\u2068\u2069"))
-        parent.search_box.setText(first)
+                    row = conn.execute(
+                        "SELECT original_name FROM files WHERE id=?",
+                        (file_id,)).fetchone()
+                except Exception:
+                    row = None
+                if row is not None:
+                    name = row[0]
+            if name is None:
+                for row in getattr(parent, "last_rows", []) or []:
+                    try:
+                        if row["id"] == file_id:
+                            name = row["original_name"]
+                            break
+                    except (KeyError, TypeError, IndexError):
+                        continue
+        if name is None:
+            # Fallback: item text: "[label] name1 ، name2\n    detail"
+            body = item.text().split("] ", 1)[1] \
+                if "] " in item.text() else item.text()
+            name = body.splitlines()[0].split(" ، ", 1)[0].strip()
+            name = name.translate(
+                str.maketrans("", "", "\u200f\u2066\u2067\u2068\u2069"))
+        clear_filters = getattr(parent, "_clear_all_filters", None)
+        if callable(clear_filters):
+            clear_filters()
+        if hasattr(parent, "search_box"):
+            parent.search_box.setText(name)
         self.accept()
 
 
@@ -2757,6 +2750,7 @@ class BulkEditDialog(QDialog):
             row = QHBoxLayout()
             lab = QLabel(label)
             row_labels.append(lab)
+            set_accessible(widget, label, buddy=lab)
             widget.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
             row.addWidget(lab)
             row.addWidget(widget, 1)
@@ -2984,6 +2978,7 @@ class SettingsDialog(QDialog):
         self.theme_family.setCurrentIndex(index if index >= 0 else 0)
 
         self.dark_mode = ToggleSwitch()
+        set_accessible(self.dark_mode, tr("settings_dark_mode"))
         self.dark_mode.setChecked(mode == "dark")
         self.follow_system = QCheckBox(tr("settings_follow_system"))
         self.follow_system.setChecked(follow)
@@ -3012,6 +3007,7 @@ class SettingsDialog(QDialog):
         browse.setIconSize(QSize(16, 16))
         browse.setFixedSize(38, 36)
         browse.setToolTip(tr("import_pick_folder"))
+        set_accessible(browse, tr("import_pick_folder"))
         browse.clicked.connect(self._browse)
 
         from .. import feedback_config
@@ -3023,6 +3019,12 @@ class SettingsDialog(QDialog):
         self.fb_endpoint.setLayoutDirection(Qt.LeftToRight)
         self.fb_form_url = QLineEdit(str(fu or ""))
         self.fb_form_url.setLayoutDirection(Qt.LeftToRight)
+        # Sending is opt-in: this switch is the only supported way to
+        # turn it on (hand-editing settings.json also works, but the
+        # dialog must offer the choice it saves).
+        self.fb_enabled = QCheckBox(tr("settings_fb_enabled"))
+        self.fb_enabled.setChecked(
+            feedback_config.feedback_enabled(settings))
 
         save = QPushButton(tr("btn_save"))
         save.setObjectName("Primary")
@@ -3120,6 +3122,7 @@ class SettingsDialog(QDialog):
         advanced_layout = QVBoxLayout(self.advanced_fields)
         advanced_layout.setContentsMargins(12, 10, 12, 10)
         advanced_layout.setSpacing(8)
+        advanced_layout.addWidget(self.fb_enabled)
         for lbl_key, field in (("settings_fb_endpoint", self.fb_endpoint),
                                ("settings_fb_form_url", self.fb_form_url)):
             adv_lbl = QLabel(tr(lbl_key))
@@ -3174,6 +3177,7 @@ class SettingsDialog(QDialog):
         self.detect.setChecked(False)
         self.fb_endpoint.setText(feedback_config.FEEDBACK_ENDPOINT)
         self.fb_form_url.setText(feedback_config.FEEDBACK_FORM_URL)
+        self.fb_enabled.setChecked(False)
 
     def _browse(self) -> None:
         path = QFileDialog.getExistingDirectory(self, tr("settings_lib"))
@@ -3207,6 +3211,24 @@ class SettingsDialog(QDialog):
                     self, tr("settings_title"),
                     tr("settings_lib_mkdir_failed"))
                 return
+        # Validate the feedback addresses before anything is written:
+        # an endpoint that can never be posted to (or a form URL with
+        # a non-web scheme) is rejected here with a message, instead
+        # of being saved silently and treated as local-only later.
+        # An empty endpoint is allowed: it disables sending.
+        from .. import feedback_config as _fb_config
+        endpoint_text = self.fb_endpoint.text().strip()
+        form_text = self.fb_form_url.text().strip()
+        if endpoint_text and not _fb_config.validate_feedback_endpoint(
+                endpoint_text):
+            QMessageBox.warning(self, tr("settings_title"),
+                                tr("settings_fb_invalid"))
+            return
+        if form_text and not _fb_config.validate_feedback_form_url(
+                form_text):
+            QMessageBox.warning(self, tr("settings_title"),
+                                tr("settings_fb_invalid"))
+            return
         # Build the candidate on a COPY: live settings are only
         # replaced after both files are written successfully, so a
         # failed write can never leave the running app (and this
@@ -3221,20 +3243,25 @@ class SettingsDialog(QDialog):
         candidate["detect_from_content"] = self.detect.isChecked()
         candidate.pop("theme", None)   # migrated: family + mode win now
         candidate["library"] = library_text
-        candidate["feedback_endpoint"] = self.fb_endpoint.text().strip()
-        candidate["feedback_form_url"] = self.fb_form_url.text().strip()
+        candidate["feedback_enabled"] = self.fb_enabled.isChecked()
+        candidate["feedback_endpoint"] = endpoint_text
+        candidate["feedback_form_url"] = form_text
         payload = json.dumps(candidate, ensure_ascii=False, indent=2)
         # load_settings() only ever reads the bootstrap file in the default
         # library, so it must always learn the current library path;
         # otherwise a second relocation is forgotten on the next launch.
-        # Bootstrap goes first: if it fails, nothing has been written
-        # anywhere and the save aborts instead of being half-applied.
+        # The LIBRARY file goes first and the bootstrap last: if the
+        # library write fails, the bootstrap still holds the old
+        # settings and the next launch cannot apply this candidate.
+        # (If the bootstrap write then fails, the reported failure is
+        # safe too: startup rewrites the library file from the old
+        # bootstrap values.)
         from . import app as _app      # same constant load_settings reads
         bootstrap = Path(_app.DEFAULT_LIBRARY) / "settings.json"
         try:
+            atomic_write_text(self.settings_path, payload)
             if bootstrap.resolve() != Path(self.settings_path).resolve():
                 atomic_write_text(bootstrap, payload)
-            atomic_write_text(self.settings_path, payload)
         except OSError:
             QMessageBox.warning(self, tr("settings_title"),
                                 tr("settings_lib_mkdir_failed"))
@@ -3442,6 +3469,7 @@ class ShareDialog(QDialog):
             u_btn.setObjectName("Secondary")
             u_btn.setFixedSize(36, 36)
             u_btn.setToolTip(tr("copy_url"))
+            set_accessible(u_btn, tr("copy_url"))
             u_btn.setIcon(icons.icon("copy", theme.PALETTE["text"], 14))
             u_btn.clicked.connect(
                 lambda _, u=url, b=u_btn: (
@@ -3745,16 +3773,14 @@ class ActivityDialog(QDialog):
                 2, FileNameDelegate(self.event_table, filename_role=Qt.UserRole)
             )
             enable_smooth_scroll(self.event_table)
-            from .main_window import jalali_date
+            from .main_window import localized_datetime
             for i, ev in enumerate(events):
                 detail_str = str(ev["detail"] or "")
                 shown_detail, is_filename = _format_activity_detail(
                     ev["action"], detail_str
                 )
                 action_names = ACTION_FA if i18n.language() == "fa" else ACTION_EN
-                stamp = jalali_date(ev["ts"])
-                if i18n.language() == "fa":
-                    stamp = persian_digits(stamp)
+                stamp = localized_datetime(ev["ts"])
                 values = (stamp,
                           action_names.get(ev["action"], ev["action"]),
                           shown_detail)

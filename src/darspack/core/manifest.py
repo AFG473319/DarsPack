@@ -839,7 +839,8 @@ def verify_package(zip_path, progress=None, cancel=None) -> VerifyReport:
             for extra in sorted(names - listed
                                 - {"manifest.json", "index.html"}
                                 - KNOWN_EXTRA_MEMBERS):
-                if extra.startswith("trash/"):
+                if extra.startswith("trash/") \
+                        or extra.startswith("trash_meta/"):
                     continue
                 problems.append(f"فایل اضافه در بسته: {extra}")
     if len(problems) > MAX_VERIFY_PROBLEMS:
@@ -1035,7 +1036,7 @@ def import_package(lib, zip_path, keep_duplicate: bool = False,
         root = Path(td)
         with zipfile.ZipFile(zip_path) as zf:
             actual = {normalize_member_path(n): n for n in zf.namelist()}
-            for entry in entries:
+            for position, entry in enumerate(entries, start=1):
                 if cancel is not None and cancel():
                     raise InterruptedError("لغو شد — بسته وارد نشد")
                 member = actual.get(entry["path"])
@@ -1046,7 +1047,19 @@ def import_package(lib, zip_path, keep_duplicate: bool = False,
                 staged = root.joinpath(*entry["path"].split("/"))
                 staged.parent.mkdir(parents=True, exist_ok=True)
                 with zf.open(member) as src, open(staged, "wb") as dst:
-                    shutil.copyfileobj(src, dst, length=1 << 20)
+                    # Chunked staging: cancel and progress land inside
+                    # one huge member too, not just between members.
+                    while True:
+                        if cancel is not None and cancel():
+                            raise InterruptedError(
+                                "لغو شد — بسته وارد نشد")
+                        chunk = src.read(1 << 20)
+                        if not chunk:
+                            break
+                        dst.write(chunk)
+                        if progress is not None:
+                            progress(position, len(entries),
+                                     entry["name"])
         staged_report = verify_extracted(entries, root)
         if not staged_report.ok:
             raise ValueError(

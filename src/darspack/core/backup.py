@@ -43,7 +43,10 @@ _RESTORE_GUIDE = """بازگردانی پشتیبان درس‌پک — راهن
 این فایل یک پشتیبانِ کامل کتابخانه است:
   - manifest.json + پوشه‌ی files/ + index.html : فایل‌ها و فهرست قابل مرور آن‌ها
   - catalog.db : پایگاه داده (فراداده، درس‌ها، برچسب‌ها، تاریخچه)
+  - settings.json و پوشه‌های trash/ و trash_meta/ : اگر وجود داشته باشند، تنظیمات و سطل زباله هم همین‌جا هستند
   - RESTORE-راهنما.txt : همین راهنما
+
+توجه: صف و پیش‌نویس بازخورد داخل این پشتیبان نیست؛ آن‌ها در پوشه‌ی داده‌ی کاربرِ هر دستگاه نگه داشته می‌شوند، نه در پوشه‌ی کتابخانه.
 
 نکته‌ی مهم: نام فایل‌های داخل پوشه‌ی files/ این پشتیبان، همان نام‌های داخلی
 کاتالوگ‌اند (مثل 000001.pdf)، نه نام‌های نمایشی. catalog.db داخل پشتیبان به
@@ -63,7 +66,7 @@ _RESTORE_GUIDE = """بازگردانی پشتیبان درس‌پک — راهن
   4. catalog.db (و catalog.db-wal / catalog.db-shm اگر وجود دارند) را از
      کتابخانه پاک کنید، سپس از پوشه‌ی مرحله‌ای به ترتیب جابه‌جا کنید:
      catalog.db، کل پوشه‌ی files/، و اگر در پشتیبان هستند settings.json
-     و پوشه‌ی trash/ را هم با خودشان جایگزین کنید.
+     و پوشه‌های trash/ و trash_meta/ را هم جایگزین کنید (trash_meta/ داخل پوشه‌ی files/ با نام .trash_meta برمی‌گردد).
   5. برنامه را دوباره باز کنید؛ «بررسی سلامت» در شروع، هر problem را نشان می‌دهد.
 
 هشدار: بسته‌ی پشتیبان را روی همان دیسک نگه ندارید — فلش یا مسیر دیگری بهتر است.
@@ -226,6 +229,17 @@ def backup_library(lib, out_path, progress=None) -> dict:
                                 arc = "trash/" + trashed.relative_to(
                                     trash_dir).as_posix()
                                 zf.write(trashed, arc)
+                    # Trash sidecars ride along so restored trash
+                    # keeps its metadata; without them a restored
+                    # file would list with blank metadata.
+                    trash_meta_dir = Path(lib.files_dir) / ".trash_meta"
+                    if trash_meta_dir.is_dir():
+                        for sidecar in sorted(trash_meta_dir.rglob("*")):
+                            if sidecar.is_file():
+                                arc = "trash_meta/" + \
+                                    sidecar.relative_to(
+                                        trash_meta_dir).as_posix()
+                                zf.write(sidecar, arc)
             finally:
                 snap_conn.close()
         # Reopen the finished archive (both halves included) before

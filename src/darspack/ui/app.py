@@ -565,4 +565,12 @@ def run() -> None:
     window.setWindowIcon(app.windowIcon())
     _set_window_class_icon(int(window.winId()))
     window.show()
+    if "--smoke" in sys.argv:
+        # CI smoke mode: startup reached a shown main window, so say
+        # so and exit on our own. (A startup deadlock or a modal
+        # error dialog never gets here and times out the job instead
+        # of passing as "still running".)
+        print("DarsPack ready", flush=True)
+        from PySide6.QtCore import QTimer
+        QTimer.singleShot(100, app.quit)
     sys.exit(app.exec())

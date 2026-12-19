@@ -207,6 +207,12 @@ def test_migrate_is_idempotent(conn):
     assert conn.execute("PRAGMA user_version").fetchone()[0] == db.SCHEMA_VERSION
 
 
+def test_migrate_refuses_newer_schema_version(conn):
+    conn.execute(f"PRAGMA user_version = {db.SCHEMA_VERSION + 1}")
+    with pytest.raises(ValueError, match="newer"):
+        db.migrate(conn)
+
+
 def test_migrated_library_reopens_through_init_schema(tmp_path):
     # the real path: Library.open() runs init_schema → migrate on every
     # open; an upgraded old db must keep opening without re-migrating

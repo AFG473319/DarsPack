@@ -206,6 +206,36 @@ def jalali_datetime(iso: str | None) -> str:
     return i18n.num(stamp)
 
 
+def localized_date(iso: str | None) -> str:
+    """Catalogue date in the active language (Jalali in Persian mode,
+    Gregorian in English mode); digits stay Latin here and are
+    localized by the caller."""
+    if i18n.language() != "en":
+        return jalali_date(iso)
+    if not iso or not isinstance(iso, str):
+        return "—"
+    try:
+        gregorian = _dt.datetime.fromisoformat(iso)
+        return gregorian.strftime("%Y/%m/%d")
+    except (ValueError, TypeError, OverflowError):
+        return iso
+
+
+def localized_datetime(iso: str | None) -> str:
+    """Activity stamp in the active language: Jalali date + time in
+    Persian mode, Gregorian date + time in English mode, digits
+    localized either way (nothing Persian leaks into English mode)."""
+    if i18n.language() != "en":
+        return jalali_datetime(iso)
+    if not iso or not isinstance(iso, str):
+        return "—"
+    try:
+        gregorian = _dt.datetime.fromisoformat(iso)
+        return gregorian.strftime("%Y/%m/%d %H:%M")
+    except (ValueError, TypeError, OverflowError):
+        return iso
+
+
 def capped_minimum_size(avail_width: int, avail_height: int,
                         want_width: int = 1000, want_height: int = 600,
                         margin: int = 32) -> tuple[int, int]:
@@ -1655,7 +1685,7 @@ class MainWindow(QMainWindow):
         stamp = (row["imported_at"], row["size_bytes"])
         cached = self._display_strs.get(fid)
         if cached is None or self._display_stamps.get(fid) != stamp:
-            cached = (jalali_date(row["imported_at"]),
+            cached = (localized_date(row["imported_at"]),
                       human_size(row["size_bytes"]))
             self._display_strs[fid] = cached
             self._display_stamps[fid] = stamp
@@ -1783,7 +1813,6 @@ class MainWindow(QMainWindow):
         # repaints disabled for the rest of the session.
         try:
             self.table.setRowCount(len(rows))
-            from ..core.normalize import persian_digits
             for i, row in enumerate(rows):
                 date_str, size_str = self._display_strs_for(row)
                 name = row["original_name"] or "—"
@@ -1791,9 +1820,10 @@ class MainWindow(QMainWindow):
                 values = [name,
                           row["subject_name"] or "—",
                           chapter_lesson_display(row["chapter"], row["lesson"]),
-                          row["kind"] or "—", size_str or "—",
-                          persian_digits(str(date_str or "—")),
-                          persian_digits(year_str)]
+                          kind_display(row["kind"]) if row["kind"] else "—",
+                          size_str or "—",
+                          i18n.num(str(date_str or "—")),
+                          i18n.num(year_str)]
                 sort_keys = [
                     name.lower(),
                     row["subject_name"] or "",
@@ -1881,9 +1911,10 @@ class MainWindow(QMainWindow):
             self._nav_reload_timer = nav_timer
         nav_timer.start(50)
 
-        # If card view is currently active, re-populate cards
+        # If card view is currently active, re-populate cards. The
+        # show-more limit survives refreshes: rebuilding the grid
+        # must not silently un-expand what the user expanded.
         if hasattr(self, "card_scroll") and self.card_scroll.isVisible():
-            self._card_limit = CARD_CAP
             self._populate_card_grid()
 
     def _update_action_states(self) -> None:
@@ -2188,12 +2219,17 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage(tr("err_file_gone"), 3000)
             self.refresh()
             return
-        path = self.lib.stored_path(row)
+        try:
+            path = self.lib.stored_path(row)
+        except ValueError:
+            self.statusBar().showMessage(tr("err_file_unavailable"), 3000)
+            return
         if not row["stored_name"] or not path.is_file():
             self.statusBar().showMessage(tr("err_file_gone"), 3000)
             self.refresh()
             return
-        self._open_stored_path(path, row["original_name"])
+        self._open_stored_path(path, row["original_name"],
+                               row["stored_name"])
 
     def reveal_selected_file(self) -> None:
         """Reveal the selected file in the system file manager."""
@@ -2204,7 +2240,11 @@ class MainWindow(QMainWindow):
             "SELECT * FROM files WHERE id=?", (file_id,)).fetchone()
         if not row:
             return
-        path = self.lib.stored_path(row)
+        try:
+            path = self.lib.stored_path(row)
+        except ValueError:
+            self.statusBar().showMessage(tr("err_file_unavailable"), 3000)
+            return
         if not path.exists():
             return
         if sys.platform == "win32":
@@ -2254,12 +2294,24 @@ class MainWindow(QMainWindow):
         if not rows:
             return
         # One query for the whole selection (B14) instead of one per row.
+        # Stored names are catalog data, not authority: only rows
+        # whose stored name resolves safely inside files/ contribute
+        # a path; violating rows are skipped, never joined unchecked.
+        from ..core.library import safe_stored_path
         ids = [r["id"] for r in rows]
         marks = ",".join("?" * len(ids))
         stored = {r["id"]: r["stored_name"] for r in self.lib.conn.execute(
             f"SELECT id, stored_name FROM files WHERE id IN ({marks})", ids)}
-        paths = [str(self.lib.files_dir / stored[r["id"]])
-                 for r in rows if stored.get(r["id"])]
+        paths = []
+        for r in rows:
+            stored_name = stored.get(r["id"])
+            if not stored_name:
+                continue
+            try:
+                paths.append(str(safe_stored_path(
+                    self.lib.files_dir, stored_name)))
+            except (ValueError, TypeError):
+                continue
         QApplication.clipboard().setText("\n".join(paths))
 
     def _show_search_context_menu(self, pos: QPoint) -> None:
@@ -2435,13 +2487,16 @@ class MainWindow(QMainWindow):
         dialogs.ImportDialog(self).exec()
 
     def run_import_worker(self, paths: list, keep_duplicates: bool = False,
-                          **kwargs) -> None:
-        # Prevent re-entrant imports while an import is running or being reviewed
+                          **kwargs) -> bool:
+        # Prevent re-entrant imports while an import is running or being reviewed.
+        # Returns False when refused so callers holding resources
+        # (picked paths, an extracted folder) keep ownership instead
+        # of silently dropping them.
         if getattr(self, "_import_busy", False) or (
                 getattr(self, "_worker_thread", None) is not None
                 and self._worker_thread.isRunning()):
             self.statusBar().showMessage(tr("import_running_busy"), 3000)
-            return
+            return False
         self._import_busy = True
         # kwargs (A5): metas/meta_base/cleanup_dir for a ?????? import
         self._worker = ImportWorker(
@@ -2464,6 +2519,7 @@ class MainWindow(QMainWindow):
             self, tr("import_title"), tr("import_title"), worker_attr="_worker")
         self._import_progress_dlg = progress
         progress.show()
+        return True
 
     def _import_progress(self, done: int, total: int, name: str) -> None:
         self.statusBar().showMessage(

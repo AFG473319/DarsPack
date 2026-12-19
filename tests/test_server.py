@@ -284,11 +284,12 @@ def test_lockout_after_five_failures(server):
     for _ in range(5):
         status, body = _get(f"{base}/api/search?q=x&pin=000000")
         assert status in (403, 429)
-    # even the CORRECT pin is refused while locked out, with the same
-    # uniform 429 shape a wrong PIN gets there
+    # even the CORRECT pin is refused while locked out, with exactly
+    # the same answer a wrong PIN gets: the reply must not reveal
+    # that throttling has tripped
     status, body = _get(f"{base}/api/search?q=x&pin={share.pin}")
-    assert status == 429
-    assert json.loads(body) == {"error": "lockout"}
+    assert status == 403
+    assert json.loads(body) == {"error": "pin"}
 
 
 def test_upload_imports_into_library(server, tmp_path):
@@ -594,6 +595,15 @@ def test_check_pin_lockout_is_per_ip(tmp_path):
     assert share.check_pin("10.0.0.2", share.pin)
 
 
+def test_check_pin_global_budget_trips_across_ips(tmp_path):
+    # failures spread over many IPs still trip one shared budget, so
+    # rotating source addresses cannot multiply the guessing rate
+    share = ShareServer(str(tmp_path / "lib"))
+    for i in range(share.global_fail_limit() + 1):
+        assert not share.check_pin(f"10.1.0.{i}", "000000")
+    assert not share.check_pin("10.9.9.9", share.pin)
+
+
 def test_check_pin_lockout_expires(tmp_path):
     share = ShareServer(str(tmp_path / "lib"))
     # forge the timestamps instead of sleeping 30 s: the last failure was
@@ -689,7 +699,7 @@ def test_rotate_pin_clears_lockout(server):
         assert status in (403, 429)
     # even the CORRECT pin is refused while locked out
     status, _ = _get(f"{base}/api/search?q=x&pin={share.pin}")
-    assert status == 429
+    assert status == 403
     share.rotate_pin()
     status, _ = _get(f"{base}/api/search?q=x&pin={share.pin}")
     assert status == 200
@@ -1077,7 +1087,7 @@ def test_stop_marks_share_stopped_even_if_server_close_raises(tmp_path):
 def test_upload_requires_pin_and_names_the_error(server):
     """The upload route is the one WRITE door into the library: without a
     PIN it must answer 403 with a JSON body the phone can show — and the
-    body must distinguish a typo («pin») from a lockout («lockout»)."""
+    same body for a typo as for a lockout, so probing reveals nothing."""
     share, _ = server
     base = f"http://127.0.0.1:{share.port}/api/upload?name=x.pdf"
     status, reply = _post(f"{base}&pin=000000", b"data")
@@ -1087,15 +1097,13 @@ def test_upload_requires_pin_and_names_the_error(server):
 
 
 def test_upload_pin_lockout_body_and_close(server):
-    # four wrong pins answer «pin»; the fifth fail trips the lockout and the
-    # reply flips to «lockout» (the record lands before the error is chosen)
+    # every refused PIN answers identically — the fifth fail trips the
+    # lockout, but the answer never changes shape
     share, _ = server
     url = f"http://127.0.0.1:{share.port}/api/upload?pin=wrong&name=x.pdf"
-    for _ in range(4):
+    for _ in range(5):
         status, reply = _post(url, b"data")
         assert status == 403 and reply == {"error": "pin"}
-    status, reply = _post(url, b"data")
-    assert status == 429 and reply == {"error": "lockout"}
 
 
 def test_post_to_a_non_upload_route_is_404(server):

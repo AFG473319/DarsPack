@@ -170,7 +170,14 @@ def migrate(conn: sqlite3.Connection) -> None:
     has every column) and old v0 catalogs (which need the actual ALTER).
     """
     version = conn.execute("PRAGMA user_version").fetchone()[0]
-    if version >= SCHEMA_VERSION:
+    if version > SCHEMA_VERSION:
+        # A catalog written by a newer app version may hold columns
+        # and meanings this build cannot know; opening it silently
+        # could corrupt it. Refuse loudly instead of downgrading.
+        raise ValueError(
+            f"catalog schema v{version} is newer than this app "
+            f"understands (v{SCHEMA_VERSION}); update the app")
+    if version == SCHEMA_VERSION:
         return
     for target in range(version + 1, SCHEMA_VERSION + 1):
         with conn:                      # one transaction per migration step

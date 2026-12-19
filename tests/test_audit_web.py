@@ -257,15 +257,18 @@ def test_pin_non_ascii_suffix_does_not_bypass(tmp_path):
     assert share.check_pin("10.0.0.9", share.pin) is True
 
 
-def test_lockout_response_is_uniform_429(share_server):
+def test_lockout_response_is_uniform_403(share_server):
+    # Wrong PIN, correct PIN while locked out, and locked-out wrong
+    # PIN all answer identically: probing cannot tell when the
+    # guessing budget has tripped.
     share, lib, fid = share_server
     wrong = "000000" if share.pin != "000000" else "111111"
     for _ in range(5):
         _get(share, f"/api/search?q=x&pin={wrong}")
     status_wrong, body_wrong, _ = _get(share, f"/api/search?q=x&pin={wrong}")
     status_right, body_right, _ = _get(share, f"/api/search?q=x&pin={share.pin}")
-    assert status_wrong == status_right == 429
-    assert json.loads(body_wrong) == json.loads(body_right) == {"error": "lockout"}
+    assert status_wrong == status_right == 403
+    assert json.loads(body_wrong) == json.loads(body_right) == {"error": "pin"}
 
 
 def test_readonly_share_rejects_writes(tmp_path):

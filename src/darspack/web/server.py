@@ -641,18 +641,33 @@ class ShareServer:
 
     def _locked_out(self, ip: str) -> bool:
         with self._fails_lock:
+            now = time.time()
             fails = self._fails.get(ip, [])
-            recent = [t for t in fails if time.time() - t < LOCKOUT_SECONDS]
-            self._fails[ip] = recent
-            return len(recent) >= MAX_FAILS
+            recent = [t for t in fails if now - t < LOCKOUT_SECONDS]
+            if recent:
+                self._fails[ip] = recent
+            else:
+                # probing IPs must not accumulate empty entries forever
+                self._fails.pop(ip, None)
+            global_recent = [t for t in self._fails_global
+                             if now - t < LOCKOUT_SECONDS]
+            self._fails_global = global_recent
+            return len(recent) >= MAX_FAILS \
+                or len(global_recent) >= self.global_fail_limit()
 
     def _record_fail(self, ip: str) -> None:
         with self._fails_lock:
-            self._fails.setdefault(ip, []).append(time.time())
+            now = time.time()
+            self._fails.setdefault(ip, []).append(now)
+            self._fails_global.append(now)
 
     def _clear_fails(self, ip: str) -> None:
         with self._fails_lock:
             self._fails.pop(ip, None)
+            now = time.time()
+            self._fails_global = [
+                t for t in self._fails_global
+                if now - t < LOCKOUT_SECONDS]
 
 
 def _make_handler(server: ShareServer):
@@ -830,13 +845,11 @@ def _make_handler(server: ShareServer):
             ip = self.client_address[0]
             if server.check_pin(ip, given):
                 return True
-            # One uniform shape while locked out: correct and wrong PINs
-            # alike get the same 429, so the reply reveals nothing about
-            # the attempt that triggered it (or attempts remaining).
-            if server._locked_out(ip):
-                self._json({"error": "lockout"}, 429)
-            else:
-                self._json({"error": "pin"}, 403)
+            # One uniform answer for every refused PIN — wrong,
+            # locked out, or correct-but-locked-out alike — so a
+            # prober cannot tell when guessing has been throttled
+            # or how many attempts remain.
+            self._json({"error": "pin"}, 403)
             return False
 
         # ---- routes ---------------------------------------------------
@@ -850,6 +863,15 @@ def _make_handler(server: ShareServer):
                 # None, so an escaping exception would pop the desktop
                 # crash dialog once per request.
                 self._json({"error": "db"}, 500)
+            except Exception:
+                # Any other handler failure (a crafted catalog row, a
+                # hostile sidecar, a vanished client) gets the same
+                # treatment: a JSON 500, never a dead thread or a
+                # crash dialog per request.
+                try:
+                    self._json({"error": "internal"}, 500)
+                except Exception:
+                    pass
 
         def _get_routes(self) -> None:
             with registry_lock:
@@ -949,6 +971,11 @@ def _make_handler(server: ShareServer):
                 self._post_routes()
             except sqlite3.Error:
                 self._json({"error": "db"}, 500)
+            except Exception:
+                try:
+                    self._json({"error": "internal"}, 500)
+                except Exception:
+                    pass
 
         def _post_routes(self) -> None:
             with registry_lock:
@@ -1221,16 +1248,21 @@ def _make_handler(server: ShareServer):
                     "school_year": school_year_hint, "note": note_hint,
                     "tags": tags_list})
                 try:
-                    if result.status == "imported" and result.file_id:
+                    if result.status == "imported" and result.file_id \
+                            and not getattr(result, "healed", False):
                         applied = apply_full_meta(
                             _library().conn, result.file_id, clean)["applied"]
                         reply.update({"sha256": expected_sha,
                                       "meta_applied": applied,
                                       "meta_conflicts": [], "rows": 1})
-                    elif result.status == "duplicate":
+                    elif result.status == "duplicate" or \
+                            getattr(result, "healed", False):
+                        # A heal restored bytes into a PRE-EXISTING row:
+                        # local metadata wins, the sender's only fills
+                        # blanks — exactly like a duplicate.
                         merged = apply_fill(
                             _library().conn, expected_sha, clean,
-                            file_id=result.existing_id,
+                            file_id=result.existing_id or result.file_id,
                             files_dir=_library().files_dir)
                         reply.update({"sha256": expected_sha,
                                       "meta_applied": sorted(
