@@ -26,6 +26,7 @@ shared folder.
 """
 from __future__ import annotations
 
+import hashlib
 import os
 import sqlite3
 import tempfile
@@ -42,7 +43,10 @@ _RESTORE_GUIDE = """بازگردانی پشتیبان درس‌پک — راهن
 این فایل یک پشتیبانِ کامل کتابخانه است:
   - manifest.json + پوشه‌ی files/ + index.html : فایل‌ها و فهرست قابل مرور آن‌ها
   - catalog.db : پایگاه داده (فراداده، درس‌ها، برچسب‌ها، تاریخچه)
+  - settings.json و پوشه‌های trash/ و trash_meta/ : اگر وجود داشته باشند، تنظیمات و سطل زباله هم همین‌جا هستند
   - RESTORE-راهنما.txt : همین راهنما
+
+توجه: صف و پیش‌نویس بازخورد داخل این پشتیبان نیست؛ آن‌ها در پوشه‌ی داده‌ی کاربرِ هر دستگاه نگه داشته می‌شوند، نه در پوشه‌ی کتابخانه.
 
 نکته‌ی مهم: نام فایل‌های داخل پوشه‌ی files/ این پشتیبان، همان نام‌های داخلی
 کاتالوگ‌اند (مثل 000001.pdf)، نه نام‌های نمایشی. catalog.db داخل پشتیبان به
@@ -53,14 +57,17 @@ _RESTORE_GUIDE = """بازگردانی پشتیبان درس‌پک — راهن
 برمی‌گردد؛ فقط محتوای بی‌صاحب پاکسازی می‌شود. بررسی سلامت نیز ردیف‌های
 گم‌شده را علامت‌گذاری می‌کند.
 
-بازگردانی (گام‌به‌گام):
+بازگردانی (گام‌به‌گام) — به همین ترتیب، و نیمی از کار را رها نکنید:
   1. برنامه‌ی DarsPack را کاملاً ببندید.
   2. از پوشه‌ی کتابخانه‌ی فعلی یک کپی امن در جای دیگری بگیرید.
-  3. محتوای پوشه‌ی کتابخانه را با محتوای این پشتیبان جایگزین کنید:
-     catalog.db (و catalog.db-wal / catalog.db-shm اگر وجود دارند) را پاک کنید،
-     catalog.db این پشتیبان را کنار پوشه‌ی files/ بگذارید؛ سپس کل پوشه‌ی
-     files/ داخل پشتیبان را جای files/ فعلی کپی/جایگزین کنید.
-  4. برنامه را دوباره باز کنید؛ «بررسی سلامت» در شروع، هر problem را نشان می‌دهد.
+  3. محتوای پشتیبان را در یک پوشه‌ی مرحله‌ای جدا باز کنید و مطمئن شوید
+     catalog.db و پوشه‌ی files/ کامل کنار هم هستند (مرحله‌بندی، نه جابه‌جایی
+     مستقیم وسط کتابخانه‌ی فعلی).
+  4. catalog.db (و catalog.db-wal / catalog.db-shm اگر وجود دارند) را از
+     کتابخانه پاک کنید، سپس از پوشه‌ی مرحله‌ای به ترتیب جابه‌جا کنید:
+     catalog.db، کل پوشه‌ی files/، و اگر در پشتیبان هستند settings.json
+     و پوشه‌های trash/ و trash_meta/ را هم جایگزین کنید (trash_meta/ داخل پوشه‌ی files/ با نام .trash_meta برمی‌گردد).
+  5. برنامه را دوباره باز کنید؛ «بررسی سلامت» در شروع، هر problem را نشان می‌دهد.
 
 هشدار: بسته‌ی پشتیبان را روی همان دیسک نگه ندارید — فلش یا مسیر دیگری بهتر است.
 """
@@ -89,25 +96,42 @@ def backup_filename(today=None, directory=None) -> str:
     return name
 
 
-def _claim_backup_path(out_path) -> Path:
-    """Atomically reserve `out_path` with O_EXCL, suffixing -2, -3, …
-    until a free name is claimed. The caller replaces the empty
-    placeholder on success and removes it on failure, so two backups
-    started at the same moment can never claim the same file."""
+def _claim_backup_path(out_path):
+    """Atomically reserve a backup destination with O_EXCL.
+
+    Returns (placeholder, final_path): the placeholder is a
+    ``.partial`` sibling claimed with O_EXCL (suffixing -2, -3, …
+    until one is free, with the matching final ``.zip`` name), so
+    two backups started at the same moment can never claim the same
+    destination, and a crash mid-backup leaves an obviously partial
+    file — never an empty ``*.zip`` that looks like a finished
+    backup. The caller replaces the placeholder on success (the
+    finished ZIP moves onto final_path, the placeholder is removed)
+    and removes it on failure."""
     out_path = Path(out_path)
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    candidate = out_path
-    n = 2
+    stem = out_path.stem
+    suffix = out_path.suffix or ".zip"
+    n = 1
     while True:
+        if n == 1:
+            final_path = out_path
+            placeholder = out_path.with_name(f"{stem}.partial{suffix}")
+        else:
+            final_path = out_path.with_name(f"{stem}-{n}{suffix}")
+            placeholder = out_path.with_name(
+                f"{stem}-{n}.partial{suffix}")
+        if final_path.exists():
+            n += 1
+            continue
         try:
-            fd = os.open(candidate, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            fd = os.open(placeholder,
+                         os.O_CREAT | os.O_EXCL | os.O_WRONLY)
         except FileExistsError:
-            stem = out_path.stem
-            candidate = out_path.with_name(f"{stem}-{n}{out_path.suffix}")
             n += 1
             continue
         os.close(fd)
-        return candidate
+        return placeholder, final_path
 
 
 def backup_library(lib, out_path, progress=None) -> dict:
@@ -138,7 +162,7 @@ def backup_library(lib, out_path, progress=None) -> dict:
         raise ValueError(
             "مقصد پشتیبان داخل پوشه‌ی کتابخانه است؛ یک جای دیگر "
             "(مثلاً فلش) برای فایل پشتیبان انتخاب کنید")
-    claimed: Path | None = _claim_backup_path(out_path)
+    claimed_placeholder, claimed = _claim_backup_path(out_path)
     out_path = claimed
     tmp_zip: Path | None = None
     try:
@@ -172,6 +196,11 @@ def backup_library(lib, out_path, progress=None) -> dict:
                 dst.close()
             # Read the file list from the snapshot, not the live DB: the
             # manifest and the catalog inside one ZIP are one point in time.
+            _digest = hashlib.sha256()
+            with open(snapshot, "rb") as _fh:
+                for _chunk in iter(lambda: _fh.read(1 << 20), b""):
+                    _digest.update(_chunk)
+            catalog_sha = _digest.hexdigest()
             snap_conn = sqlite3.connect(snapshot)
             snap_conn.row_factory = sqlite3.Row
             try:
@@ -184,11 +213,33 @@ def backup_library(lib, out_path, progress=None) -> dict:
                 tmp_zip = Path(tmp_name)
                 info = export_package(
                     snap_conn, lib.files_dir, ids, tmp_zip,
-                    progress=progress, stored_names=True, skip_missing=True)
+                    progress=progress, stored_names=True, skip_missing=True,
+                    extra_manifest={"catalog_sha256": catalog_sha})
                 with zipfile.ZipFile(tmp_zip, "a",
                                      zipfile.ZIP_DEFLATED) as zf:
                     zf.write(snapshot, "catalog.db")
                     zf.writestr("RESTORE-راهنما.txt", _RESTORE_GUIDE)
+                    settings = Path(lib.root) / "settings.json"
+                    if settings.is_file():
+                        zf.write(settings, "settings.json")
+                    trash_dir = Path(lib.files_dir) / ".trash"
+                    if trash_dir.is_dir():
+                        for trashed in sorted(trash_dir.rglob("*")):
+                            if trashed.is_file():
+                                arc = "trash/" + trashed.relative_to(
+                                    trash_dir).as_posix()
+                                zf.write(trashed, arc)
+                    # Trash sidecars ride along so restored trash
+                    # keeps its metadata; without them a restored
+                    # file would list with blank metadata.
+                    trash_meta_dir = Path(lib.files_dir) / ".trash_meta"
+                    if trash_meta_dir.is_dir():
+                        for sidecar in sorted(trash_meta_dir.rglob("*")):
+                            if sidecar.is_file():
+                                arc = "trash_meta/" + \
+                                    sidecar.relative_to(
+                                        trash_meta_dir).as_posix()
+                                zf.write(sidecar, arc)
             finally:
                 snap_conn.close()
         # Reopen the finished archive (both halves included) before
@@ -202,7 +253,8 @@ def backup_library(lib, out_path, progress=None) -> dict:
                 "دیسک یا رسانه‌ی مقصد را بررسی کنید")
         os.replace(tmp_zip, out_path)
         tmp_zip = None
-        claimed = None        # the placeholder was replaced by the ZIP
+        claimed_placeholder.unlink(missing_ok=True)
+        claimed_placeholder = None
         info["path"] = str(out_path)
         return info
     finally:
@@ -210,5 +262,6 @@ def backup_library(lib, out_path, progress=None) -> dict:
         # file at the requested destination is left exactly as it was.
         if tmp_zip is not None and tmp_zip.exists():
             tmp_zip.unlink(missing_ok=True)
-        if claimed is not None and claimed.exists():
-            claimed.unlink(missing_ok=True)
+        if claimed_placeholder is not None \
+                and claimed_placeholder.exists():
+            claimed_placeholder.unlink(missing_ok=True)

@@ -96,6 +96,23 @@ def test_sync_manifest_uses_one_canonical_row_not_a_hybrid(tmp_path):
         assert entry["tags"] == ["الف"]
 
 
+def test_sync_manifest_canonical_row_is_stable_when_twin_classified(tmp_path):
+    # Classifying the OTHER twin more fully must not flip which row
+    # represents the content between syncs.
+    from darspack.web.sync import sync_manifest
+    with Library(tmp_path / "lib") as lib:
+        src = tmp_path / "a.pdf"
+        src.write_bytes(b"stable-bytes")
+        r1 = import_file(lib, src)
+        src2 = tmp_path / "b.pdf"
+        src2.write_bytes(b"stable-bytes")
+        r2 = import_file(lib, src2, keep_duplicate=True)
+        first = sync_manifest(lib.conn, files_dir=lib.files_dir)["files"][0]
+        _classify(lib, r2.file_id, subject="علوم", chapter=9, note="پر")
+        second = sync_manifest(lib.conn, files_dir=lib.files_dir)["files"][0]
+        assert first["id"] == second["id"] == r1.file_id
+
+
 def test_sync_manifest_marks_missing_file_unavailable(tmp_path):
     from darspack.web.sync import sync_manifest
     with Library(tmp_path / "lib") as lib:
@@ -257,15 +274,18 @@ def test_pin_non_ascii_suffix_does_not_bypass(tmp_path):
     assert share.check_pin("10.0.0.9", share.pin) is True
 
 
-def test_lockout_response_is_uniform_429(share_server):
+def test_lockout_response_is_uniform_403(share_server):
+    # Wrong PIN, correct PIN while locked out, and locked-out wrong
+    # PIN all answer identically: probing cannot tell when the
+    # guessing budget has tripped.
     share, lib, fid = share_server
     wrong = "000000" if share.pin != "000000" else "111111"
     for _ in range(5):
         _get(share, f"/api/search?q=x&pin={wrong}")
     status_wrong, body_wrong, _ = _get(share, f"/api/search?q=x&pin={wrong}")
     status_right, body_right, _ = _get(share, f"/api/search?q=x&pin={share.pin}")
-    assert status_wrong == status_right == 429
-    assert json.loads(body_wrong) == json.loads(body_right) == {"error": "lockout"}
+    assert status_wrong == status_right == 403
+    assert json.loads(body_wrong) == json.loads(body_right) == {"error": "pin"}
 
 
 def test_readonly_share_rejects_writes(tmp_path):
@@ -416,13 +436,21 @@ def test_download_transfer_deadline_closes_short_body(tmp_path):
 def test_library_registry_prunes_dead_threads(share_server):
     share, lib, fid = share_server
     _get(share, f"/api/search?q=&pin={share.pin}")
-    # The handler thread exits once the client above has closed; pruning
-    # is a registry operation the server exposes for its own lifecycle.
+    # The search opened a library on its handler thread, so the registry
+    # holds that thread's entry while the handler lives. Once the client
+    # above has closed, the handler exits; pruning must then remove the
+    # dead owner's entry (and only dead owners' entries) until none remain.
     prune = getattr(share, "_prune_library_registry", None)
     count = getattr(share, "_library_registry_count", None)
     assert prune is not None and count is not None
-    prune()
-    assert count() >= 0                 # callable and consistent
+    import time
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline:
+        prune()
+        if count() == 0:
+            break
+        time.sleep(0.1)
+    assert count() == 0
 
 
 def test_short_request_timeout_closes_stalled_client(tmp_path):
@@ -455,7 +483,9 @@ def test_short_request_timeout_closes_stalled_client(tmp_path):
 
 @pytest.fixture()
 def mcp(tmp_path):
+    from darspack.core.library import Library
     from darspack.mcp.server import DarsPackMcpServer
+    Library(tmp_path / "lib").open().close()
     server = DarsPackMcpServer(tmp_path / "lib")
     src = tmp_path / "sample.txt"
     src.write_text("متن نمونه", encoding="utf-8")

@@ -24,12 +24,10 @@ from pathlib import Path
 from . import db
 from . import detect as detect_mod
 from .hashing import sha256_file
-from .library import _row_file_present, safe_member_path
-from .normalize import (MAX_NAME_LEN, MAX_SUBJECT_LEN, MAX_TAG_LEN,
-                        clean_int_value, match_key, sanitize_text,
-                        strip_controls)
-from .suggest import suggest
-from .schoolyear import current_school_year
+from .library import safe_member_path
+from .normalize import (MAX_NAME_LEN, MAX_SCHOOL_YEAR_LEN, MAX_SUBJECT_LEN,
+                        MAX_TAG_LEN, clean_int_value, match_key,
+                        sanitize_text, strip_controls)
 
 
 @dataclass
@@ -47,6 +45,11 @@ class ImportResult:
     # duplicate row (chapter/lesson/school_year/kind), so callers that
     # report applied metadata do not under-report them.
     filled: list | None = None
+    # True when the bytes already existed as a row whose file was
+    # missing, so the import restored the file into that row. Callers
+    # must treat such rows as existing local data: fill blanks only,
+    # never overwrite local metadata with the sender's.
+    healed: bool = False
 
 
 def _now() -> str:
@@ -92,10 +95,34 @@ def _fill_blank_metadata(conn, row, fill) -> list:
             continue
         current = row[field]
         if current is None or current == "":
-            conn.execute(
-                f"UPDATE files SET {field}=? WHERE id=?", (value, row["id"]))
-            filled.append(field)
+            # Conditional per field: a concurrent edit that landed
+            # after the row was read (same transaction or not) is
+            # never overwritten — the blank check rides along in the
+            # UPDATE itself, not just in this Python-side snapshot.
+            if field == "school_year":
+                where = f"{field} IS NULL OR {field}=''"
+            else:
+                where = f"{field} IS NULL"
+            cur = conn.execute(
+                f"UPDATE files SET {field}=? WHERE id=? AND ({where})",
+                (value, row["id"]))
+            if cur.rowcount:
+                filled.append(field)
     return filled
+
+
+def _stored_bytes_match(files_dir, row, expected_sha=None) -> bool:
+    """True when the row's stored file is present with the catalogued
+    size AND content hash. Size alone cannot tell same-size
+    corruption from a healthy file, and duplicate/heal decisions
+    must not either."""
+    try:
+        dest = safe_member_path(files_dir, row["stored_name"])
+        if not dest.is_file() or dest.stat().st_size != row["size_bytes"]:
+            return False
+        return sha256_file(dest) == (expected_sha or row["sha256"])
+    except (OSError, ValueError, TypeError, KeyError, IndexError):
+        return False
 
 
 def _duplicate_result(conn, sha, size, shown_name, prefill, src,
@@ -116,7 +143,10 @@ def _duplicate_result(conn, sha, size, shown_name, prefill, src,
         return None
     dup = None
     for row in rows:
-        if files_dir is None or _row_file_present(files_dir, row):
+        # Present means present AND intact: a same-size corrupted
+        # stored file is not a duplicate to skip to — it is healed
+        # by falling through to the heal path below.
+        if files_dir is None or _stored_bytes_match(files_dir, row, sha):
             dup = row
             break
     if dup is None:
@@ -132,34 +162,49 @@ def _duplicate_result(conn, sha, size, shown_name, prefill, src,
 
 
 def _heal_missing_row(conn, files_dir, sha, shown_name, tmp, fill):
-    """Restore a missing file into its same-hash catalog row.
+    """Restore missing files into their same-hash catalog rows.
 
-    Returns the healed row id, or None when no missing row can take
-    the copy. The copy's hash is the row's hash, so this restores the
-    row's own content; a destination that is present with the right
-    size is left alone (that row was already a duplicate, handled by
-    the caller).
+    Returns the first healed row id, or None when no missing row can
+    take a copy. Every missing twin is healed (one stored copy per
+    row — the tmp copy is renamed into the first, then copied to
+    each further twin), so no twin is left available=0 behind the
+    first one's back. A destination present with intact bytes is
+    left alone (that row was already a duplicate, handled by the
+    caller); a destination holding corrupt bytes is replaced.
     """
     rows = conn.execute(
         """SELECT id, stored_name, size_bytes, chapter, lesson,
                   school_year, kind
              FROM files WHERE sha256=? ORDER BY id""", (sha,)
     ).fetchall()
+    healed_id = None
+    first_dest = None
+    tmp_size = None
     for row in rows:
-        if _row_file_present(files_dir, row):
+        if _stored_bytes_match(files_dir, row, sha):
             continue
         try:
             dest = safe_member_path(files_dir, row["stored_name"])
         except ValueError:
             continue
         _fill_blank_metadata(conn, row, fill)
-        conn.execute(
-            "UPDATE files SET available=1, size_bytes=? WHERE id=?",
-            (tmp.stat().st_size, row["id"]))
-        db.log(conn, "heal", f"{shown_name} → {dest.name}")
-        os.replace(tmp, dest)     # last: a failure here rolls the row back
-        return row["id"]
-    return None
+        if first_dest is None:
+            tmp_size = tmp.stat().st_size
+            conn.execute(
+                "UPDATE files SET available=1, size_bytes=? WHERE id=?",
+                (tmp_size, row["id"]))
+            db.log(conn, "heal", f"{shown_name} → {dest.name}")
+            os.replace(tmp, dest)     # last: a failure rolls the row back
+            first_dest = dest
+        else:
+            conn.execute(
+                "UPDATE files SET available=1, size_bytes=? WHERE id=?",
+                (tmp_size, row["id"]))
+            db.log(conn, "heal", f"{shown_name} → {dest.name}")
+            shutil.copy2(first_dest, dest)
+        if healed_id is None:
+            healed_id = row["id"]
+    return healed_id
 
 
 def _clean_meta(meta: dict) -> dict:
@@ -173,14 +218,16 @@ def _clean_meta(meta: dict) -> dict:
     clean: dict = {}
     for key in ("chapter", "lesson"):
         # Strict: bools/floats/junk are rejected, never truncated into
-        # a plausible chapter number (3.9 must not become 3).
-        number = clean_int_value(meta.get(key))
-        if number is not None:
+        # a plausible chapter number (3.9 must not become 3). A stored
+        # 0 is never valid — 0 is the editors' "none" sentinel only.
+        number = clean_int_value(meta.get(key), hi=999)
+        if number:
             clean[key] = number
     year = meta.get("school_year")
     if isinstance(year, str):
         try:
-            cleaned_year = sanitize_text(year, 64, field="school_year").strip()
+            cleaned_year = sanitize_text(
+                year, MAX_SCHOOL_YEAR_LEN, field="school_year").strip()
         except ValueError:
             cleaned_year = ""
         if cleaned_year:
@@ -279,7 +326,8 @@ def _is_library_internal(lib, src: Path) -> bool:
     if root is not None:
         root_p = Path(root).resolve()
         if resolved.parent == root_p and resolved.name in {
-                "catalog.db", "catalog.db-wal", "catalog.db-shm"}:
+                "catalog.db", "catalog.db-wal", "catalog.db-shm",
+                "settings.json", "feedback.jsonl", "error.log"}:
             return True
     return False
 
@@ -290,6 +338,8 @@ def _subject_names(conn) -> list[str] | None:
     A fresh library has no subjects yet; detect() then falls back to
     the junior-high default list, exactly like the filename heuristic.
     """
+    if conn is None:
+        return None
     from .suggest import active_subjects
     rows = conn.execute("SELECT name FROM subjects ORDER BY name").fetchall()
     return active_subjects([row["name"] for row in rows])
@@ -356,11 +406,6 @@ def import_file(lib, src, meta: dict | None = None,
     if not shown_name:
         shown_name = sanitize_text(
             src.name, MAX_NAME_LEN, field="file name").strip() or "file"
-    # Same vocabulary as detect() below, so the two paths agree on what a
-    # subject is (the subject itself is still never stored here).
-    subjects_vocab = (subject_names if subject_names is not None
-                      else _subject_names(conn))
-    suggestion = suggest(Path(shown_name).stem, subjects=subjects_vocab)
     meta = meta if isinstance(meta, dict) else {}
     clean = _clean_meta(meta)
     # Resolve any incoming kind through the canonical CHECK list so an
@@ -368,7 +413,10 @@ def import_file(lib, src, meta: dict | None = None,
     # sqlite3.IntegrityError.
     raw_kind = meta.get("kind")
     meta_kind = db.resolve_kind(raw_kind)
-    kind = meta_kind or suggestion["kind"]
+    # Filename guesses are suggestions only (the classify dialog
+    # pre-fills from them); they are never stored, so a peer's
+    # confirmed values can still fill the blanks later.
+    kind = meta_kind
     # Package metadata for an already-present twin: blanks on the
     # existing row are filled from the manifest (never overwritten,
     # names never merge, subject/tags stay pre-fill only).
@@ -404,6 +452,10 @@ def import_file(lib, src, meta: dict | None = None,
     # user opted in. A parser bug must never block an import, so any
     # failure just leaves the filename suggestion in charge.
     if detect:
+        # Same vocabulary as the rest of the import flow; detect()
+        # uses it only to make its guesses agree with the dialog.
+        subjects_vocab = (subject_names if subject_names is not None
+                          else _subject_names(conn))
         try:
             detected = detect_mod.detect(
                 detect_mod.sample_text(src), Path(shown_name).stem,
@@ -443,7 +495,7 @@ def import_file(lib, src, meta: dict | None = None,
         # Stamp the copy with its completion time, and flush it to disk
         # before the atomic rename that publishes it.
         try:
-            fd = os.open(tmp, os.O_RDONLY)
+            fd = os.open(tmp, os.O_RDWR)
             try:
                 os.fsync(fd)
             finally:
@@ -466,6 +518,25 @@ def import_file(lib, src, meta: dict | None = None,
             pass
         return ImportResult("error", f"{shown_name}: {exc.__class__.__name__}",
                             path=src)
+    # Catalogue the bytes actually stored, not the pre-copy source
+    # hash: if the source changed between hashing and copying, the
+    # catalogued sha/size would forever describe bytes the library
+    # does not hold. A mismatch aborts this file cleanly — no row,
+    # no leftover copy — instead of writing a lying catalog entry.
+    try:
+        stored_sha = sha256_file(tmp)
+        stored_size = tmp.stat().st_size
+    except OSError as exc:
+        tmp.unlink(missing_ok=True)
+        return ImportResult("error",
+                            f"{shown_name}: {exc.__class__.__name__}",
+                            path=src)
+    if stored_sha != sha or stored_size != size:
+        tmp.unlink(missing_ok=True)
+        return ImportResult(
+            "error",
+            f"«{shown_name}» هنگام کپی تغییر کرد و وارد نشد",
+            path=src)
     healed = False
     try:
         with _write_tx(conn):
@@ -494,9 +565,9 @@ def import_file(lib, src, meta: dict | None = None,
                        VALUES ('', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                     (shown_name, match_key(shown_name), size, sha, _now(),
                      subject_id,
-                     clean.get("chapter", suggestion["chapter"]),
-                     clean.get("lesson", suggestion["lesson"]),
-                     clean.get("school_year", current_school_year()),
+                     clean.get("chapter"),
+                     clean.get("lesson"),
+                     clean.get("school_year"),
                      kind))
                 file_id = cur.lastrowid
 
@@ -527,7 +598,7 @@ def import_file(lib, src, meta: dict | None = None,
         return ImportResult(
             "imported",
             f"«{shown_name}» دوباره وارد شد (فایلِ گم‌شده بازیابی شد)",
-            path=src, file_id=file_id, prefill=prefill)
+            path=src, file_id=file_id, prefill=prefill, healed=True)
     return ImportResult("imported", f"«{shown_name}» وارد شد",
                         path=src, file_id=file_id, prefill=prefill)
 
@@ -579,7 +650,8 @@ def _walk_dir_files(folder: Path, lib=None) -> list[Path]:
                     and (resolved_root == lib_root
                          or resolved_root.is_relative_to(lib_root))
                     and name in {"catalog.db", "catalog.db-wal",
-                                 "catalog.db-shm"}):
+                                 "catalog.db-shm", "settings.json",
+                                 "feedback.jsonl", "error.log"}):
                 continue
             candidate = root_p / name
             try:

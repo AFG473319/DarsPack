@@ -7,15 +7,27 @@ dynamic = ["version"]
 description = "Offline-first, Persian-first organizer for school materials (درس‌پک)"
 license = { text = "GPL-3.0-or-later" }
 requires-python = ">=3.12"
-dependencies = ["jdatetime>=5.0"]
+# Runtime pins mirror requirements.txt exactly, so `pip install .`
+# yields a runnable app (console script below) with no second install step.
+dependencies = [
+    "PySide6-Essentials==6.12.0",
+    "jdatetime==6.1.1",
+    "qrcode==8.2",
+]
 
 [tool.setuptools.dynamic]
 version = { attr = "darspack.__version__" }
 
 [project.optional-dependencies]
-dev = ["pytest>=8"]
-# The desktop UI runtime is installed separately as PySide6-Essentials
-# (Qt widgets only — see docs/dependencies.md for the rationale).
+# Dev extra mirrors requirements-dev.txt pins (test/lint/build tools).
+dev = [
+    "pytest==9.1.1",
+    "pytest-timeout==2.3.1",
+    "pytest-cov==7.1.0",
+    "ruff==0.17.5",
+    "PyYAML==6.0.4",
+    "pyinstaller==6.22.3",
+]
 
 [build-system]
 requires = ["setuptools>=68"]
@@ -37,3 +49,10 @@ darspack = ["assets/**/*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+# Show the 20 slowest tests and every skip reason on each run; cap one
+# hung test at 120 s (thread method — it can interrupt a blocked Qt call
+# on the main thread) so a single hang names itself instead of eating
+# the whole job. Requires pytest-timeout (dev extra).
+addopts = "--durations=20 -rs"
+timeout = 120
+timeout_method = "thread"

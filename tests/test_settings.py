@@ -323,7 +323,7 @@ def test_offer_restart_yes_relaunches_and_quits(tmp_path, qapp, monkeypatch):
             lambda *a, **k: QMessageBox.Yes)
         monkeypatch.setattr(
             "PySide6.QtCore.QProcess.startDetached",
-            lambda *a, **k: launched.append(a))
+            lambda *a, **k: launched.append(a) or True)
         quit_called = []
         monkeypatch.setattr(
             "PySide6.QtWidgets.QApplication.quit",

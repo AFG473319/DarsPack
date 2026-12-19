@@ -528,8 +528,10 @@ def test_core_metadata_update_path_uses_expected(tmp_path, qapp, monkeypatch):
             "SELECT * FROM files WHERE id=?", (fid,)).fetchone())
         calls = []
 
-        def fake_update(file_id, expected=None, **fields):
-            calls.append((file_id, expected, fields))
+        def fake_update(file_id, expected=None, tags=None,
+                        expected_tags=None, subject_name=None, **fields):
+            calls.append((file_id, expected, fields, tags,
+                          expected_tags, subject_name))
             raise ValueError("این رکورد از وقتی خوانده شد تغییر کرده است")
         monkeypatch.setattr(lib, "update_file_metadata", fake_update,
                             raising=False)
@@ -540,9 +542,12 @@ def test_core_metadata_update_path_uses_expected(tmp_path, qapp, monkeypatch):
             monkeypatch.setattr(QMessageBox, "warning",
                                 lambda *a, **k: warned.append(a))
             dlg._save()
-            assert calls and calls[0][2] == {"chapter": 3, "kind": "سایر"}
-            assert calls[0][1] == {
-                "chapter": before["chapter"], "kind": before["kind"]}
+            # only the changed field rides along (blank kind is
+            # unchanged), expected carries its open-time value, and
+            # tags+their snapshot travel in the same core call
+            assert calls and calls[0][2] == {"chapter": 3}
+            assert calls[0][1] == {"chapter": before["chapter"]}
+            assert calls[0][3] == [] and calls[0][4] == []
             assert warned and tr("err_changed_elsewhere") in warned[0][2]
         finally:
             dlg.deleteLater()
@@ -714,12 +719,15 @@ def test_table_cap_indicator_and_full_filtered_export(
         win.refresh()
         assert win.count_label.text() == tr("status_files_capped").format(
             shown=i18n.num(2), total=i18n.num(3))
-        # Export sees the full filtered set, not the capped rows.
+        # Opening Export must not search: it counts only the loaded
+        # rows, and the FULL filtered set is resolved at export time.
         win.last_rows = win.last_rows[:1]
         dlg = dialogs.ExportDialog(win, [])
         try:
-            assert len(dlg._filtered_ids) == 3
-            assert sorted(dlg._filtered_ids) == sorted(win.filtered_file_ids())
+            assert len(dlg._filtered_ids) == 1     # loaded rows only
+            assert sorted(dialogs._parent_filtered_ids(win)) == \
+                sorted(win.filtered_file_ids())
+            assert len(dialogs._parent_filtered_ids(win)) == 3
         finally:
             dlg.deleteLater()
 

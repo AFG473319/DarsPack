@@ -6,13 +6,17 @@
 #               published as a **Pre-release** (never Latest).
 #               (-alpha.N and -rc.N behave the same way.)
 #
-# Pipeline: full test suite → version consistency gate (scripts/
-# check_release_tag.py: tag ↔ __version__ ↔ installer AppVersion must all
-# agree) → Windows build (PyInstaller + Inno Setup) and Linux build
-# (PyInstaller onedir, packed as DarsPack-linux.tar.gz) → SHA-256
-# checksums covering every asset → GitHub Release with all assets attached.
-# The Windows job creates the release; the Linux job adds its tarball to
-# the same release and extends the checksums file to cover it.
+# Pipeline: the Windows and Linux platform jobs each run the full test
+# suite, the lint gate and the version consistency gate
+# (scripts/check_release_tag.py: tag ↔ __version__ ↔ installer
+# AppVersion must all agree), build, smoke-test the built app
+# (`--smoke` must exit 0; the installer smoke also launches the
+# installed exe, and the MCP server gets a stdio `initialize`
+# round-trip), and upload artifacts only — platform jobs never publish.
+# One final publish job needs both platform jobs, downloads every
+# artifact, writes a complete SHA256SUMS.txt covering all assets, and
+# creates/uploads the GitHub Release once with all assets in a single
+# step. Beta tags are published with --prerelease.
 #
 # Release notes: a curated changelog committed as docs/releases/<tag>.md
 # is used as the release body when present (it ships with the version
@@ -21,6 +25,8 @@
 #
 # Rehearsal without publishing: run this workflow manually with the
 # dry_run input enabled (default) — it tests and builds but releases nothing.
+# A manual run with dry_run disabled from a branch publishes nothing either
+# (publishing requires a tag ref) and says so loudly in the run summary.
 #
 # Tag pushes are the only automatic trigger; tags are never moved or
 # re-pointed (a published release tag is immutable history).
@@ -38,8 +44,8 @@ on:
         default: true
 
 # Least privilege at the workflow level: read-only by default. Only the
-# two publish jobs below receive contents: write, and only so they can
-# create the GitHub Release and upload its assets.
+# publish job receives contents: write, and only so it can create the
+# GitHub Release and upload its assets.
 permissions:
   contents: read
 
@@ -48,12 +54,10 @@ concurrency:
   cancel-in-progress: false   # a release must never be interrupted halfway
 
 jobs:
-  release:
-    name: build & publish
-    # The only job that creates the GitHub Release: scoped write here,
-    # never at workflow level.
+  windows:
+    name: build (Windows)
     permissions:
-      contents: write
+      contents: read
     runs-on: windows-latest
     timeout-minutes: 30
     env:
@@ -63,6 +67,29 @@ jobs:
       PYTHONUTF8: "1"
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+
+      # Artifact names carry the ref; a branch name can contain slashes,
+      # which artifact names cannot, so sanitise once and reuse it.
+      - name: Compute a slash-safe artifact suffix
+        id: artifact
+        shell: bash
+        run: |
+          SAFE="$(printf '%s' "${{ github.ref_name }}" | tr '/' '-' | tr -c 'A-Za-z0-9._-' '-')"
+          echo "suffix=$SAFE" >> "$GITHUB_OUTPUT"
+          echo "artifact suffix: $SAFE"
+
+      - name: Warn that a branch run publishes nothing
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run != true && github.ref_type != 'tag' }}
+        shell: bash
+        run: |
+          {
+            echo "::warning::dry_run is disabled, but this run started from branch '${{ github.ref_name }}', not a tag — nothing will be published. Publishing requires a v* tag push."
+            echo "## Nothing publishes without a tag" >> "$GITHUB_STEP_SUMMARY"
+            echo "" >> "$GITHUB_STEP_SUMMARY"
+            echo "dry_run was disabled, but this workflow_dispatch run started from branch \`${{ github.ref_name }}\`, not a tag ref. No GitHub Release will be created or updated. Push a v* tag to publish." >> "$GITHUB_STEP_SUMMARY"
+          }
 
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
@@ -70,25 +97,30 @@ jobs:
           cache: pip
           cache-dependency-path: requirements-dev.txt
 
-      - name: Create the .venv the build scripts expect and install everything
-        run: |
-          python -m venv .venv
-          .venv/Scripts/python -m pip install -r requirements-dev.txt
+      - name: Install the test/lint environment
+        run: python -m pip install -r requirements-dev.txt
 
       - name: Run the test suite (release gate, Qt offscreen)
         env:
           QT_QPA_PLATFORM: offscreen
-        run: .venv/Scripts/python -m pytest -q
+        run: python -m pytest -q
 
       # Same lint gate as ci.yml: a release must never ship code the
       # lint job would have rejected.
       - name: Run lint (release gate, same ruleset as CI)
-        run: .venv/Scripts/python -m ruff check .
+        run: python -m ruff check .
 
       - name: Verify tag ↔ app version ↔ installer version agree
         if: ${{ github.ref_type == 'tag' }}
         shell: pwsh
-        run: .venv/Scripts/python scripts/check_release_tag.py "$env:TAG"
+        run: python scripts/check_release_tag.py "$env:TAG"
+
+      # The build itself runs from the build-only venv (runtime pins +
+      # PyInstaller), not the dev environment above.
+      - name: Create the .venv the build scripts expect (build requirements only)
+        run: |
+          python -m venv .venv
+          .venv/Scripts/python -m pip install -r requirements-build.txt
 
       - name: Build the portable app folder (PyInstaller onedir)
         shell: cmd
@@ -98,93 +130,127 @@ jobs:
         shell: cmd
         run: installer\build-installer.bat
 
+      # `--smoke` must start up, do its startup self-check and exit 0 on
+      # its own within the timeout; anything else is a failed release.
+      - name: Smoke-test the portable exe (--smoke must exit 0)
+        shell: pwsh
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: |
+          $p = Start-Process -FilePath dist/DarsPack/DarsPack.exe `
+            -ArgumentList '--smoke' -PassThru -NoNewWindow
+          if (-not $p.WaitForExit(60000)) {
+            Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
+            throw "DarsPack.exe --smoke did not exit within 60s"
+          }
+          if ($p.ExitCode -ne 0) { throw "DarsPack.exe --smoke exited $($p.ExitCode)" }
+          Write-Host "smoke: DarsPack.exe --smoke exited 0"
+
+      # MCP stdio round-trip: send one initialize request, require the
+      # serverInfo answer back within the timeout.
+      - name: Smoke-test the MCP server (stdio initialize round-trip)
+        shell: pwsh
+        run: |
+          $req = Join-Path $env:RUNNER_TEMP 'mcp-initialize.jsonl'
+          $out = Join-Path $env:RUNNER_TEMP 'mcp-initialize.out'
+          '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}' |
+            Set-Content -Encoding utf8 $req
+          $p = Start-Process -FilePath dist/DarsPack/DarsPackMcp.exe `
+            -RedirectStandardInput $req -RedirectStandardOutput $out `
+            -PassThru -NoNewWindow
+          if (-not $p.WaitForExit(30000)) {
+            Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
+            throw "DarsPackMcp.exe initialize did not answer within 30s"
+          }
+          if ($p.ExitCode -ne 0) { throw "DarsPackMcp.exe exited $($p.ExitCode)" }
+          $reply = Get-Content -Raw $out
+          if ($reply -notmatch '"serverInfo"') {
+            throw "DarsPackMcp.exe initialize reply missing serverInfo: $reply"
+          }
+          Write-Host "smoke: DarsPackMcp.exe initialize round-trip ok"
+
+      # Compiling the installer is not enough: run it silently into a
+      # scratch folder, require the uninstaller to be present, launch
+      # the installed exe with --smoke, then uninstall again.
+      - name: Smoke-test the installer (silent install, installed --smoke, uninstall)
+        shell: pwsh
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: |
+          $target = Join-Path $env:RUNNER_TEMP 'DarsPackSmokeInstall'
+          $setup = Start-Process -FilePath dist/DarsPack-Setup.exe `
+            -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES',"/DIR=$target" `
+            -Wait -PassThru
+          if ($setup.ExitCode -ne 0) { throw "installer exited $($setup.ExitCode)" }
+          if (-not (Test-Path "$target/DarsPack.exe")) {
+            throw "installed DarsPack.exe is missing"
+          }
+          $unins = Join-Path $target 'unins000.exe'
+          if (-not (Test-Path $unins)) {
+            throw "unins000.exe is missing from the installed folder"
+          }
+          $p = Start-Process -FilePath "$target/DarsPack.exe" `
+            -ArgumentList '--smoke' -PassThru -NoNewWindow
+          if (-not $p.WaitForExit(60000)) {
+            Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
+            throw "installed DarsPack.exe --smoke did not exit within 60s"
+          }
+          if ($p.ExitCode -ne 0) { throw "installed DarsPack.exe --smoke exited $($p.ExitCode)" }
+          $u = Start-Process -FilePath $unins `
+            -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES' -Wait -PassThru
+          if ($u.ExitCode -ne 0) { throw "uninstaller exited $($u.ExitCode)" }
+          Write-Host "smoke: installer install + installed --smoke + uninstall ok"
+
       - name: Zip the portable folder
         shell: pwsh
         run: Compress-Archive -Path dist/DarsPack -DestinationPath dist/DarsPack-windows.zip
 
-      - name: Write SHA-256 checksums
-        shell: bash
-        run: |
-          cd dist
-          sha256sum DarsPack-Setup.exe DarsPack-windows.zip > SHA256SUMS.txt
-          cat SHA256SUMS.txt
-
-      - name: Publish the GitHub Release
-        # Tag push (publish) unless a manual dry run asked to skip it.
-        if: ${{ github.ref_type == 'tag' && inputs.dry_run != true }}
-        env:
-          GH_TOKEN: ${{ github.token }}
-          NOTES_FILE: docs/releases/${{ github.ref_name }}.md
-        shell: bash
-        run: |
-          # Release notes: a curated changelog committed as
-          # docs/releases/<tag>.md (it ships in the same commit as the
-          # version bump, so the notes always match the tagged code),
-          # otherwise GitHub's generated notes as a fallback.
-          if [ -f "$NOTES_FILE" ]; then
-            echo "Using curated release notes: $NOTES_FILE"
-            NOTES=(--notes-file "$NOTES_FILE")
-          else
-            echo "No $NOTES_FILE — using GitHub's generated notes"
-            NOTES=(--generate-notes)
-          fi
-          ARGS=(--title "DarsPack ${TAG#v}")
-          if [[ "$TAG" =~ -(alpha|beta|rc)\.[0-9]+$ ]]; then
-            ARGS+=(--prerelease)
-          fi
-          # Idempotent on re-runs: create only when the release is
-          # missing; otherwise replace its assets in place (--clobber)
-          # and refresh title/notes, instead of failing with "already
-          # exists" halfway through a retry.
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            echo "Release $TAG already exists — re-uploading assets (--clobber)"
-            gh release upload "$TAG" \
-              dist/DarsPack-Setup.exe \
-              dist/DarsPack-windows.zip \
-              dist/SHA256SUMS.txt \
-              --clobber
-            EDIT_NOTES=()
-            if [ -f "$NOTES_FILE" ]; then
-              EDIT_NOTES=(--notes-file "$NOTES_FILE")
-            fi
-            gh release edit "$TAG" "${ARGS[@]}" "${EDIT_NOTES[@]}"
-          else
-            gh release create "$TAG" \
-              dist/DarsPack-Setup.exe \
-              dist/DarsPack-windows.zip \
-              dist/SHA256SUMS.txt \
-              "${ARGS[@]}" "${NOTES[@]}"
-          fi
-
       - name: Upload build artifacts (always, including dry runs)
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: DarsPack-${{ github.ref_name }}
+          name: DarsPack-windows-${{ steps.artifact.outputs.suffix }}
           path: |
             dist/DarsPack-Setup.exe
             dist/DarsPack-windows.zip
-            dist/SHA256SUMS.txt
           retention-days: 14
           if-no-files-found: error
 
-  release-linux:
-    name: build & publish (Linux)
-    needs: [release]
-    # Adds the Linux tarball to the release the Windows job created.
+  linux:
+    name: build (Linux)
     permissions:
-      contents: write
+      contents: read
     runs-on: ubuntu-latest
     timeout-minutes: 30
     env:
       TAG: ${{ github.ref_name }}
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+
+      - name: Compute a slash-safe artifact suffix
+        id: artifact
+        shell: bash
+        run: |
+          SAFE="$(printf '%s' "${{ github.ref_name }}" | tr '/' '-' | tr -c 'A-Za-z0-9._-' '-')"
+          echo "suffix=$SAFE" >> "$GITHUB_OUTPUT"
+          echo "artifact suffix: $SAFE"
 
       # The PySide6 wheel does not bundle Qt's system libraries; without
       # these, importing QtGui fails with `libEGL.so.1: cannot open shared
-      # object file`. Same list as ci.yml / docs/dependencies.md.
+      # object file`. Same list as ci.yml / docs/dependencies.md. The
+      # update is retried until the package lists actually contain
+      # libegl1 (a partial fetch can otherwise succeed silently).
       - name: Install Qt system libraries
-        run: sudo apt-get update && sudo apt-get install -y libegl1 libgl1 libxkbcommon0 libfontconfig1 libdbus-1-3
+        run: |
+          for attempt in 1 2 3; do
+            sudo apt-get update || true
+            if apt-cache policy libegl1 | grep -qE 'Candidate: [0-9]'; then
+              break
+            fi
+            sleep 10
+          done
+          sudo apt-get install -y libegl1 libgl1 libxkbcommon0 libfontconfig1 libdbus-1-3
 
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
@@ -192,71 +258,183 @@ jobs:
           cache: pip
           cache-dependency-path: requirements-dev.txt
 
+      - name: Install the test/lint environment
+        run: python -m pip install -r requirements-dev.txt
+
       # installer/build-linux.sh runs .venv-linux/bin/pyinstaller, so this
       # creates the same layout a developer has after
       # `python3 -m venv .venv-linux`.
       - name: Create the .venv-linux the build script expects
         run: python -m venv .venv-linux
 
-      - name: Install dependencies into the venv
-        run: .venv-linux/bin/python -m pip install -r requirements-dev.txt
+      - name: Install build dependencies into the venv
+        run: .venv-linux/bin/python -m pip install -r requirements-build.txt
 
       # Same gates as ci.yml before anything is published: lint and the
       # full test suite on this platform too.
       - name: Run lint (release gate, same ruleset as CI)
-        run: .venv-linux/bin/python -m ruff check .
+        run: python -m ruff check .
 
       - name: Run the test suite (release gate, Qt offscreen)
         env:
           QT_QPA_PLATFORM: offscreen
-        run: .venv-linux/bin/python -m pytest -q
+        run: python -m pytest -q
+
+      - name: Verify tag ↔ app version ↔ installer version agree
+        if: ${{ github.ref_type == 'tag' }}
+        run: python scripts/check_release_tag.py "$TAG"
 
       - name: Build the portable app folder (PyInstaller onedir)
         run: bash installer/build-linux.sh
 
-      # A GUI app does not exit on its own: timeout kills it after 20s
-      # (exit 124 = still running, i.e. it started fine). Any other exit
-      # code means it crashed during startup.
-      - name: Smoke-test the built binary (headless)
+      # `--smoke` must exit 0 on its own within the timeout.
+      - name: Smoke-test the built binary (--smoke must exit 0)
         env:
           QT_QPA_PLATFORM: offscreen
         run: |
           test -x dist/DarsPack/DarsPack
-          timeout 20 dist/DarsPack/DarsPack || test $? -eq 124
+          timeout 60 dist/DarsPack/DarsPack --smoke
+          rc=$?
+          if [ "$rc" -ne 0 ]; then
+            echo "DarsPack --smoke exited $rc"
+            exit "$rc"
+          fi
+          echo "smoke: DarsPack --smoke exited 0"
+
+      # MCP stdio round-trip: one initialize request in, serverInfo out.
+      - name: Smoke-test the MCP server (stdio initialize round-trip)
+        run: |
+          test -x dist/DarsPack/DarsPackMcp
+          printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}' \
+            | timeout 30 dist/DarsPack/DarsPackMcp > /tmp/mcp-initialize.out
+          rc=$?
+          if [ "$rc" -ne 0 ]; then
+            echo "DarsPackMcp exited $rc"
+            cat /tmp/mcp-initialize.out || true
+            exit "$rc"
+          fi
+          grep -q '"serverInfo"' /tmp/mcp-initialize.out
+          echo "smoke: DarsPackMcp initialize round-trip ok"
 
       - name: Pack the portable folder as a tarball
         run: tar -czf dist/DarsPack-linux.tar.gz -C dist DarsPack
 
-      - name: Publish the Linux asset to the GitHub Release
-        # The Windows job already created the release; this only adds the
-        # Linux tarball to it (and extends the checksums file to cover it).
-        # Tag push (publish) unless a manual dry run asked to skip it.
-        if: ${{ github.ref_type == 'tag' && inputs.dry_run != true }}
-        env:
-          GH_TOKEN: ${{ github.token }}
-        shell: bash
-        run: |
-          # Idempotent on re-runs: the Windows job normally created the
-          # release already; create it only if it is somehow missing,
-          # and replace (never duplicate) the Linux checksum line.
-          if ! gh release view "$TAG" >/dev/null 2>&1; then
-            gh release create "$TAG" --title "DarsPack ${TAG#v}" --generate-notes
-          fi
-          gh release upload "$TAG" dist/DarsPack-linux.tar.gz --clobber
-          mkdir -p /tmp/checksums
-          gh release download "$TAG" --pattern "SHA256SUMS.txt" --dir /tmp/checksums
-          grep -v 'DarsPack-linux.tar.gz' /tmp/checksums/SHA256SUMS.txt \
-            > /tmp/checksums/SHA256SUMS.filtered || true
-          mv /tmp/checksums/SHA256SUMS.filtered /tmp/checksums/SHA256SUMS.txt
-          cd dist
-          sha256sum DarsPack-linux.tar.gz >> /tmp/checksums/SHA256SUMS.txt
-          cat /tmp/checksums/SHA256SUMS.txt
-          gh release upload "$TAG" /tmp/checksums/SHA256SUMS.txt --clobber
-
       - name: Upload build artifacts (always, including dry runs)
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: DarsPack-linux-${{ github.ref_name }}
+          name: DarsPack-linux-${{ steps.artifact.outputs.suffix }}
           path: dist/DarsPack-linux.tar.gz
           retention-days: 14
           if-no-files-found: error
+
+  publish:
+    name: publish release
+    needs: [windows, linux]
+    # Serialise publishing itself: one shared group for every ref, never
+    # cancelled halfway (a half-published release is worse than a wait).
+    concurrency:
+      group: release-publish
+      cancel-in-progress: false
+    # The only job that creates the GitHub Release: scoped write here,
+    # never at workflow level. Tag pushes (publish) unless a manual dry
+    # run asked to skip it; dry runs publish nothing at all.
+    if: ${{ github.ref_type == 'tag' && inputs.dry_run != true }}
+    permissions:
+      contents: write
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      TAG: ${{ github.ref_name }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+
+      - name: Compute a slash-safe artifact suffix
+        id: artifact
+        shell: bash
+        run: |
+          SAFE="$(printf '%s' "${{ github.ref_name }}" | tr '/' '-' | tr -c 'A-Za-z0-9._-' '-')"
+          echo "suffix=$SAFE" >> "$GITHUB_OUTPUT"
+          echo "artifact suffix: $SAFE"
+
+      - name: Download the Windows artifacts
+        uses: actions/download-artifact@v4 # v4
+        with:
+          name: DarsPack-windows-${{ steps.artifact.outputs.suffix }}
+          path: release-assets/windows
+
+      - name: Download the Linux artifacts
+        uses: actions/download-artifact@v4 # v4
+        with:
+          name: DarsPack-linux-${{ steps.artifact.outputs.suffix }}
+          path: release-assets/linux
+
+      # Single publish step: assemble every asset, write one complete
+      # SHA256SUMS.txt covering all of them, then create the release
+      # once (or re-upload with --clobber when it already exists). A
+      # `gh release view` failure that is not a clear "not found" (auth,
+      # network, ...) fails loudly instead of guessing.
+      - name: Publish the GitHub Release (all assets, one step)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NOTES_FILE: docs/releases/${{ github.ref_name }}.md
+        shell: bash
+        run: |
+          mkdir -p release-assets/all
+          cp release-assets/windows/DarsPack-Setup.exe \
+             release-assets/windows/DarsPack-windows.zip \
+             release-assets/linux/DarsPack-linux.tar.gz \
+             release-assets/all/
+          cd release-assets/all
+          sha256sum DarsPack-Setup.exe DarsPack-windows.zip DarsPack-linux.tar.gz \
+            > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          ASSETS=(
+            DarsPack-Setup.exe
+            DarsPack-windows.zip
+            DarsPack-linux.tar.gz
+            SHA256SUMS.txt
+          )
+          # Release notes: a curated changelog committed as
+          # docs/releases/<tag>.md (it ships in the same commit as the
+          # version bump, so the notes always match the tagged code),
+          # otherwise GitHub's generated notes as a fallback. The path
+          # is workspace-absolute: this step has already cd'ed away.
+          NOTES_PATH="$GITHUB_WORKSPACE/$NOTES_FILE"
+          if [ -f "$NOTES_PATH" ]; then
+            echo "Using curated release notes: $NOTES_PATH"
+            NOTES=(--notes-file "$NOTES_PATH")
+          else
+            echo "No $NOTES_PATH — using GitHub's generated notes"
+            NOTES=(--generate-notes)
+          fi
+          ARGS=(--title "DarsPack ${TAG#v}")
+          if [[ "$TAG" =~ -(alpha|beta|rc)\.[0-9]+$ ]]; then
+            ARGS+=(--prerelease)
+          fi
+          # Idempotent on re-runs: create only when the release is
+          # clearly missing; otherwise replace its assets in place
+          # (--clobber) and refresh title/notes, instead of failing
+          # with "already exists" halfway through a retry. Any other
+          # view failure (auth/network/ambiguous) fails the job.
+          set +e
+          VIEW_OUT="$(gh release view "$TAG" 2>&1)"
+          VIEW_RC=$?
+          set -e
+          if [ "$VIEW_RC" -eq 0 ]; then
+            echo "Release $TAG already exists — re-uploading assets (--clobber)"
+            gh release upload "$TAG" "${ASSETS[@]}" --clobber
+            EDIT_NOTES=()
+            if [ -f "$NOTES_PATH" ]; then
+              EDIT_NOTES=(--notes-file "$NOTES_PATH")
+            fi
+            gh release edit "$TAG" "${ARGS[@]}" "${EDIT_NOTES[@]}"
+          elif printf '%s' "$VIEW_OUT" | grep -qiE 'release not found|HTTP 404|not found'; then
+            echo "Release $TAG not found — creating it with all assets"
+            gh release create "$TAG" "${ASSETS[@]}" "${ARGS[@]}" "${NOTES[@]}"
+          else
+            echo "::error::gh release view failed (exit $VIEW_RC): $VIEW_OUT"
+            echo "Refusing to create a release on an ambiguous error — fix the cause and re-run."
+            exit 1
+          fi

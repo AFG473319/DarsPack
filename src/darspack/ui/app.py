@@ -495,6 +495,22 @@ def _set_window_class_icon(hwnd: int) -> None:
         pass
 
 
+def _smoke_requested(argv=None) -> bool:
+    """True when the process was launched with ``--smoke``."""
+    return "--smoke" in (sys.argv if argv is None else argv)
+
+
+def _smoke_run(window, app) -> int:
+    """Startup self-check for CI: show the main window, let one event
+    pass run, close again and report success — never the blocking
+    event loop (a startup deadlock or modal error therefore times
+    out the job instead of passing as 'still running')."""
+    window.show()
+    app.processEvents()
+    window.close()
+    return 0
+
+
 def run() -> None:
     # The QApplication and the crash hook exist BEFORE settings are read:
     # load_settings touches the filesystem (settings.json, mkdir), and an
@@ -564,5 +580,8 @@ def run() -> None:
     # no shortcut registration to take one from.
     window.setWindowIcon(app.windowIcon())
     _set_window_class_icon(int(window.winId()))
+    if _smoke_requested():
+        print("DarsPack ready", flush=True)
+        sys.exit(_smoke_run(window, app))
     window.show()
     sys.exit(app.exec())

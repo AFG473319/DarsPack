@@ -782,3 +782,103 @@ def test_window_frame_styler_is_installed_once(qapp):
     finally:
         theme.apply_theme(qapp, "dark")
 
+
+# --- direction-aware stylesheet ----------------------------------------------
+
+
+def _qss_block(qss, selector):
+    import re
+    match = re.search(re.escape(selector) + r"\s*\{([^}]*)\}", qss)
+    assert match is not None, selector
+    return match.group(1)
+
+
+def test_qss_direction_explicit_both_ways():
+    """The same selectors flip sides with the layout direction: in LTR
+    the nav item text aligns left and the rail's inner border is its
+    right edge; RTL keeps the historical right/left pairing."""
+    from PySide6.QtCore import Qt
+
+    rtl = theme.build_qss(direction=Qt.LayoutDirection.RightToLeft)
+    ltr = theme.build_qss(direction=Qt.LayoutDirection.LeftToRight)
+
+    rail_rtl = _qss_block(rtl, "QWidget#NavRail")
+    rail_ltr = _qss_block(ltr, "QWidget#NavRail")
+    assert "border-left:" in rail_rtl and "border-right:" not in rail_rtl
+    assert "border-right:" in rail_ltr and "border-left:" not in rail_ltr
+
+    nav_rtl = _qss_block(rtl, "QToolButton#NavItem")
+    nav_ltr = _qss_block(ltr, "QToolButton#NavItem")
+    assert "text-align: right" in nav_rtl
+    assert "text-align: left" in nav_ltr
+    assert "text-align: right" not in nav_ltr
+
+    bar_rtl = _qss_block(rtl, "QFrame#InfoBar")
+    bar_ltr = _qss_block(ltr, "QFrame#InfoBar")
+    assert "border-right:" in bar_rtl
+    assert "border-left:" in bar_ltr
+
+
+def test_qss_reads_application_layout_direction(qapp):
+    """With no explicit direction, build_qss follows the application's
+    layout direction, so apply_theme renders on the correct side."""
+    from PySide6.QtCore import Qt
+
+    original = qapp.layoutDirection()
+    try:
+        qapp.setLayoutDirection(Qt.LayoutDirection.LeftToRight)
+        ltr_block = _qss_block(theme.build_qss(), "QToolButton#NavItem")
+        assert "text-align: left" in ltr_block
+        qapp.setLayoutDirection(Qt.LayoutDirection.RightToLeft)
+        rtl_block = _qss_block(theme.build_qss(), "QToolButton#NavItem")
+        assert "text-align: right" in rtl_block
+    finally:
+        qapp.setLayoutDirection(original)
+
+
+# --- reduced motion: cached OS query, token-guarded fades --------------------
+
+
+def test_reduced_motion_os_query_is_cached(monkeypatch):
+    """Repeated checks must not re-ask the OS each time; an explicit
+    refresh forces a fresh read."""
+    from darspack.ui import motion
+
+    monkeypatch.delenv("DARSPACK_NO_MOTION", raising=False)
+    calls = []
+
+    def query():
+        calls.append(1)
+        return True
+
+    monkeypatch.setattr(motion, "_win32_reduced_motion", query)
+    motion.refresh_reduced_motion()
+    assert motion.reduced_motion() is True
+    assert motion.reduced_motion() is True
+    assert motion.reduced_motion() is True
+    assert len(calls) == 1
+    motion.refresh_reduced_motion()
+    assert motion.reduced_motion() is True
+    assert len(calls) == 2
+
+
+def test_animate_stale_timer_cannot_complete_a_newer_fade(qapp, monkeypatch):
+    """Starting a second fade on the same widget+property supersedes
+    the first: its fallback timer must not run the old callback."""
+    from PySide6.QtTest import QTest
+    from PySide6.QtWidgets import QWidget
+
+    from darspack.ui import motion
+
+    monkeypatch.setattr(motion, "animations_enabled", lambda: True)
+    widget = QWidget()
+    widget.show()
+    calls = []
+    motion.animate(widget, b"windowOpacity", 0.0, 0.5, 60,
+                   on_finished=lambda: calls.append("first"))
+    motion.animate(widget, b"windowOpacity", 0.0, 1.0, 60,
+                   on_finished=lambda: calls.append("second"))
+    QTest.qWait(300)
+    assert calls == ["second"]
+    widget.close()
+

@@ -121,8 +121,9 @@ def test_import_worker_reports_progress(tmp_path, qapp):
     thread.wait(5000)
     progress = [tuple(progress_spy.at(i))
                 for i in range(progress_spy.count())]
-    # iter_files sorts, so one.pdf is imported first
-    assert progress[:2] == [(1, 2, "one.pdf"), (2, 2, "two.pdf")]
+    # The walk is lazy (no whole-tree listing up front), so the total
+    # is reported as 0 (indeterminate); files still arrive in order.
+    assert progress[:2] == [(1, 0, "one.pdf"), (2, 0, "two.pdf")]
 
 
 def test_catastrophic_failure_still_reports_and_logs(tmp_path, monkeypatch, qapp):
@@ -156,9 +157,11 @@ def test_catastrophic_failure_still_reports_and_logs(tmp_path, monkeypatch, qapp
     assert "RuntimeError" in log
 
 
-def test_import_worker_cancel_stops_between_files(tmp_path, monkeypatch, qapp):
-    """M21: cancel() stops the worker after the current file; done still
-    fires (the window relies on that to close cleanly mid-import)."""
+def test_import_worker_cancel_stops_the_batch(tmp_path, monkeypatch, qapp):
+    """Cancel stops the batch promptly — including a file still in
+    flight, whose cancel reaches the importer before its copy — and
+    `done` still fires (the window relies on that to close cleanly
+    mid-import)."""
     import darspack.ui.workers as workers_mod
 
     from darspack.ui.workers import ImportWorker
@@ -192,4 +195,338 @@ def test_import_worker_cancel_stops_between_files(tmp_path, monkeypatch, qapp):
     thread.wait(5000)
     imported, duplicates, errors, messages, new_ids = done_spy.at(0)
     assert imported < 5, "cancel did not stop the import"
-    assert imported >= 1, "the file in flight should still finish"
+    # The file in flight was interrupted before its copy finished, so
+    # it is not counted as imported; nothing may be tallied beyond it.
+    assert imported + duplicates + errors <= 1
+
+
+# --- package import through the core path ------------------------------------
+
+
+def _handmade_package(zip_path, entries_members):
+    """Write a minimal درس‌پک ZIP from (entry dict, member bytes) pairs."""
+    import hashlib
+    import json
+    import zipfile
+
+    manifest = {"format": "darspack-package", "version": 1,
+                "created": "2026-01-01T00:00:00", "files": []}
+    with zipfile.ZipFile(zip_path, "w") as zf:
+        for entry, data in entries_members:
+            full = dict(entry)
+            full.setdefault("sha256", hashlib.sha256(data).hexdigest())
+            full.setdefault("size", len(data))
+            manifest["files"].append(full)
+            zf.writestr(full["path"], data)
+        zf.writestr("manifest.json",
+                    json.dumps(manifest, ensure_ascii=False).encode("utf-8"))
+        zf.writestr("index.html", "<html></html>")
+    return zip_path
+
+
+def _run_import_worker(worker, timeout=30):
+    captured_prefills = {}
+    worker.done.connect(
+        lambda *_a: captured_prefills.update(
+            getattr(worker, "result_prefills", {}) or {}))
+    received = _run_worker(worker, timeout)
+    return received[0], captured_prefills
+
+
+def test_package_import_refuses_bytes_changed_after_verify(tmp_path, qapp):
+    """Verify a package, swap different bytes in at the same path, then
+    import via the worker: the core re-verifies, so nothing from the
+    changed archive reaches the library under the old verdict."""
+    import zipfile
+
+    from darspack.core.manifest import verify_package
+    from darspack.ui.workers import ImportWorker
+
+    pkg = _handmade_package(tmp_path / "pkg.zip", [
+        ({"name": "درس.pdf", "path": "files/001 - درس.pdf",
+          "subject": "ریاضی", "kind": "جزوه"}, b"original bytes"),
+    ])
+    assert verify_package(str(pkg)).ok is True
+
+    # Same member name and length, different bytes (bad SHA-256).
+    swapped = tmp_path / "swapped.zip"
+    with zipfile.ZipFile(pkg) as src, zipfile.ZipFile(swapped, "w") as dst:
+        for item in src.infolist():
+            data = src.read(item.filename)
+            if item.filename.startswith("files/"):
+                data = b"X" + data[1:]
+            dst.writestr(item, data)
+    swapped.replace(pkg)
+
+    worker = ImportWorker(str(tmp_path / "lib"), [],
+                          package_path=str(pkg))
+    (imported, duplicates, errors, messages, new_ids), _pre = \
+        _run_import_worker(worker)
+    assert (imported, duplicates) == (0, 0)
+    assert errors >= 1 and messages
+    with Library(tmp_path / "lib") as lib:
+        count = lib.conn.execute("SELECT COUNT(*) FROM files").fetchone()[0]
+    assert count == 0
+
+
+def test_package_import_refuses_extra_member_after_verify(tmp_path, qapp):
+    """An archive that gains a member after verification is refused
+    whole — the extra bytes are never quietly imported or ignored."""
+    import zipfile
+
+    from darspack.core.manifest import verify_package
+    from darspack.ui.workers import ImportWorker
+
+    pkg = _handmade_package(tmp_path / "pkg.zip", [
+        ({"name": "درس.pdf", "path": "files/001 - درس.pdf",
+          "kind": "جزوه"}, b"original bytes"),
+    ])
+    assert verify_package(str(pkg)).ok is True
+
+    widened = tmp_path / "widened.zip"
+    with zipfile.ZipFile(pkg) as src, zipfile.ZipFile(widened, "w") as dst:
+        for item in src.infolist():
+            dst.writestr(item, src.read(item.filename))
+        dst.writestr("files/002 - extra.pdf", b"smuggled bytes")
+    widened.replace(pkg)
+
+    worker = ImportWorker(str(tmp_path / "lib"), [],
+                          package_path=str(pkg))
+    (imported, duplicates, errors, messages, new_ids), _pre = \
+        _run_import_worker(worker)
+    assert (imported, duplicates) == (0, 0)
+    assert errors >= 1 and messages
+    with Library(tmp_path / "lib") as lib:
+        count = lib.conn.execute("SELECT COUNT(*) FROM files").fetchone()[0]
+    assert count == 0
+
+
+def test_package_import_nested_member_metadata_reaches_importer(
+        tmp_path, qapp):
+    """A nested member (files/sub/…) imports under its manifest display
+    name with kind/chapter applied and subject/tags as pre-fill only."""
+    from darspack.core.manifest import verify_package
+    from darspack.ui.workers import ImportWorker
+
+    pkg = _handmade_package(tmp_path / "pkg.zip", [
+        ({"name": "جزوه‌ی تو در تو.pdf",
+          "path": "files/sub/001 - جزوه‌ی تو در تو.pdf",
+          "subject": "ریاضی", "tags": ["میان‌ترم"],
+          "kind": "جزوه", "chapter": 3, "lesson": 2,
+          "school_year": "1405-1404"}, b"nested lesson bytes"),
+    ])
+    assert verify_package(str(pkg)).ok is True
+
+    worker = ImportWorker(str(tmp_path / "lib"), [],
+                          package_path=str(pkg))
+    (imported, duplicates, errors, messages, new_ids), prefills = \
+        _run_import_worker(worker)
+    assert (imported, duplicates, errors) == (1, 0, 0), messages
+    assert len(new_ids) == 1
+    prefill = prefills.get(new_ids[0]) or {}
+    assert prefill.get("subject") == "ریاضی"
+    assert prefill.get("tags") == ["میان‌ترم"]
+    with Library(tmp_path / "lib") as lib:
+        row = lib.conn.execute(
+            "SELECT original_name, subject_id, kind, chapter, lesson "
+            "FROM files").fetchone()
+    assert row["original_name"] == "جزوه‌ی تو در تو.pdf"
+    assert row["subject_id"] is None      # pre-fill only, never stored
+    assert row["kind"] == "جزوه" and row["chapter"] == 3 and row["lesson"] == 2
+
+
+# --- search failures ----------------------------------------------------------
+
+
+def test_search_worker_failure_emits_failed_without_rows(
+        tmp_path, monkeypatch, qapp):
+    """A raising query surfaces `failed` with a user-facing message and
+    emits no rows result an empty table could be mistaken for."""
+    import darspack.ui.workers as workers_mod
+
+    from darspack.i18n import tr
+    from darspack.ui.workers import SearchWorker
+
+    def boom(root):
+        raise RuntimeError("catalog gone")
+    monkeypatch.setattr(workers_mod.Library, "for_background",
+                        staticmethod(boom))
+    worker = SearchWorker(str(tmp_path / "lib"), 3, query="x")
+    failed, done = [], []
+    worker.failed.connect(failed.append)
+    worker.done.connect(lambda *a: done.append(a))
+    worker.run()
+    assert done == []
+    assert failed == [tr("err_search_failed")]
+
+
+# --- import start honesty -----------------------------------------------------
+
+
+def test_run_import_worker_reports_whether_it_started(tmp_path, qapp):
+    from darspack.ui.workers import ImportWorker, run_import_worker
+
+    assert run_import_worker(None) is False
+
+    folder = tmp_path / "from"
+    folder.mkdir()
+    (folder / "one.pdf").write_bytes(b"1")
+    worker = ImportWorker(str(tmp_path / "lib"), [folder])
+    payloads = []
+    worker.done.connect(lambda *a: payloads.append(a))
+    assert run_import_worker(worker) is True
+    _wait_signal(worker.done)
+    assert payloads and payloads[0][0] == 1
+
+
+# --- per-file error localisation ----------------------------------------------
+
+
+def test_import_worker_error_text_localised_in_english(
+        tmp_path, monkeypatch, qapp):
+    """English mode never shows a Persian core message: the result's
+    English message wins when present, otherwise a generic localized
+    line naming the file."""
+    import darspack.ui.workers as workers_mod
+
+    from darspack import i18n
+    from darspack.i18n import tr
+    from darspack.ui.workers import ImportWorker
+
+    folder = tmp_path / "from"
+    folder.mkdir()
+    (folder / "bad.pdf").write_bytes(b"x")
+
+    class _Result:
+        status = "error"
+        message_fa = "خطای فارسی"
+        file_id = None
+        prefill = None
+
+    monkeypatch.setattr(workers_mod, "import_file",
+                        lambda lib, path, **kw: _Result())
+    previous = i18n.language()
+    try:
+        i18n.set_language("en")
+        generic = tr("err_import_file").format(name="bad.pdf")
+        worker = ImportWorker(str(tmp_path / "lib"), [folder])
+        got = []
+        worker.done.connect(lambda *a: got.append(a))
+        worker.run()
+        messages = got[0][3]
+        assert messages == [generic], messages
+        assert not any("؀" <= ch <= "ۿ" for ch in messages[0])
+
+        class _ResultEn(_Result):
+            message_en = "could not read the file"
+
+        monkeypatch.setattr(workers_mod, "import_file",
+                            lambda lib, path, **kw: _ResultEn())
+        worker2 = ImportWorker(str(tmp_path / "lib2"), [folder])
+        got2 = []
+        worker2.done.connect(lambda *a: got2.append(a))
+        worker2.run()
+        assert got2[0][3] == ["could not read the file"]
+    finally:
+        i18n.set_language(previous)
+
+
+# --- feedback poster redirects ------------------------------------------------
+
+
+def test_feedback_redirect_policy_same_host_only():
+    from darspack.ui.workers import _feedback_redirect_allowed as allowed
+
+    assert allowed("https://api.example/fb", "https://api.example/next")
+    assert not allowed("https://api.example/fb", "https://other.example/x")
+    assert not allowed("https://api.example/fb", "http://api.example/x")
+    assert not allowed("https://api.example:8443/fb",
+                       "https://api.example/fb")
+    assert allowed("http://127.0.0.1:8000/fb", "http://127.0.0.1:8000/next")
+    assert allowed("http://127.0.0.1:8000/fb", "https://127.0.0.1:8000/next")
+    assert not allowed("http://127.0.0.1:8000/fb", "http://127.0.0.1:9000/x")
+    assert not allowed("http://example.com/fb", "http://example.com/next")
+    assert not allowed("https://api.example/fb", "ftp://api.example/x")
+
+
+def _feedback_server(routes):
+    """A throwaway HTTP server; routes maps path → (hits list, reply fn)."""
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            entry = routes.get(self.path)
+            if entry is None:
+                self.send_response(404)
+                self.end_headers()
+                return
+            hits, reply = entry
+            hits.append(self.path)
+            reply(self)
+
+        def log_message(self, *args):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    return server
+
+
+def test_feedback_poster_refuses_cross_host_redirect(tmp_path, qapp):
+    from darspack.ui.workers import FeedbackPoster
+
+    evil_hits = []
+    evil = _feedback_server({
+        "/evil": (evil_hits, lambda h: (h.send_response(200),
+                                        h.end_headers()))})
+
+    def redirect_to_evil(handler):
+        handler.send_response(302)
+        handler.send_header(
+            "Location", f"http://127.0.0.1:{evil.server_address[1]}/evil")
+        handler.end_headers()
+
+    front_hits = []
+    front = _feedback_server({"/fb": (front_hits, redirect_to_evil)})
+    try:
+        poster = FeedbackPoster(
+            f"http://127.0.0.1:{front.server_address[1]}/fb", {"x": 1})
+        got = []
+        poster.done.connect(got.append)
+        poster.run()
+        assert got == [False]          # refused → treated as not sent
+        assert front_hits == ["/fb"]
+        assert evil_hits == []         # the other host was never contacted
+    finally:
+        front.shutdown()
+        evil.shutdown()
+
+
+def test_feedback_poster_follows_same_host_redirect(tmp_path, qapp):
+    from darspack.ui.workers import FeedbackPoster
+
+    hits = []
+
+    def redirect_same(handler):
+        handler.send_response(302)
+        handler.send_header("Location", "/ok")
+        handler.end_headers()
+
+    def ok(handler):
+        handler.send_response(200)
+        handler.end_headers()
+
+    server = _feedback_server({"/fb": (hits, redirect_same),
+                               "/ok": (hits, ok)})
+    try:
+        poster = FeedbackPoster(
+            f"http://127.0.0.1:{server.server_address[1]}/fb", {"x": 1})
+        got = []
+        poster.done.connect(got.append)
+        poster.run()
+        assert got == [True]
+        assert hits == ["/fb", "/ok"]
+    finally:
+        server.shutdown()

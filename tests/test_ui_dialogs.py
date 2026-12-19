@@ -31,9 +31,12 @@ def test_metadata_dialog_opens_with_suggestion(lib_with_file, qapp):
     dlg = MetadataDialog(None, lib, file_id)          # used to crash here
     # The importer no longer auto-applies the SUBJECT (the user classifies
     # in the ClassifyDialog); it shows the stored one — empty here.
+    # Filename guesses (chapter/kind) are not stored either, so this
+    # edit dialog starts blank for them; only a confirmed classify
+    # save writes values.
     assert dlg.subject.currentText() == ""
-    assert dlg.chapter.value() == 3                   # chapter hint kept
-    assert dlg.kind.currentText() == "نمونه‌سوال"     # kind hint kept
+    assert dlg.chapter.value() == 0
+    assert dlg.kind.currentText() == ""
 
 
 def test_metadata_dialog_save_updates_catalog(lib_with_file, qapp):
@@ -153,13 +156,18 @@ def test_metadata_dialog_saves_year_and_lesson_without_a_teacher_field(
     assert dlg2.lesson.value() == 7
 
 
-def test_save_feedback_writes_jsonl(lib_with_file, qapp):
+def test_save_feedback_writes_jsonl(lib_with_file, qapp, monkeypatch):
     """The feedback form's save path: one JSON line per entry (the full
-    payload from build_feedback_payload — same shape as the POST)."""
+    payload from build_feedback_payload — same shape as the POST), in
+    the per-user app-data folder, never in the library root."""
     import json
 
+    from darspack import feedback_config
     from darspack.ui.dialogs import build_feedback_payload, save_feedback
     lib, _, tmp_path = lib_with_file
+    storage = tmp_path / "app-data" / "feedback"
+    monkeypatch.setattr(feedback_config, "feedback_storage_dir",
+                        lambda: storage)
 
     class Parent:                       # minimal stand-in for MainWindow
         pass
@@ -168,10 +176,103 @@ def test_save_feedback_writes_jsonl(lib_with_file, qapp):
                                      "سؤال: می‌شود فصل را حذف کرد؟", "")
     save_feedback(Parent(), payload)
 
-    lines = (tmp_path / "lib" / "feedback.jsonl").read_text(
+    lines = (storage / "feedback.jsonl").read_text(
         encoding="utf-8").strip().splitlines()
     assert len(lines) == 1
     assert json.loads(lines[0])["message"].startswith("سؤال")
+    assert not (tmp_path / "lib" / "feedback.jsonl").exists()
+
+
+def test_feedback_files_migrate_from_library_root(lib_with_file, qapp,
+                                                  monkeypatch):
+    """Queue, draft and mirror left in an old library root move to the
+    app-data folder on first use, and a local-only entry is never
+    offered for sending later."""
+    import json
+
+    from darspack import feedback_config
+    from darspack.ui.dialogs import load_pending, queue_pending
+    lib, _, tmp_path = lib_with_file
+    storage = tmp_path / "app-data" / "feedback"
+    monkeypatch.setattr(feedback_config, "feedback_storage_dir",
+                        lambda: storage)
+    lib_root = tmp_path / "lib"
+    payload = {"message": "queued", "contact": ""}
+    (lib_root / "feedback_pending.json").write_text(
+        json.dumps([{"payload": payload, "mirrored": False}]),
+        encoding="utf-8")
+    (lib_root / "feedback_draft.json").write_text(
+        json.dumps({"message": "draft"}), encoding="utf-8")
+    (lib_root / "feedback.jsonl").write_text(
+        json.dumps(payload) + "\n", encoding="utf-8")
+
+    class Parent:
+        pass
+    Parent.lib = lib
+
+    pending = load_pending(Parent())
+    assert [e["payload"] for e in pending] == [payload]
+    assert (storage / "feedback_draft.json").is_file()
+    assert (storage / "feedback.jsonl").is_file()
+    assert not (lib_root / "feedback_pending.json").exists()
+
+    assert queue_pending(Parent(), {"message": "local", "contact": ""},
+                         never_send=True)
+    assert [e["payload"] for e in load_pending(Parent())] == [payload]
+
+
+def test_bulk_edit_diacritic_only_subject_changes_nothing(lib_with_file,
+                                                          qapp,
+                                                          monkeypatch):
+    """A subject name with no searchable text must never blank the
+    subject of every selected file."""
+    from darspack.core import db
+    from darspack.ui import dialogs
+
+    lib, file_id, _ = lib_with_file
+    with lib.conn:
+        sid = db.get_or_create(lib.conn, "subjects", "ریاضی")
+        lib.conn.execute("UPDATE files SET subject_id=? WHERE id=?",
+                         (sid, file_id))
+    dlg = dialogs.BulkEditDialog(None, lib, [file_id])
+    dlg.subject.setEditText("ًٌ")          # diacritics only
+    warnings = []
+    monkeypatch.setattr(dialogs.QMessageBox, "warning",
+                        lambda *a, **k: warnings.append(a))
+    dlg._apply()
+    row = lib.conn.execute("SELECT subject_id FROM files WHERE id=?",
+                           (file_id,)).fetchone()
+    assert row["subject_id"] == sid
+    assert warnings
+
+
+def test_metadata_save_refuses_concurrent_tag_edit(lib_with_file, qapp,
+                                                   monkeypatch):
+    """Tags ride in the same drift guard as the other fields: a tag
+    edit landing after the dialog opened is never overwritten."""
+    from darspack.core import db
+    from darspack.ui import dialogs
+
+    lib, file_id, _ = lib_with_file
+    dlg = dialogs.MetadataDialog(None, lib, file_id)
+    dlg.note.setText("edited note")
+    with lib.conn:
+        tid = db.get_or_create(lib.conn, "tags", "concurrent")
+        lib.conn.execute(
+            "INSERT OR IGNORE INTO file_tags(file_id, tag_id) "
+            "VALUES (?,?)", (file_id, tid))
+    warnings = []
+    monkeypatch.setattr(dialogs.QMessageBox, "warning",
+                        lambda *a, **k: warnings.append(a))
+    dlg._save()
+    row = lib.conn.execute("SELECT note FROM files WHERE id=?",
+                           (file_id,)).fetchone()
+    assert (row["note"] or "") != "edited note"
+    tags = [t["name"] for t in lib.conn.execute(
+        """SELECT t.name FROM tags t JOIN file_tags ft
+           ON ft.tag_id=t.id WHERE ft.file_id=?""", (file_id,))]
+    assert tags == ["concurrent"]
+    assert warnings
 
 
 def test_every_dialog_constructs_offscreen(tmp_path, qapp):
@@ -307,6 +408,7 @@ def test_settings_dialog_writes_json(tmp_path, qapp):
                      "follow_system": False,
                      "detect_from_content": False,
                      "library": str(tmp_path),
+                     "feedback_enabled": False,
                      "feedback_endpoint": "https://example.test/fb",
                      "feedback_form_url": ""}
 

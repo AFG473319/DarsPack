@@ -10,15 +10,13 @@ from __future__ import annotations
 
 import json
 import re
-import shutil
 import sqlite3
-import tempfile
 from datetime import datetime
 from pathlib import Path
 
 from PySide6.QtCore import (
-    QAbstractAnimation, QEasingCurve, QLocale, Property, QPropertyAnimation,
-    QRectF, QSize, QStandardPaths, Qt, QTimer, QUrl,
+    QAbstractAnimation, QEvent, QEasingCurve, QLocale, QObject, Property,
+    QPropertyAnimation, QRectF, QSize, QStandardPaths, Qt, QTimer, QUrl,
 )
 from PySide6.QtGui import (
     QBrush, QColor, QDesktopServices, QFont, QKeySequence, QPainter, QPen,
@@ -42,14 +40,14 @@ from ..core.stats import library_stats as library_stats   # re-exported for call
 from ..core.suggest import learn_hint, load_hints, suggest
 from ..i18n import STRINGS, num, tr
 from .workers import (
-    LINGERING_THREADS, FeedbackPoster, PackageExtractWorker, PackageWorker,
+    LINGERING_THREADS, FeedbackPoster, PackageWorker,
     start_worker,
 )
 from .smooth_scroll import enable_smooth_scroll
 from .delegates import FileNameDelegate, FileNameLabel, KeycapDelegate, KindBadgeDelegate
 from .user_errors import (
-    atomic_write_text, cap_size_to_screen, check_package_space,
-    ensure_zip_suffix, not_enough_space_text, user_error_text,
+    atomic_write_text, cap_size_to_screen,
+    ensure_zip_suffix,
 )
 from . import icons, theme, motion
 
@@ -95,6 +93,21 @@ def fit_dialog_to_screen(dialog) -> None:
         dialog.resize(w, h)
 
 
+class _FitOnShowFilter(QObject):
+    """Recompute the screen fit every time the dialog is shown, so a
+    dialog built on one display (or before any display was known) still
+    caps itself correctly on the screen it actually opens on."""
+
+    def __init__(self, dialog):
+        super().__init__(dialog)
+        self._dialog = dialog
+
+    def eventFilter(self, _obj, event) -> bool:
+        if event.type() == QEvent.Show:
+            fit_dialog_to_screen(self._dialog)
+        return False
+
+
 def polish_dialog(dialog, min_width: int | None = None) -> None:
     """One rhythm for every dialog: breathing room, spacing, min width."""
     layout = dialog.layout()
@@ -104,6 +117,9 @@ def polish_dialog(dialog, min_width: int | None = None) -> None:
     if min_width:
         dialog.setMinimumWidth(min_width)
     fit_dialog_to_screen(dialog)
+    if getattr(dialog, "_fit_on_show_filter", None) is None:
+        dialog._fit_on_show_filter = _FitOnShowFilter(dialog)
+        dialog.installEventFilter(dialog._fit_on_show_filter)
     # The native title bar is painted by Windows, not by the stylesheet:
     # without this a dialog keeps the OS frame and shows a black title bar
     # in the light theme (the main window already did this for itself).
@@ -243,22 +259,26 @@ def make_subject_combo(names, *, blank: bool = False) -> QComboBox:
 
 
 def make_year_combo(current: str | None) -> QComboBox:
-    """Editable school-year combo (A3): the row's year (or the current
-    school year) plus the years around it — anything else can be typed,
-    the column is free text («1405-1406»)."""
+    """Editable school-year combo (A3): the row's year plus the years
+    around it — anything else can be typed, the column is free text
+    («1405-1406»). With no stored year the combo starts blank (neighbour
+    years are still listed), so saving an untouched row never stamps the
+    current school year onto a file that had none."""
     from ..core.schoolyear import current_school_year
-    chosen = latin_digits(current) if current else current_school_year()
+    chosen = latin_digits(current) if current and str(current).strip() else None
     try:
-        base = int(chosen[:4])
+        base = int(chosen[:4]) if chosen else int(current_school_year()[:4])
     except ValueError:
         base = int(current_school_year()[:4])
+        chosen = chosen or current_school_year()
+    middle = chosen if chosen else current_school_year()
     combo = QComboBox()
     combo.setEditable(True)
-    # Persian digits for display; every read goes through latin_digits
-    # (the column itself stores «1405-1406»), so the catalog stays Latin.
-    for y in (f"{base - 1}-{base}", chosen, f"{base + 1}-{base + 2}"):
-        combo.addItem(persian_digits(y))
-    combo.setCurrentText(persian_digits(chosen))
+    # Digits follow the active language; every read goes through
+    # latin_digits (the column itself stores «1405-1406» in Latin).
+    for y in (f"{base - 1}-{base}", middle, f"{base + 1}-{base + 2}"):
+        combo.addItem(num(y))
+    combo.setCurrentText(num(chosen) if chosen else "")
     return combo
 
 
@@ -325,10 +345,16 @@ def save_feedback(parent, payload: dict) -> None:
 
     `payload` is the full dict from build_feedback_payload — the same
     shape the online endpoint receives, so the local file is a complete
-    mirror of what was (or could not be) sent. Raises OSError on a
-    failing disk; the caller (the dialog) decides how to tell the user.
+    mirror of what was (or could not be) sent. The mirror lives in the
+    per-user app-data folder, never in the library root. Raises OSError
+    on a failing disk; the caller (the dialog) decides how to tell the
+    user.
     """
-    target = Path(parent.lib.root) / "feedback.jsonl"
+    root = _feedback_dir(parent)
+    if root is None:
+        raise OSError("no feedback storage folder")
+    root.mkdir(parents=True, exist_ok=True)
+    target = root / "feedback.jsonl"
     with open(target, "a", encoding="utf-8") as f:
         f.write(json.dumps(payload, ensure_ascii=False) + "\n")
 
@@ -347,21 +373,40 @@ def _lib_root(parent):
 
 
 def _feedback_dir(parent):
-    """Folder for the feedback queue/draft files.
+    """Folder for the feedback queue/draft/mirror files.
 
-    Integrated builds keep them in the per-user app-data folder
-    (``feedback_config.feedback_storage_dir``), outside the library,
-    so a shared/exported library never carries plaintext feedback.
-    Until that helper exists here, the library root is the fallback.
+    They live in the per-user app-data folder
+    (``feedback_config.feedback_storage_dir``), outside the library, so
+    a shared/exported library never carries plaintext feedback. On
+    first use, files an older build left in the library root are
+    migrated here once (marker-guarded, see
+    ``feedback_config.migrate_feedback_storage``); the library root is
+    only the fallback when the app-data folder cannot be used.
     """
     try:
-        from ..feedback_config import feedback_storage_dir
+        from ..feedback_config import (feedback_storage_dir,
+                                       migrate_feedback_storage)
     except ImportError:
         return _lib_root(parent)
     try:
-        return Path(feedback_storage_dir())
+        dest = Path(feedback_storage_dir())
+        lib_root = _lib_root(parent)
+        if lib_root is not None and dest.resolve() != lib_root.resolve():
+            migrate_feedback_storage(lib_root)
+        return dest
     except Exception:
         return _lib_root(parent)
+
+
+# Payloads currently being posted, process-wide: closing and reopening
+# the feedback dialog while a send is in flight must never start a
+# second POST of the same payload.
+_IN_FLIGHT_FEEDBACK: set = set()
+
+
+def _feedback_payload_signature(payload: dict) -> str:
+    return json.dumps(payload, ensure_ascii=False, sort_keys=True,
+                      default=str)
 
 
 def _fallback_endpoint_ok(url) -> bool:
@@ -408,9 +453,13 @@ def load_pending(parent) -> list:
         return []
     # A partially-written or hand-edited queue can hold non-dict
     # elements; callers index ["payload"] on them and would crash on
-    # dialog open. Keep only well-shaped entries.
+    # dialog open. Keep only well-shaped entries. Entries marked
+    # never-send (local-only submissions) are never offered for
+    # sending, even if sending is enabled later.
     return [e for e in data
-            if isinstance(e, dict) and isinstance(e.get("payload"), dict)]
+            if isinstance(e, dict) and isinstance(e.get("payload"), dict)
+            and not e.get("never_send") and not e.get("local_only")
+            and not e["payload"].get("never_send")]
 
 
 def save_pending(parent, entries: list) -> bool:
@@ -425,12 +474,17 @@ def save_pending(parent, entries: list) -> bool:
         return False
 
 
-def queue_pending(parent, payload: dict, mirrored: bool = True) -> bool:
+def queue_pending(parent, payload: dict, mirrored: bool = True,
+                  never_send: bool = False) -> bool:
     """Append one submitted entry to the unsent queue. `mirrored`
     records whether the feedback.jsonl append actually worked, so a
-    later successful send can re-do that mirror."""
+    later successful send can re-do that mirror. `never_send` marks a
+    local-only entry that must never be offered for sending."""
     entries = load_pending(parent)
-    entries.append({"payload": payload, "mirrored": bool(mirrored)})
+    entry = {"payload": payload, "mirrored": bool(mirrored)}
+    if never_send:
+        entry["never_send"] = True
+    entries.append(entry)
     return save_pending(parent, entries)
 
 
@@ -541,6 +595,7 @@ class FeedbackDialog(QDialog):
         self._chain_active = False       # sending older queued entries
         self._pending_prompted = False   # one «ارسال نشده؟» per dialog
         self._active_payload = None
+        self._active_signature = None
         self._last_payload = None       # last queued entry (retry guard)
         self._posting_from_chain = False
         self._poster = None
@@ -566,6 +621,7 @@ class FeedbackDialog(QDialog):
             star.setIconSize(QSize(28, 28))
             star.setIcon(icons.icon("star", theme.PALETTE["muted"], 28))
             star.setCursor(Qt.PointingHandCursor)
+            set_accessible(star, tr("fb_star").format(count=num(i)))
             star.clicked.connect(lambda checked, n=i: self._toggle_star(n))
             stars.addWidget(star)
             self.star_buttons.append(star)
@@ -733,23 +789,33 @@ class FeedbackDialog(QDialog):
         if ("feedback_enabled" in settings
                 and settings.get("feedback_enabled") is not True):
             return ""
-        endpoint = (settings.get("feedback_endpoint")
-                    or feedback_config.FEEDBACK_ENDPOINT)
+        if "feedback_endpoint" in settings:
+            endpoint = settings.get("feedback_endpoint")
+        else:
+            endpoint = feedback_config.FEEDBACK_ENDPOINT
         return endpoint if _fallback_endpoint_ok(endpoint) else ""
 
     def _form_url(self) -> str:
         from .. import feedback_config
-        return (self.settings.get("feedback_form_url")
-                or feedback_config.FEEDBACK_FORM_URL)
+        settings = self.settings if isinstance(self.settings, dict) else {}
+        if "feedback_form_url" in settings:
+            return str(settings.get("feedback_form_url") or "")
+        return feedback_config.FEEDBACK_FORM_URL
 
     def _destination_text(self) -> str:
-        """The disclosure line: the host feedback is sent to, if any."""
+        """The disclosure line: what Submit will actually do — send to
+        the endpoint host, offer the web form, or save locally only."""
         from urllib.parse import urlparse
-        for url in (self._endpoint(), self._form_url()):
-            if url:
-                host = urlparse(url).hostname
-                if host:
-                    return tr("fb_destination").format(host=host)
+        endpoint = self._endpoint()
+        if endpoint:
+            host = urlparse(endpoint).hostname
+            if host:
+                return tr("fb_destination").format(host=host)
+        form_url = self._form_url()
+        if form_url:
+            host = urlparse(form_url).hostname
+            if host:
+                return tr("fb_destination_form").format(host=host)
         return tr("fb_local_only")
 
     def _submit(self) -> None:
@@ -786,8 +852,14 @@ class FeedbackDialog(QDialog):
             mirrored = True
         except OSError:
             mirrored = False
-        queued = queue_pending(self.parent_window, payload,
-                               mirrored=mirrored)
+        # Only a sendable submission enters the unsent queue: a
+        # local-only entry must never be offered for sending later,
+        # when the user happens to enable sending.
+        if self._endpoint():
+            queued = queue_pending(self.parent_window, payload,
+                                   mirrored=mirrored)
+        else:
+            queued = True
         if not (mirrored or queued):
             # both writes failed: the entry would live nowhere, so keep
             # the dialog open with the text intact and explain
@@ -829,6 +901,11 @@ class FeedbackDialog(QDialog):
         endpoint = self._endpoint()
         if not endpoint:
             return
+        signature = _feedback_payload_signature(payload)
+        if signature in _IN_FLIGHT_FEEDBACK:
+            return                    # already sending this exact payload
+        _IN_FLIGHT_FEEDBACK.add(signature)
+        self._active_signature = signature
         self._posting = True
         self._active_payload = payload
         self._posting_from_chain = from_chain
@@ -856,6 +933,9 @@ class FeedbackDialog(QDialog):
         from_chain = self._posting_from_chain
         self._posting = False
         self._active_payload = None
+        if payload is not None:
+            _IN_FLIGHT_FEEDBACK.discard(_feedback_payload_signature(payload))
+        self._active_signature = None
         closed = getattr(self, "_closed", False)
         if not closed:
             self.submit.setText(tr("fb_submit"))
@@ -1071,7 +1151,14 @@ class ImportDialog(QDialog):
             self._start([path])
 
     def _start(self, paths) -> None:
-        self.parent_window.run_import_worker(paths, self.keep.isChecked())
+        if self.parent_window.run_import_worker(
+                paths, self.keep.isChecked()) is False:
+            # The parent refused (an import is already running): stay
+            # open with the picked paths intact instead of silently
+            # dropping them, and never start a second import.
+            QMessageBox.warning(self, tr("import_title"),
+                                tr("import_running_busy"))
+            return
         self.accept()
 
 
@@ -1120,10 +1207,12 @@ class ExportDialog(QDialog):
         h_lay.addLayout(h_text, 1)
         layout.addWidget(header)
 
-        # The filtered scope is the FULL filtered set from the catalog,
-        # not just the rows currently loaded into the table (which
-        # may be capped) — the parent answers it from its filters.
-        filtered_ids = _parent_filtered_ids(parent)
+        # Opening this dialog must never run a full-catalog search on
+        # the UI thread: the scope button counts the rows already
+        # loaded, and the FULL filtered set is resolved only when
+        # the user actually exports (_export with file_ids=None).
+        filtered_ids = [r["id"] for r in
+                        getattr(parent, "last_rows", []) or []]
         self._filtered_ids = filtered_ids
         btn_selected = QPushButton(
             tr("export_scope_selected").format(num(len(selected_ids))))
@@ -1156,13 +1245,18 @@ class ExportDialog(QDialog):
         btn_box.addWidget(btn_cancel)
         layout.addLayout(btn_box)
 
-        set_accessible(btn_selected, tr("export_scope_selected"))
-        set_accessible(btn_filtered, tr("export_scope_filtered"))
+        set_accessible(btn_selected, btn_selected.text())
+        set_accessible(btn_filtered, btn_filtered.text())
         btn_selected.clicked.connect(lambda: self._export(selected_ids))
-        btn_filtered.clicked.connect(lambda: self._export(self._filtered_ids))
+        btn_filtered.clicked.connect(lambda: self._export(None))
         polish_dialog(self, 480)
 
-    def _export(self, file_ids: list) -> None:
+    def _export(self, file_ids) -> None:
+        if file_ids is None:
+            # Filtered scope chosen: resolve the FULL filtered set
+            # now (the dialog itself never searches at open time).
+            file_ids = _parent_filtered_ids(self.parent_window)
+            self._filtered_ids = file_ids
         if not file_ids:
             return
         old_thread = getattr(self, "_pkg_thread", None)
@@ -1288,42 +1382,108 @@ def _save_tags(conn, fid: int, text: str) -> None:
 
 KIND_VALUES = ("جزوه", "نمونه‌سوال", "کاربرگ", "تکلیف", "سایر")
 
+# Canonical (stored) kind -> i18n display key, so the picker follows the
+# active language while the catalog keeps the Persian value.
+KIND_KEYS = {"جزوه": "kind_note", "نمونه‌سوال": "kind_exam",
+             "کاربرگ": "kind_worksheet", "تکلیف": "kind_homework",
+             "سایر": "kind_other"}
+
+
+def _kind_display(canonical: str) -> str:
+    key = KIND_KEYS.get(canonical)
+    return tr(key) if key else canonical
+
+
+def _resolve_kind_text(text: str) -> str | None:
+    """Canonical kind for user-typed text in either language."""
+    resolved = db.resolve_kind(text)
+    if resolved is not None:
+        return resolved
+    for canonical, key in KIND_KEYS.items():
+        for lang in ("fa", "en"):
+            if tr(key, lang) == text:
+                return canonical
+    return None
+
+
+def _combo_kind_value(combo) -> str:
+    """The canonical kind a kind combo currently holds ("" when blank).
+
+    Item data carries the canonical value; typed text goes through the
+    resolver (both languages) and anything else is returned as typed so
+    legacy values survive validation untouched.
+    """
+    text = (combo.currentText() or "").strip()
+    if not text:
+        return ""
+    idx = combo.currentIndex()
+    if idx >= 0:
+        data = combo.itemData(idx)
+        if isinstance(data, str) and data:
+            return data
+    return _resolve_kind_text(text) or text
+
 
 def make_kind_combo(current: str | None) -> QComboBox:
     """Kind picker that preserves a stored value outside the ready list.
 
     The combo is editable (a legacy/out-of-vocabulary kind stays
     visible as-is instead of resetting to the first entry); saving
-    validates a CHANGED value against the core kind resolver.
+    validates a CHANGED value against the core kind resolver. With no
+    stored kind it starts blank, so an untouched save never stamps the
+    default kind onto the file.
     """
     combo = QComboBox()
     combo.setEditable(True)
-    combo.addItems(KIND_VALUES)
+    for canonical in KIND_VALUES:
+        combo.addItem(_kind_display(canonical), canonical)
     current = (current or "").strip()
-    if current and current not in KIND_VALUES:
-        combo.addItem(current)
-    combo.setCurrentText(current or "سایر")
+    if not current:
+        combo.setCurrentText("")
+        return combo
+    canonical = _resolve_kind_text(current)
+    if canonical is not None:
+        idx = combo.findData(canonical)
+        if idx >= 0:
+            combo.setCurrentIndex(idx)
+            return combo
+    if current not in KIND_VALUES:
+        combo.addItem(current, current)
+    combo.setCurrentText(_kind_display(current) if current in KIND_KEYS
+                         else current)
     return combo
 
 
 def validated_kind(text: str, original: str | None) -> str | None:
     """Canonical kind for saving, or None when the user typed an
-    unlisted kind. An unchanged stored value is preserved as-is."""
+    unlisted kind. An unchanged stored value is preserved as-is; an
+    empty value keeps the original (or "" when there never was one)."""
     text = (text or "").strip()
     original = (original or "").strip()
     if not text:
-        return original or "سایر"
+        return original
     if text == original:
         return text
-    return db.resolve_kind(text)
+    resolved = _resolve_kind_text(text)
+    if resolved is not None:
+        return resolved
+    if original and _resolve_kind_text(original) == _resolve_kind_text(text):
+        return original
+    return None
 
 
 def _metadata_snapshot(lib, file_id: int, fallback_row=None) -> dict:
     """The row as this dialog first saw it (drift-detection baseline).
 
-    Prefers the core ``file_metadata`` reader when the library offers
-    it; falls back to the row the dialog already queried.
+    Uses the row the caller already queried whenever one was given (no
+    per-file re-query loop); the core ``file_metadata`` reader is only
+    a fallback for callers that did not query.
     """
+    if fallback_row is not None:
+        try:
+            return dict(fallback_row)
+        except (TypeError, ValueError):
+            pass
     getter = getattr(lib, "file_metadata", None)
     if callable(getter):
         try:
@@ -1332,12 +1492,22 @@ def _metadata_snapshot(lib, file_id: int, fallback_row=None) -> dict:
             snapshot = None
         if isinstance(snapshot, dict):
             return snapshot
-    if fallback_row is not None:
-        try:
-            return dict(fallback_row)
-        except (TypeError, ValueError):
-            pass
     return {}
+
+
+def _parse_tag_text(text: str) -> list:
+    """Tag field text -> cleaned list (duplicates collapse, first wins)."""
+    tags, seen = [], set()
+    for raw in (text or "").replace(",", "،").split("،"):
+        tag = raw.strip()
+        if tag and tag not in seen:
+            seen.add(tag)
+            tags.append(tag)
+    return tags
+
+
+def _more_line(count: int) -> str:
+    return tr("more_items").format(count=num(count))
 
 
 def _changed_expected(snapshot: dict, values: dict) -> tuple[dict, dict]:
@@ -1429,6 +1599,23 @@ class ClassifyDialog(QDialog):
         self._open_snapshot = {
             fid: _metadata_snapshot(lib, fid, rows_by_id[fid])
             for fid in rows_by_id}
+        # Tag snapshot for the drift guard, from one bulk query (not a
+        # per-file loop): which tags each file had when the dialog opened.
+        self._open_tags: dict[int, list] = {fid: [] for fid in rows_by_id}
+        if rows_by_id:
+            all_ids = list(rows_by_id)
+            for start in range(0, len(all_ids), 500):
+                chunk = all_ids[start:start + 500]
+                marks = ",".join("?" * len(chunk))
+                for trow in lib.conn.execute(
+                        f"""SELECT ft.file_id AS fid, t.name AS name
+                            FROM file_tags ft JOIN tags t ON t.id=ft.tag_id
+                            WHERE ft.file_id IN ({marks}) ORDER BY t.name""",
+                        chunk):
+                    self._open_tags.setdefault(trow["fid"], []).append(
+                        trow["name"])
+        self._defaults_cache: dict[int, dict] = {}
+        self._touched_fields: set = set()
         self._prefills = prefills or {}
         self._all_ids = list(file_ids)
         self._names: dict[int, str] = {
@@ -1450,10 +1637,10 @@ class ClassifyDialog(QDialog):
         self.table.setShowGrid(False)
         self.table.setAlternatingRowColors(True)
         self.table.setSelectionMode(QTableWidget.NoSelection)
-        # The columns are sized to fit (the name column stretches), so
-        # horizontal scrolling must never appear — it only made the name
-        # column look shifted/scrollable at the right edge.
-        self.table.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        # Columns are sized to fit at the design width; when the window
+        # is narrower than that, horizontal scrolling must be available
+        # instead of squeezing (or clipping) the editor columns.
+        self.table.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
         self.table.setItemDelegateForColumn(0, FileNameDelegate(self.table))
         header = self.table.horizontalHeader()
         header.setStretchLastSection(False)
@@ -1582,24 +1769,34 @@ class ClassifyDialog(QDialog):
     # used when a page is first built and for pages never visited.
 
     def _default_values(self, fid: int) -> dict:
+        cache = getattr(self, "_defaults_cache", None)
+        if cache is None:
+            cache = self._defaults_cache = {}
+        if fid in cache:
+            return dict(cache[fid])
         file_row = self._rows_by_id[fid]
         prefill = self._prefills.get(fid) or {}
         suggested = suggest(Path(file_row["original_name"]).stem,
                             subjects=self._vocab, learned=self._hints)
-        if file_row["school_year"]:
-            year = latin_digits(str(file_row["school_year"]))
-        else:
-            from ..core.schoolyear import current_school_year
-            year = current_school_year()
-        return {
+        # Blank defaults for NULL fields: an untouched row must not gain
+        # the default kind or the current school year at save time.
+        year = (latin_digits(str(file_row["school_year"]))
+                if file_row["school_year"] else "")
+        values = {
             "subject": (file_row["subject_name"] or prefill.get("subject")
                         or suggested["subject"] or ""),
-            "chapter": prefill.get("chapter") or file_row["chapter"] or 0,
-            "kind": prefill.get("kind") or file_row["kind"] or "سایر",
-            "lesson": prefill.get("lesson") or file_row["lesson"] or 0,
+            "chapter": (prefill.get("chapter") or file_row["chapter"]
+                        or suggested["chapter"] or 0),
+            "kind": (prefill.get("kind") or file_row["kind"]
+                     or suggested["kind"] or ""),
+            "lesson": (prefill.get("lesson") or file_row["lesson"]
+                       or suggested["lesson"] or 0),
             "year": year,
-            "tags": "، ".join(prefill.get("tags") or []),
+            "tags": "، ".join(prefill.get("tags")
+                              or list(self._open_tags.get(fid, []))),
         }
+        cache[fid] = dict(values)
+        return values
 
     @staticmethod
     def _widget_values(row) -> dict:
@@ -1607,7 +1804,7 @@ class ClassifyDialog(QDialog):
         return {
             "subject": subject.currentText().strip(),
             "chapter": chapter.value(),
-            "kind": kind.currentText().strip(),
+            "kind": _combo_kind_value(kind),
             "lesson": lesson.value(),
             "year": latin_digits(year.currentText().strip()),
             "tags": tags.text(),
@@ -1741,9 +1938,10 @@ class ClassifyDialog(QDialog):
 
     def _bulk_apply(self, attr: str) -> None:
         """A2: copy the first row's value onto rows where the field is
-        still undecided. «Undecided» = empty subject text, chapter/lesson
-        0 (this app's «none»), or kind «سایر» — a deliberate user choice
-        is never overwritten. A no-op when the first row itself is
+        still undecided — across the WHOLE batch, not just the visible
+        page. «Undecided» = empty subject text, chapter/lesson 0 (this
+        app's «none»), or kind «سایر» — a deliberate user choice is
+        never overwritten. A no-op when the first row itself is
         undecided."""
         if not self.rows:
             return
@@ -1757,13 +1955,35 @@ class ClassifyDialog(QDialog):
             value = source.value()
         if value == self._BULK_EMPTY.get(attr, ""):
             return                     # first row undecided → nothing to copy
+        stored_value = _combo_kind_value(source) if attr == "kind" \
+            else value
+
+        def undecided(current) -> bool:
+            if attr == "subject":
+                return not str(current or "").strip()
+            if attr == "kind":
+                return current in ("", None, "سایر")
+            return not current
+
+        self._snapshot_page()
+        for fid in self._all_ids:
+            current_values = self._page_values.get(fid)
+            if current_values is None:
+                current_values = dict(self._default_values(fid))
+            else:
+                current_values = dict(current_values)
+            if undecided(current_values.get(attr)):
+                current_values[attr] = stored_value
+                self._page_values[fid] = current_values
+        # Sync the visible page's widgets from the updated values.
         for row in self.rows:
             widget = row[index]
             if attr == "subject":
                 if not widget.currentText().strip():
                     widget.setCurrentText(value)
             elif attr == "kind":
-                if widget.currentText() == self._BULK_EMPTY["kind"]:
+                if widget.currentText() == self._BULK_EMPTY["kind"] \
+                        or not widget.currentText().strip():
                     widget.setCurrentText(value)
             else:                      # chapter / lesson spinboxes
                 if widget.value() == self._BULK_EMPTY[attr]:
@@ -1799,6 +2019,11 @@ class ClassifyDialog(QDialog):
                 return
         subject_keys = {match_key(r["name"])
                         for r in conn.execute("SELECT name FROM subjects")}
+        update_atomic = getattr(self.lib,
+                                "update_files_metadata_atomic", None)
+        if callable(update_atomic):
+            self._save_all_atomic(update_atomic, all_values, subject_keys)
+            return
         update = getattr(self.lib, "update_file_metadata", None)
         if callable(update):
             self._save_all_via_core(update, all_values, subject_keys)
@@ -1839,6 +2064,81 @@ class ClassifyDialog(QDialog):
         self._discard_confirmed = True
         self.accept()
 
+    def _save_all_atomic(self, apply_atomic, all_values,
+                         subject_keys) -> None:
+        """Save the whole classify batch in ONE core transaction.
+
+        Every entry is validated by the core before anything is
+        written, subjects/tags are created inside that transaction,
+        and tags ride along with their own drift guard — an invalid
+        or drifted row anywhere leaves the whole batch unwritten, so
+        the dialog can simply be fixed and saved again."""
+        conn = self.lib.conn
+        entries = []
+        learned = []
+        skipped = 0
+        for fid, values in all_values:
+            if not _file_exists(conn, fid):
+                skipped += 1
+                continue
+            snapshot = self._open_snapshot.get(fid, {})
+            kind_value = validated_kind(
+                values["kind"], self._rows_by_id[fid]["kind"]) or None
+            new_values = {
+                "chapter": values["chapter"] or None,
+                "kind": kind_value,
+                "lesson": values["lesson"] or None,
+                "school_year": latin_digits(values["year"]) or None,
+            }
+            changed, expected = _changed_expected(snapshot, new_values)
+            entry = {
+                "file_id": fid,
+                "values": changed,
+                "expected": expected,
+                "tags": _parse_tag_text(values["tags"]),
+                "expected_tags": list(self._open_tags.get(fid, [])),
+            }
+            name = values["subject"].strip()
+            if name != (snapshot.get("subject_name") or ""):
+                entry["subject_name"] = name
+                expected["subject_id"] = snapshot.get("subject_id")
+            entries.append(entry)
+            if name:
+                learned.append((fid, name))
+        try:
+            apply_atomic(entries)
+        except KeyError:
+            QMessageBox.warning(self, self.windowTitle(),
+                                tr("err_file_gone"))
+            self.reject()
+            return
+        except ValueError as exc:
+            QMessageBox.warning(self, self.windowTitle(),
+                                _metadata_update_error_text(exc))
+            return
+        except sqlite3.OperationalError:
+            QMessageBox.warning(self, self.windowTitle(), tr("err_db_busy"))
+            return
+        except sqlite3.IntegrityError:
+            QMessageBox.warning(self, self.windowTitle(), tr("err_file_gone"))
+            self.reject()
+            return
+        # Hint learning is suggestion-only bookkeeping: it runs after
+        # the save commits and must never undo or block it.
+        try:
+            with conn:
+                for fid, name in learned:
+                    self._learn_tokens(fid, name, subject_keys)
+                db.log(conn, "classify",
+                       f"{len(all_values) - skipped} files")
+        except sqlite3.Error:
+            pass
+        if skipped:
+            QMessageBox.information(self, self.windowTitle(),
+                                    tr("err_file_gone"))
+        self._discard_confirmed = True
+        self.accept()
+
     def _save_all_via_core(self, update, all_values, subject_keys) -> None:
         """Save through Library.update_file_metadata when the core
         offers it: only changed fields are sent, with the open-time
@@ -1855,7 +2155,7 @@ class ClassifyDialog(QDialog):
                 subject_id = (db.get_or_create(conn, "subjects", name)
                               if name else None)
                 kind_value = validated_kind(
-                    values["kind"], self._rows_by_id[fid]["kind"])
+                    values["kind"], self._rows_by_id[fid]["kind"]) or None
                 new_values = {
                     "subject_id": subject_id,
                     "chapter": values["chapter"] or None,
@@ -2025,78 +2325,40 @@ class VerifyReportDialog(QDialog):
         polish_dialog(self, 520)
 
     def _import_contents(self) -> None:
-        """Extract to a temp folder and import through the normal pipeline.
+        """Import through the core package path, on the import worker.
 
-        A5: the manifest's kind/chapter/lesson/school_year apply like
-        filename suggestions, and its subject/tags come back as pre-fill
-        for the classify dialog — never auto-applied. Extraction runs
-        in a PackageExtractWorker (the window must stay responsive
-        and cancellable); the extracted temp folder is removed by the
-        import worker after it finishes (the worker outlives this
-        dialog, which returns right away). A cheap header-only space
-        check refuses an oversized package before extraction starts.
+        The worker re-verifies the archive at import time, stages
+        only the manifest members, re-hashes the staged copies and
+        imports them under the manifest display names with manifest
+        note/teacher/date restore and duplicate blank-filling — so
+        the bytes imported are exactly the bytes verified, even if
+        the file at this path changed since the report was shown.
+        Extra members, case-colliding members and dangerous suffixes
+        never reach the catalog. The report dialog closes as soon as
+        the worker starts; its progress dialog (on the main window)
+        owns cancel from there.
         """
         if getattr(self.parent_window, "_import_busy", False) or (
                 getattr(self.parent_window, "_worker_thread", None) is not None
                 and self.parent_window._worker_thread.isRunning()):
             QMessageBox.information(self, self.windowTitle(), tr("import_running_busy"))
             return
-        old_thread = getattr(self, "_pkg_thread", None)
-        if old_thread is not None and old_thread.isRunning():
-            QMessageBox.information(self, self.windowTitle(), tr("op_in_progress"))
-            return
+        # Cheap manifest read (no extraction, no hashing): an archive
+        # with no manifest entries has nothing to import, so say so
+        # before starting a worker.
         try:
             metas = package_metas(self.path)
-        except Exception as exc:
-            QMessageBox.warning(self, self.windowTitle(), user_error_text(exc))
-            return
+        except Exception:
+            metas = {}
         if not metas:
             QMessageBox.information(self, self.windowTitle(), tr("pkg_empty"))
             return
-        try:
-            check_package_space(self.path, tempfile.gettempdir())
-        except Exception as exc:
-            from .user_errors import NotEnoughSpaceError
-            if isinstance(exc, NotEnoughSpaceError):
-                from .main_window import human_size
-                text = not_enough_space_text(exc, human_size)
-            else:
-                text = user_error_text(exc)
-            QMessageBox.warning(self, self.windowTitle(), text)
+        started = self.parent_window.run_import_worker(
+            [], package_path=str(self.path))
+        if started is False:
+            QMessageBox.information(self, self.windowTitle(),
+                                    tr("import_running_busy"))
             return
-        self._pkg_worker = PackageExtractWorker(self.path, metas)
-        progress = PackageProgressDialog(
-            self, tr("btn_verify"), tr("pkg_extracting"),
-            worker_attr="_pkg_worker")
-        self._pkg_progress = progress
-        self._pkg_worker.progress.connect(progress.set_progress)
-        self._pkg_worker.done.connect(self._extract_finished)
-        self._pkg_thread = start_worker(self._pkg_worker, parent=self)
-        progress.exec()
-
-    def _extract_finished(self, result: dict) -> None:
-        progress = getattr(self, "_pkg_progress", None)
-        if progress is not None:      # already closed by Esc / cancel
-            progress.accept()
-        self._pkg_worker = None
-        self._pkg_thread = None
-        self._pkg_progress = None
-        if result.get("cancelled"):
-            QMessageBox.information(
-                self, self.windowTitle(), tr("pkg_cancelled"))
-            return
-        if "error" in result:
-            QMessageBox.warning(self, self.windowTitle(), result["error"])
-            return
-        tmp = Path(result["tmp"])
-        files_dir = tmp / "files"
-        if not files_dir.is_dir():
-            shutil.rmtree(tmp, ignore_errors=True)
-            QMessageBox.information(self, self.windowTitle(), tr("pkg_empty"))
-            return
-        self.parent_window.run_import_worker(
-            [files_dir], metas=result["metas"], meta_base=files_dir,
-            cleanup_dir=tmp)
         self.accept()
 
     def reject(self) -> None:
@@ -2148,8 +2410,30 @@ class DuplicatesDialog(QDialog):
                 for group in groups:
                     names = " ، ".join(
                         i18n.bidi_filename(r["original_name"]) for r in group.rows)
-                    detail_txt = persian_digits(group.detail_fa) if i18n.language() == "fa" else group.detail_fa
-                    item = QListWidgetItem(f"[{group.label_fa}] {names}\n    {detail_txt}")
+                    # Labels/details come from the active language
+                    # table, never the core's Persian strings.
+                    if tab_idx == 0:
+                        label_txt = tr("dups_tab1")
+                        try:
+                            first_size = group.rows[0]["size_bytes"] \
+                                if group.rows else 0
+                        except (KeyError, TypeError, IndexError):
+                            first_size = 0
+                        wasted = (len(group.rows) - 1) * (first_size or 0) \
+                            if group.rows else 0
+                        detail_txt = tr("dups_detail_exact").format(
+                            count=num(len(group.rows)), size=num(wasted))
+                    elif tab_idx == 1:
+                        label_txt = tr("dups_tab2")
+                        detail_txt = tr("dups_detail_version")
+                    elif tab_idx == 2:
+                        label_txt = tr("dups_tab3")
+                        detail_txt = tr("dups_detail_rename")
+                    else:
+                        label_txt = group.label_fa
+                        detail_txt = persian_digits(group.detail_fa) \
+                            if i18n.language() == "fa" else group.detail_fa
+                    item = QListWidgetItem(f"[{label_txt}] {names}\n    {detail_txt}")
                     # The first row's id rides along so the jump never
                     # has to parse the rendered display text back.
                     first_id = group.rows[0]["id"] if group.rows else None
@@ -2157,6 +2441,7 @@ class DuplicatesDialog(QDialog):
                         item.setData(Qt.UserRole, first_id)
                     listing.addItem(item)
                 listing.itemDoubleClicked.connect(self._jump)
+                listing.itemActivated.connect(self._jump)
                 tabs.addTab(listing, f"{title} ({num(len(groups))})")
         layout = QVBoxLayout(self)
         layout.addWidget(tabs)
@@ -2171,24 +2456,44 @@ class DuplicatesDialog(QDialog):
         polish_dialog(self, 700)
 
     def _jump(self, item) -> None:
-        # Preferred path: the stored file id → that file's real name
-        # from the parent's current rows (no display-text parsing).
+        """Jump to the item's first file: resolve its name by id in
+        the catalog (the visible rows may be filtered/capped), clear
+        the owner's filters so the file cannot hide behind them,
+        then search its name."""
         file_id = item.data(Qt.UserRole)
         parent = self.parent_window
+        name = None
         if file_id is not None:
-            for row in getattr(parent, "last_rows", []) or []:
+            conn = getattr(getattr(parent, "lib", None), "conn", None)
+            if conn is not None:
                 try:
-                    if row["id"] == file_id:
-                        parent.search_box.setText(row["original_name"])
-                        self.accept()
-                        return
-                except (KeyError, TypeError, IndexError):
-                    continue
-        # Fallback: item text: "[label] name1 ، name2\n    detail"
-        body = item.text().split("] ", 1)[1] if "] " in item.text() else item.text()
-        first = body.splitlines()[0].split(" ، ", 1)[0].strip()
-        first = first.translate(str.maketrans("", "", "\u200f\u2066\u2067\u2068\u2069"))
-        parent.search_box.setText(first)
+                    row = conn.execute(
+                        "SELECT original_name FROM files WHERE id=?",
+                        (file_id,)).fetchone()
+                except Exception:
+                    row = None
+                if row is not None:
+                    name = row[0]
+            if name is None:
+                for row in getattr(parent, "last_rows", []) or []:
+                    try:
+                        if row["id"] == file_id:
+                            name = row["original_name"]
+                            break
+                    except (KeyError, TypeError, IndexError):
+                        continue
+        if name is None:
+            # Fallback: item text: "[label] name1 ، name2\n    detail"
+            body = item.text().split("] ", 1)[1] \
+                if "] " in item.text() else item.text()
+            name = body.splitlines()[0].split(" ، ", 1)[0].strip()
+            name = name.translate(
+                str.maketrans("", "", "\u200f\u2066\u2067\u2068\u2069"))
+        clear_filters = getattr(parent, "_clear_all_filters", None)
+        if callable(clear_filters):
+            clear_filters()
+        if hasattr(parent, "search_box"):
+            parent.search_box.setText(name)
         self.accept()
 
 
@@ -2235,6 +2540,7 @@ class MetadataDialog(QDialog):
             """SELECT t.name FROM tags t JOIN file_tags ft ON ft.tag_id=t.id
                WHERE ft.file_id=?""", (file_id,))]
         self.tags.setText("، ".join(tag_names))
+        self._open_tags = list(tag_names)
 
         self.note = QLineEdit(self.row["note"] or "")
         self.note.setPlaceholderText(tr("meta_note_placeholder"))
@@ -2308,16 +2614,20 @@ class MetadataDialog(QDialog):
             return
         try:
             with conn:
+                subject_text = self.subject.currentText().strip()
                 subject_id = (db.get_or_create(conn, "subjects",
-                                               self.subject.currentText())
-                              if self.subject.currentText().strip() else None)
+                                               subject_text)
+                              if subject_text else None)
+                if subject_text and subject_id is None:
+                    # a name with no searchable text changes nothing
+                    subject_id = self.row["subject_id"]
                 chapter = self.chapter.value() or None
                 conn.execute(
                     """UPDATE files SET subject_id=?, chapter=?, lesson=?,
                        kind=?, school_year=?, note=?
                        WHERE id=?""",
                     (subject_id, chapter, self.lesson.value() or None,
-                     kind_value,
+                     kind_value or None,
                      latin_digits(self.year.currentText().strip()) or None,
                      self.note.text(), self.file_id))
                 _save_tags(conn, self.file_id, self.tags.text())
@@ -2334,27 +2644,32 @@ class MetadataDialog(QDialog):
     def _save_via_core(self, update, kind_value) -> None:
         """Save changed fields through Library.update_file_metadata
         with the open-time snapshot as `expected`; a drift refusal
-        tells the user to reopen instead of overwriting."""
-        conn = self.lib.conn
-        subject_id = (db.get_or_create(conn, "subjects",
-                                       self.subject.currentText())
-                      if self.subject.currentText().strip() else None)
+        tells the user to reopen instead of overwriting. The subject
+        goes by name and the tags go in the same core call, so the
+        core resolves/creates the subject inside its transaction and
+        metadata+tags commit together or not at all."""
         new_values = {
-            "subject_id": subject_id,
             "chapter": self.chapter.value() or None,
             "lesson": self.lesson.value() or None,
-            "kind": kind_value,
+            "kind": kind_value or None,
             "school_year": latin_digits(
                 self.year.currentText().strip()) or None,
             "note": self.note.text(),
         }
         changed, expected = _changed_expected(
             self._open_snapshot, new_values)
+        subject_text = self.subject.currentText().strip()
+        snapshot_subject = self._open_snapshot.get("subject_name") or ""
+        extra = {}
+        if subject_text != snapshot_subject:
+            extra["subject_name"] = subject_text
+            expected["subject_id"] = self._open_snapshot.get("subject_id")
         try:
-            update(self.file_id, expected=expected, **changed)
-            with conn:
-                _save_tags(conn, self.file_id, self.tags.text())
-                db.log(conn, "edit_meta", f"id={self.file_id}")
+            update(self.file_id, expected=expected,
+                   tags=_parse_tag_text(self.tags.text()),
+                   expected_tags=list(
+                       getattr(self, "_open_tags", [])),
+                   **changed, **extra)
         except KeyError:
             QMessageBox.warning(self, self.windowTitle(), tr("err_file_gone"))
             self.reject()
@@ -2449,6 +2764,7 @@ class BulkEditDialog(QDialog):
             row = QHBoxLayout()
             lab = QLabel(label)
             row_labels.append(lab)
+            set_accessible(widget, label, buddy=lab)
             widget.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
             row.addWidget(lab)
             row.addWidget(widget, 1)
@@ -2480,48 +2796,84 @@ class BulkEditDialog(QDialog):
                 QTimer.singleShot(0, obj, obj.selectAll)
         return super().eventFilter(obj, event)
 
-    def _changes(self) -> tuple[list, list]:
-        """(SET clauses, params) for exactly the fields the user chose."""
-        sets, params = [], []
+    def _chosen_values(self) -> tuple[dict, str, bool]:
+        """(values, subject_name, subject_unusable) for the fields the
+        user chose. A subject name with no searchable text (diacritics
+        only) is reported by the caller and never reaches the core,
+        where it would resolve to no subject at all."""
         none = tr("bulk_none")
-        subject_name = self.subject.currentText().strip()
-        if subject_name and subject_name != none:
-            sets.append("subject_id=?")
-            params.append(db.get_or_create(self.lib.conn, "subjects",
-                                           subject_name))
+        values: dict = {}
         if self.kind.currentIndex() > 0:
-            sets.append("kind=?")
-            params.append(self.kind.currentText())
+            values["kind"] = self.kind.currentText()
         if self.chapter.value():
-            sets.append("chapter=?")
-            params.append(self.chapter.value())
+            values["chapter"] = self.chapter.value()
         if self.lesson.value():
-            sets.append("lesson=?")
-            params.append(self.lesson.value())
+            values["lesson"] = self.lesson.value()
         year = latin_digits(self.year.currentText().strip())
         if year and year != none:
-            sets.append("school_year=?")
-            params.append(year)
-        return sets, params
+            values["school_year"] = year
+        subject_name = self.subject.currentText().strip()
+        subject_unusable = bool(
+            subject_name and subject_name != none
+            and not match_key(subject_name))
+        return values, subject_name, subject_unusable
 
     def _apply(self) -> None:
         conn = self.lib.conn
+        values, subject_name, subject_unusable = self._chosen_values()
+        use_subject = bool(
+            subject_name and subject_name != tr("bulk_none")
+            and not subject_unusable)
+        if subject_unusable:
+            QMessageBox.warning(self, self.windowTitle(),
+                                tr("bulk_subject_unchanged"))
+        if not values and not use_subject:
+            # nothing (usable) chosen → no write at all
+            self.reject()
+            return
+        apply_atomic = getattr(self.lib,
+                               "update_files_metadata_atomic", None)
         try:
-            with conn:
-                sets, params = self._changes()
-                if sets:
-                    for fid in self.file_ids:
-                        conn.execute(
-                            f"UPDATE files SET {', '.join(sets)} WHERE id=?",
-                            (*params, fid))
-                    db.log(conn, "bulk_edit", f"{len(self.file_ids)} files")
+            if callable(apply_atomic):
+                entries = []
+                for fid in self.file_ids:
+                    entry = {"file_id": fid, "values": dict(values)}
+                    if use_subject:
+                        entry["subject_name"] = subject_name
+                    entries.append(entry)
+                apply_atomic(entries)
+            else:
+                with conn:
+                    sets, params = [], []
+                    if use_subject:
+                        subject_id = db.get_or_create(
+                            conn, "subjects", subject_name)
+                        if subject_id is not None:
+                            sets.append("subject_id=?")
+                            params.append(subject_id)
+                    for field in ("chapter", "lesson", "kind",
+                                  "school_year"):
+                        if field in values:
+                            sets.append(f"{field}=?")
+                            params.append(values[field])
+                    if sets:
+                        for fid in self.file_ids:
+                            conn.execute(
+                                f"UPDATE files SET "
+                                f"{', '.join(sets)} WHERE id=?",
+                                (*params, fid))
+                        db.log(conn, "bulk_edit",
+                               f"{len(self.file_ids)} files")
+        except ValueError:
+            # e.g. an overlong subject: the core validates the whole
+            # batch before writing anything, so a retry is safe.
+            QMessageBox.warning(self, self.windowTitle(),
+                                tr("err_invalid_value"))
+            return
         except sqlite3.OperationalError:
             # e.g. "database is locked" while a phone upload writes; the
             # transaction rolled back, so the user can simply retry.
             QMessageBox.warning(self, self.windowTitle(), tr("err_db_busy"))
-            return
-        if not sets:                  # nothing chosen → no write at all
-            self.reject()
             return
         self.accept()
 
@@ -2640,6 +2992,7 @@ class SettingsDialog(QDialog):
         self.theme_family.setCurrentIndex(index if index >= 0 else 0)
 
         self.dark_mode = ToggleSwitch()
+        set_accessible(self.dark_mode, tr("settings_dark_mode"))
         self.dark_mode.setChecked(mode == "dark")
         self.follow_system = QCheckBox(tr("settings_follow_system"))
         self.follow_system.setChecked(follow)
@@ -2668,6 +3021,7 @@ class SettingsDialog(QDialog):
         browse.setIconSize(QSize(16, 16))
         browse.setFixedSize(38, 36)
         browse.setToolTip(tr("import_pick_folder"))
+        set_accessible(browse, tr("import_pick_folder"))
         browse.clicked.connect(self._browse)
 
         from .. import feedback_config
@@ -2679,6 +3033,12 @@ class SettingsDialog(QDialog):
         self.fb_endpoint.setLayoutDirection(Qt.LeftToRight)
         self.fb_form_url = QLineEdit(str(fu or ""))
         self.fb_form_url.setLayoutDirection(Qt.LeftToRight)
+        # Sending is opt-in: this switch is the only supported way to
+        # turn it on (hand-editing settings.json also works, but the
+        # dialog must offer the choice it saves).
+        self.fb_enabled = QCheckBox(tr("settings_fb_enabled"))
+        self.fb_enabled.setChecked(
+            feedback_config.feedback_enabled(settings))
 
         save = QPushButton(tr("btn_save"))
         save.setObjectName("Primary")
@@ -2776,6 +3136,7 @@ class SettingsDialog(QDialog):
         advanced_layout = QVBoxLayout(self.advanced_fields)
         advanced_layout.setContentsMargins(12, 10, 12, 10)
         advanced_layout.setSpacing(8)
+        advanced_layout.addWidget(self.fb_enabled)
         for lbl_key, field in (("settings_fb_endpoint", self.fb_endpoint),
                                ("settings_fb_form_url", self.fb_form_url)):
             adv_lbl = QLabel(tr(lbl_key))
@@ -2830,6 +3191,7 @@ class SettingsDialog(QDialog):
         self.detect.setChecked(False)
         self.fb_endpoint.setText(feedback_config.FEEDBACK_ENDPOINT)
         self.fb_form_url.setText(feedback_config.FEEDBACK_FORM_URL)
+        self.fb_enabled.setChecked(False)
 
     def _browse(self) -> None:
         path = QFileDialog.getExistingDirectory(self, tr("settings_lib"))
@@ -2863,6 +3225,24 @@ class SettingsDialog(QDialog):
                     self, tr("settings_title"),
                     tr("settings_lib_mkdir_failed"))
                 return
+        # Validate the feedback addresses before anything is written:
+        # an endpoint that can never be posted to (or a form URL with
+        # a non-web scheme) is rejected here with a message, instead
+        # of being saved silently and treated as local-only later.
+        # An empty endpoint is allowed: it disables sending.
+        from .. import feedback_config as _fb_config
+        endpoint_text = self.fb_endpoint.text().strip()
+        form_text = self.fb_form_url.text().strip()
+        if endpoint_text and not _fb_config.validate_feedback_endpoint(
+                endpoint_text):
+            QMessageBox.warning(self, tr("settings_title"),
+                                tr("settings_fb_invalid"))
+            return
+        if form_text and not _fb_config.validate_feedback_form_url(
+                form_text):
+            QMessageBox.warning(self, tr("settings_title"),
+                                tr("settings_fb_invalid"))
+            return
         # Build the candidate on a COPY: live settings are only
         # replaced after both files are written successfully, so a
         # failed write can never leave the running app (and this
@@ -2877,20 +3257,25 @@ class SettingsDialog(QDialog):
         candidate["detect_from_content"] = self.detect.isChecked()
         candidate.pop("theme", None)   # migrated: family + mode win now
         candidate["library"] = library_text
-        candidate["feedback_endpoint"] = self.fb_endpoint.text().strip()
-        candidate["feedback_form_url"] = self.fb_form_url.text().strip()
+        candidate["feedback_enabled"] = self.fb_enabled.isChecked()
+        candidate["feedback_endpoint"] = endpoint_text
+        candidate["feedback_form_url"] = form_text
         payload = json.dumps(candidate, ensure_ascii=False, indent=2)
         # load_settings() only ever reads the bootstrap file in the default
         # library, so it must always learn the current library path;
         # otherwise a second relocation is forgotten on the next launch.
-        # Bootstrap goes first: if it fails, nothing has been written
-        # anywhere and the save aborts instead of being half-applied.
+        # The LIBRARY file goes first and the bootstrap last: if the
+        # library write fails, the bootstrap still holds the old
+        # settings and the next launch cannot apply this candidate.
+        # (If the bootstrap write then fails, the reported failure is
+        # safe too: startup rewrites the library file from the old
+        # bootstrap values.)
         from . import app as _app      # same constant load_settings reads
         bootstrap = Path(_app.DEFAULT_LIBRARY) / "settings.json"
         try:
+            atomic_write_text(self.settings_path, payload)
             if bootstrap.resolve() != Path(self.settings_path).resolve():
                 atomic_write_text(bootstrap, payload)
-            atomic_write_text(self.settings_path, payload)
         except OSError:
             QMessageBox.warning(self, tr("settings_title"),
                                 tr("settings_lib_mkdir_failed"))
@@ -2968,6 +3353,52 @@ class ShareDialog(QDialog):
         live_pill.setObjectName("SuccessText")
         live_pill.setAlignment(Qt.AlignCenter)
         layout.addWidget(live_pill)
+
+        # Sharing mode: view-only (the default for a new session)
+        # never accepts uploads or sync writes; sync mode lets phones
+        # upload and fill metadata blanks. The choice applies to the
+        # live server at once and stays visible in the banner.
+        from PySide6.QtWidgets import QRadioButton
+        self.read_only = bool(getattr(server, "read_only", False))
+        mode_caption = QLabel(tr("share_mode"))
+        mode_caption.setObjectName("DialogHint")
+        mode_caption.setAlignment(Qt.AlignCenter)
+        layout.addWidget(mode_caption)
+        self._share_view_btn = QRadioButton(tr("share_mode_view_only"))
+        self._share_sync_btn = QRadioButton(tr("share_mode_sync"))
+        self._share_view_btn.setChecked(self.read_only)
+        self._share_sync_btn.setChecked(not self.read_only)
+        mode_desc = QLabel("")
+        mode_desc.setObjectName("DialogHint")
+        mode_desc.setAlignment(Qt.AlignCenter)
+        mode_desc.setWordWrap(True)
+
+        def _apply_share_mode() -> None:
+            self.read_only = self._share_view_btn.isChecked()
+            try:
+                server.read_only = self.read_only
+            except Exception:
+                pass
+            mode_desc.setText(tr(
+                "share_mode_view_only_desc" if self.read_only
+                else "share_mode_sync_desc"))
+            refresh = getattr(self.parent(),
+                              "_refresh_share_info_bar", None)
+            if callable(refresh):
+                refresh()
+
+        self._share_view_btn.toggled.connect(
+            lambda _checked: _apply_share_mode())
+        self._share_sync_btn.toggled.connect(
+            lambda _checked: _apply_share_mode())
+        mode_row = QHBoxLayout()
+        mode_row.addStretch(1)
+        mode_row.addWidget(self._share_view_btn)
+        mode_row.addWidget(self._share_sync_btn)
+        mode_row.addStretch(1)
+        layout.addLayout(mode_row)
+        layout.addWidget(mode_desc)
+        _apply_share_mode()
 
         caption = QLabel(tr("share_pin"))
         caption.setObjectName("DialogHint")
@@ -3052,6 +3483,7 @@ class ShareDialog(QDialog):
             u_btn.setObjectName("Secondary")
             u_btn.setFixedSize(36, 36)
             u_btn.setToolTip(tr("copy_url"))
+            set_accessible(u_btn, tr("copy_url"))
             u_btn.setIcon(icons.icon("copy", theme.PALETTE["text"], 14))
             u_btn.clicked.connect(
                 lambda _, u=url, b=u_btn: (
@@ -3127,6 +3559,7 @@ class ShareDialog(QDialog):
         self._upload_label.hide()
         layout.addWidget(self._upload_label)
         self._file_count_at_start = self._count_files()
+        self._new_files_total = 0
         from PySide6.QtCore import QTimer
         self._poll_timer = QTimer(self)
         self._poll_timer.setInterval(5000)
@@ -3203,9 +3636,13 @@ class ShareDialog(QDialog):
         if count < 0 or parent is None:
             return
         if count > self._file_count_at_start >= 0:
+            # Session-cumulative: batches add up instead of the label
+            # resetting to only the latest batch.
+            self._new_files_total = getattr(
+                self, "_new_files_total", 0) \
+                + (count - self._file_count_at_start)
             self._upload_label.setText(
-                tr("share_new_files").format(
-                    num(count - self._file_count_at_start)))
+                tr("share_new_files").format(num(self._new_files_total)))
             self._upload_label.show()
             # Advance the baseline: without this the same upload
             # re-triggers a full refresh every poll, forever.
@@ -3350,16 +3787,14 @@ class ActivityDialog(QDialog):
                 2, FileNameDelegate(self.event_table, filename_role=Qt.UserRole)
             )
             enable_smooth_scroll(self.event_table)
-            from .main_window import jalali_date
+            from .main_window import localized_datetime
             for i, ev in enumerate(events):
                 detail_str = str(ev["detail"] or "")
                 shown_detail, is_filename = _format_activity_detail(
                     ev["action"], detail_str
                 )
                 action_names = ACTION_FA if i18n.language() == "fa" else ACTION_EN
-                stamp = jalali_date(ev["ts"])
-                if i18n.language() == "fa":
-                    stamp = persian_digits(stamp)
+                stamp = localized_datetime(ev["ts"])
                 values = (stamp,
                           action_names.get(ev["action"], ev["action"]),
                           shown_detail)

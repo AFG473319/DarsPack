@@ -138,14 +138,22 @@ def test_classify_saves_all_files_in_one_pass(lib, qapp):
     dlg = ClassifyDialog(None, lib, ids)
     dlg.rows[0][1].setCurrentText("فیزیک")
     dlg.rows[0][2].setValue(5)
-    dlg.rows[0][3].setCurrentText("جزوه")
+    # Select by stored value: the picker's visible label follows the
+    # active language, the catalog value does not.
+    kind_combo = dlg.rows[0][3]
+    idx = kind_combo.findData("جزوه")
+    kind_combo.setCurrentIndex(idx if idx >= 0 else 0)
     dlg.rows[1][1].setCurrentText("هنر")
     dlg._save_all()
     rows = {r["id"]: r for r in lib.conn.execute(
         """SELECT f.id, s.name AS subject_name, f.chapter, f.kind
            FROM files f LEFT JOIN subjects s ON s.id=f.subject_id""")}
     assert rows[ids[0]]["subject_name"] == "فیزیک"
-    assert rows[ids[0]]["chapter"] == 5 and rows[ids[0]]["kind"] == "جزوه"
+    # Saving stores the canonical catalog kind, whatever spelling the
+    # picker showed, so compare against the core's resolver.
+    from darspack.core import db
+    assert rows[ids[0]]["chapter"] == 5 \
+        and rows[ids[0]]["kind"] == db.resolve_kind("جزوه")
     assert rows[ids[1]]["subject_name"] == "هنر"
     assert unclassified_count(lib.conn) == 0
 
@@ -192,16 +200,18 @@ def test_classify_saves_year_and_lesson_and_preserves_teacher(lib, qapp):
     assert rows[ids[1]]["teacher_name"] is None
 
 
-def test_classify_lesson_defaults_to_current_school_year(lib, qapp):
-    """A3: a file without a stored school year shows the current one as
-    the pre-fill (the importer also stamps it at import time)."""
-    from darspack.core.normalize import latin_digits
-    from darspack.core.schoolyear import current_school_year
+def test_classify_year_starts_blank_when_unstored(lib, qapp):
+    """A file without a stored school year starts blank (guessed
+    years are never stamped by an untouched save); saving untouched
+    leaves the year NULL for a peer to fill later."""
     from darspack.ui.dialogs import ClassifyDialog
     file_id = lib.conn.execute("SELECT id FROM files LIMIT 1").fetchone()["id"]
     dlg = ClassifyDialog(None, lib, [file_id])
-    # Displayed in Persian digits, stored/read back as Latin.
-    assert latin_digits(dlg.rows[0][5].currentText()) == current_school_year()
+    assert dlg.rows[0][5].currentText() == ""
+    dlg._save_all()
+    row = lib.conn.execute(
+        "SELECT school_year FROM files WHERE id=?", (file_id,)).fetchone()
+    assert row["school_year"] is None
 
 
 def test_bulk_subject_fills_only_empty_rows(lib, qapp):
@@ -231,7 +241,11 @@ def test_bulk_kind_chapter_lesson_fill_undecided_rows(lib, qapp):
         "SELECT id FROM files ORDER BY id")]
     dlg = ClassifyDialog(None, lib, ids)
     dlg.rows[0][2].setValue(5)                  # chapter
-    dlg.rows[0][3].setCurrentText("جزوه")       # kind
+    # Select by stored value: the picker's visible label follows the
+    # active language, the catalog value does not.
+    kind_combo = dlg.rows[0][3]
+    idx = kind_combo.findData("جزوه")
+    kind_combo.setCurrentIndex(idx if idx >= 0 else 0)       # kind
     dlg.rows[0][4].setValue(2)                  # lesson
     dlg._bulk_apply("chapter")
     dlg._bulk_apply("kind")
@@ -321,7 +335,8 @@ def test_package_import_prefills_from_manifest(tmp_path, qapp):
         with lib.conn:
             sid = db.get_or_create(lib.conn, "subjects", "فیزیک")
             lib.conn.execute(
-                "UPDATE files SET subject_id=? WHERE id=?", (sid, fid))
+                "UPDATE files SET subject_id=?, kind='جزوه', chapter=2, "
+                "school_year='1404-1405' WHERE id=?", (sid, fid))
             tid = db.get_or_create(lib.conn, "tags", "امتحان")
             lib.conn.execute(
                 "INSERT INTO file_tags(file_id, tag_id) VALUES (?,?)", (fid, tid))
@@ -406,17 +421,18 @@ def test_classify_table_top_corners_are_cut_to_the_frame(lib, qapp):
         theme.PALETTE["surface"])
 
 
-def test_classify_table_never_scrolls_horizontally(lib, qapp):
-    """The name column looked pushed against the right edge as if the
-    table were scrolled sideways. The columns are sized to fit (name
-    stretches), so the horizontal scrollbar is disabled outright."""
+def test_classify_table_scrolls_horizontally_only_when_needed(lib, qapp):
+    """Below the design width the fixed editor columns must stay
+    reachable, so the horizontal scrollbar appears only when needed
+    instead of clipping columns (or the name column looking pushed
+    sideways at full width)."""
     from PySide6.QtCore import Qt
 
     from darspack.ui.dialogs import ClassifyDialog
     file_id = lib.conn.execute(
         "SELECT id FROM files LIMIT 1").fetchone()["id"]
     dlg = ClassifyDialog(None, lib, [file_id])
-    assert dlg.table.horizontalScrollBarPolicy() == Qt.ScrollBarAlwaysOff
+    assert dlg.table.horizontalScrollBarPolicy() == Qt.ScrollBarAsNeeded
 
 
 def test_classify_cancel_import_trashes_the_batch(lib, qapp, monkeypatch):

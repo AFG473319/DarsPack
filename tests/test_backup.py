@@ -64,6 +64,25 @@ def test_backup_is_a_valid_package_and_carries_the_catalog(tmp_path,
     assert subjects == 0                     # no preset subjects are seeded
 
 
+def test_backup_carries_settings_trash_and_sidecars(tmp_path,
+                                                    library_with_files):
+    root = library_with_files
+    (root / "settings.json").write_text('{"language": "fa"}',
+                                         encoding="utf-8")
+    with Library(root) as lib:
+        fid = lib.conn.execute(
+            "SELECT id FROM files ORDER BY id LIMIT 1").fetchone()[0]
+        lib.move_to_trash(fid)
+        out = tmp_path / "backup.zip"
+        backup_library(lib, out)
+    assert verify_package(out).ok
+    with zipfile.ZipFile(out) as zf:
+        names = zf.namelist()
+    assert "settings.json" in names
+    assert any(n.startswith("trash/") for n in names)
+    assert any(n.startswith("trash_meta/") for n in names)
+
+
 def test_backup_of_empty_library_verifies(tmp_path):
     out = tmp_path / "empty.zip"
     with Library(tmp_path / "lib") as lib:

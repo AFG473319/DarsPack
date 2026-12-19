@@ -16,7 +16,11 @@ from darspack.paths import opencode_command
 
 @pytest.fixture
 def mcp_server(tmp_path):
-    server = DarsPackMcpServer(tmp_path / "lib")
+    from darspack.core.library import Library
+
+    library_path = tmp_path / "lib"
+    Library(library_path).open().close()
+    server = DarsPackMcpServer(library_path)
     yield server
     server.close()
 
@@ -478,7 +482,10 @@ def test_mcp_import_does_not_load_qt():
 
 def test_stdio_handshake_end_to_end(tmp_path):
     """What an MCP client actually does: spawn, initialize, list, call."""
+    from darspack.core.library import Library
     from darspack.mcp.launch import resolve_launch
+
+    Library(tmp_path / "lib").open().close()
 
     launch = resolve_launch(library_path=tmp_path / "lib", python_path=sys.executable)
     env = dict(os.environ)
@@ -601,14 +608,15 @@ def test_classify_empty_subject_rejected_and_keeps_subject(mcp_server, tmp_path)
 
 
 def test_classify_chapter_lesson_range_validated(mcp_server, tmp_path):
-    """C1: chapter/lesson must be integers in 1..40 (schema promise)."""
+    """Chapter/lesson must be integers in the one range every editor
+    accepts (1..999); 0 is the blank sentinel, never a stored value."""
     fid = _import_sample(mcp_server, tmp_path, "range.txt")
     _call_tool(mcp_server, "darspack_classify_file", {
         "file_id": fid, "subject": "ریاضی", "chapter": 3, "lesson": 2,
     })
 
-    for bad in ({"chapter": 0}, {"chapter": 41}, {"lesson": 0}, {"lesson": 99},
-                {"chapter": "3"}, {"lesson": 2.5}):
+    for bad in ({"chapter": 0}, {"chapter": 1000}, {"lesson": 0},
+                {"lesson": 1000}, {"chapter": "3"}, {"lesson": 2.5}):
         args = {"file_id": fid, "subject": "ریاضی"}
         args.update(bad)
         res = _call_tool(mcp_server, "darspack_classify_file", args)
@@ -616,10 +624,10 @@ def test_classify_chapter_lesson_range_validated(mcp_server, tmp_path):
 
     # Boundaries are accepted, and the stored values survive the bad calls.
     res = _call_tool(mcp_server, "darspack_classify_file", {
-        "file_id": fid, "subject": "ریاضی", "chapter": 40, "lesson": 1,
+        "file_id": fid, "subject": "ریاضی", "chapter": 999, "lesson": 1,
     })
     assert res["status"] == "success"
-    assert res["chapter"] == 40
+    assert res["chapter"] == 999
     assert res["lesson"] == 1
 
 
@@ -648,7 +656,7 @@ def test_batch_classify_survives_bad_item(mcp_server, tmp_path):
 
     res = _call_tool(mcp_server, "darspack_batch_classify", {"items": [
         {"file_id": fid1, "subject": "ریاضی"},
-        {"file_id": fid2},  # missing subject
+        {"file_id": fid2, "subject": "ریاضی", "chapter": 0},  # invalid chapter
         {"file_id": 99999, "subject": "ریاضی"},  # missing file
         "not-an-object",
         {"file_id": fid2, "subject": "علوم تجربی", "chapter": 5},
@@ -1327,3 +1335,326 @@ def test_find_server_exe_falls_back_to_meipass_then_none(tmp_path, monkeypatch):
     monkeypatch.setattr(launch_mod.sys, "_MEIPASS", str(unpacked),
                         raising=False)
     assert launch_mod._find_server_exe() == bundled
+
+
+# --- tool bounds, validation, disclosure -------------------------------------
+
+
+def _tags_of(server, fid):
+    rows = server.lib.conn.execute(
+        "SELECT t.name FROM tags t JOIN file_tags ft ON ft.tag_id=t.id "
+        "WHERE ft.file_id=? ORDER BY t.name", (fid,)).fetchall()
+    return [r[0] for r in rows]
+
+
+def _tool_call(server, name, arguments, req_id=501):
+    return server.handle_request({
+        "jsonrpc": "2.0", "id": req_id, "method": "tools/call",
+        "params": {"name": name, "arguments": arguments},
+    })
+
+
+def _tool_payload(server, name, arguments):
+    resp = _tool_call(server, name, arguments)
+    return json.loads(resp["result"]["content"][0]["text"])
+
+
+def test_uninitialised_library_is_a_clear_error_and_creates_nothing(tmp_path):
+    fresh = tmp_path / "fresh-lib"
+    server = DarsPackMcpServer(fresh)
+    try:
+        resp = _tool_call(server, "darspack_get_stats", {})
+        payload = json.loads(resp["result"]["content"][0]["text"])
+        assert "error" in payload
+        assert "not initialised" in payload["error"]
+        assert "desktop app" in payload["error"]
+        assert resp["result"].get("isError") is True
+    finally:
+        server.close()
+    assert not fresh.exists()
+
+
+def test_empty_catalog_file_is_not_seeded(tmp_path):
+    import sqlite3
+
+    root = tmp_path / "empty-lib"
+    root.mkdir()
+    (root / "catalog.db").write_bytes(b"")
+    server = DarsPackMcpServer(root)
+    try:
+        payload = _tool_payload(server, "darspack_list_subjects", {})
+        assert "not initialised" in payload.get("error", "")
+    finally:
+        server.close()
+    conn = sqlite3.connect(root / "catalog.db")
+    try:
+        tables = conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+    finally:
+        conn.close()
+    assert tables == []
+
+
+def test_batch_of_many_write_calls_is_refused_without_transactions(mcp_server, tmp_path):
+    fid = _import_sample(mcp_server, tmp_path, "batch-write.txt")
+    batch = [{
+        "jsonrpc": "2.0", "id": i + 1, "method": "tools/call",
+        "params": {"name": "darspack_classify_file",
+                   "arguments": {"file_id": fid, "subject": "ریاضی"}},
+    } for i in range(100)]
+    resp = mcp_server.handle_request(batch)
+    assert isinstance(resp, dict)
+    assert "error" in resp
+    assert _subject_names(mcp_server) == []
+    unclassified = _tool_payload(mcp_server, "darspack_get_unclassified_files", {})
+    assert any(f["id"] == fid for f in unclassified["files"])
+
+
+def test_batch_mixing_one_write_and_one_read_call_is_refused(mcp_server, tmp_path):
+    fid = _import_sample(mcp_server, tmp_path, "batch-mixed.txt")
+    resp = mcp_server.handle_request([
+        {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+         "params": {"name": "darspack_classify_file",
+                    "arguments": {"file_id": fid, "subject": "ریاضی"}}},
+        {"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+         "params": {"name": "darspack_get_stats", "arguments": {}}},
+    ])
+    assert isinstance(resp, dict) and "error" in resp
+    assert _subject_names(mcp_server) == []
+
+
+def test_batch_over_read_cap_is_refused_and_small_read_batch_works(mcp_server):
+    over = [{
+        "jsonrpc": "2.0", "id": i + 1, "method": "tools/call",
+        "params": {"name": "darspack_get_stats", "arguments": {}},
+    } for i in range(21)]
+    resp = mcp_server.handle_request(over)
+    assert isinstance(resp, dict) and "error" in resp
+
+    small = mcp_server.handle_request([
+        {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+         "params": {"name": "darspack_get_stats", "arguments": {}}},
+        {"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+         "params": {"name": "darspack_list_subjects", "arguments": {}}},
+        {"jsonrpc": "2.0", "id": 3, "method": "tools/call",
+         "params": {"name": "darspack_search_files", "arguments": {}}},
+    ])
+    assert isinstance(small, list) and len(small) == 3
+    assert all("result" in item for item in small)
+
+
+def test_single_write_call_in_a_batch_with_max_items_still_works(mcp_server, tmp_path):
+    fid = _import_sample(mcp_server, tmp_path, "batch-max.txt")
+    items = [{"file_id": fid, "subject": "ریاضی"} for _ in range(200)]
+    resp = mcp_server.handle_request([{
+        "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": {"name": "darspack_batch_classify",
+                   "arguments": {"items": items}},
+    }])
+    assert isinstance(resp, list) and len(resp) == 1
+    payload = json.loads(resp[0]["result"]["content"][0]["text"])
+    assert payload["processed"] == 200
+    assert all(r.get("status") == "success" for r in payload["results"])
+
+
+def test_add_subject_diacritic_only_name_is_an_error(mcp_server):
+    res = _tool_payload(mcp_server, "darspack_add_subject",
+                        {"name": "ًٌّ"})
+    assert "error" in res
+    assert res.get("id") is None
+    assert _subject_names(mcp_server) == []
+
+
+def test_subject_tag_and_year_lengths_follow_core_caps(mcp_server, tmp_path):
+    resp = _tool_call(mcp_server, "darspack_add_subject", {"name": "س" * 121})
+    assert "isError" not in resp["result"]
+    too_long_subject = json.loads(resp["result"]["content"][0]["text"])
+    assert "error" in too_long_subject
+    ok_subject = _tool_payload(
+        mcp_server, "darspack_add_subject", {"name": "س" * 120})
+    assert ok_subject.get("status") == "ok"
+
+    fid = _import_sample(mcp_server, tmp_path, "caps.txt")
+    res = _tool_payload(mcp_server, "darspack_classify_file", {
+        "file_id": fid, "subject": "ریاضی", "tags": ["ت" * 65]})
+    assert "error" in res
+    res = _tool_payload(mcp_server, "darspack_classify_file", {
+        "file_id": fid, "subject": "ریاضی", "note": "ن" * 2001})
+    assert "error" in res
+    res = _tool_payload(mcp_server, "darspack_classify_file", {
+        "file_id": fid, "subject": "ریاضی", "school_year": "۱" * 65})
+    assert "error" in res
+    res = _tool_payload(mcp_server, "darspack_classify_file", {
+        "file_id": fid, "subject": "ریاضی",
+        "tags": [f"برچسب{i}" for i in range(51)]})
+    assert "error" in res
+
+
+def test_classify_tags_absent_keeps_empty_clears_list_replaces(mcp_server, tmp_path):
+    fid = _import_sample(mcp_server, tmp_path, "tags-flow.txt")
+    _tool_payload(mcp_server, "darspack_classify_file", {
+        "file_id": fid, "subject": "ریاضی", "chapter": 3,
+        "tags": ["نهم", "نهایی"]})
+    assert _tags_of(mcp_server, fid) == ["نهایی", "نهم"]
+
+    _tool_payload(mcp_server, "darspack_classify_file", {
+        "file_id": fid, "subject": "علوم تجربی"})
+    assert _tags_of(mcp_server, fid) == ["نهایی", "نهم"]
+
+    _tool_payload(mcp_server, "darspack_classify_file", {
+        "file_id": fid, "subject": "علوم تجربی", "tags": []})
+    assert _tags_of(mcp_server, fid) == []
+
+    _tool_payload(mcp_server, "darspack_classify_file", {
+        "file_id": fid, "subject": "علوم تجربی", "tags": ["فصل سوم"]})
+    assert _tags_of(mcp_server, fid) == ["فصل سوم"]
+
+
+def test_classify_diacritic_subject_changes_nothing_and_says_so(mcp_server, tmp_path):
+    fid = _import_sample(mcp_server, tmp_path, "diacritic.txt")
+    _tool_payload(mcp_server, "darspack_classify_file", {
+        "file_id": fid, "subject": "ریاضی", "chapter": 3})
+    res = _tool_payload(mcp_server, "darspack_classify_file", {
+        "file_id": fid, "subject": "ًٌّ", "chapter": 5})
+    assert res.get("subject_applied") is False
+    assert res.get("subject") == "ریاضی"
+    assert "subject" not in res.get("applied", [])
+    found = _tool_payload(mcp_server, "darspack_search_files",
+                          {"subject": "ریاضی"})
+    assert len(found["results"]) == 1
+    assert found["results"][0]["chapter"] == 5
+
+
+def test_classify_does_not_revert_a_concurrent_edit(mcp_server, tmp_path, monkeypatch):
+    from darspack.core import db as core_db
+
+    fid = _import_sample(mcp_server, tmp_path, "concurrent.txt")
+    _tool_payload(mcp_server, "darspack_classify_file", {
+        "file_id": fid, "subject": "علوم تجربی", "chapter": 3, "kind": "جزوه"})
+    original = core_db.get_or_create
+    state = {"done": False}
+
+    def racing_create(conn, table, name):
+        result = original(conn, table, name)
+        if table == "subjects" and not state["done"]:
+            state["done"] = True
+            conn.execute(
+                "UPDATE files SET chapter=9, kind='کاربرگ' WHERE id=?", (fid,))
+        return result
+
+    monkeypatch.setattr(core_db, "get_or_create", racing_create)
+    res = _tool_payload(mcp_server, "darspack_classify_file", {
+        "file_id": fid, "subject": "ریاضی"})
+    monkeypatch.undo()
+    assert res.get("status") == "success"
+    row = mcp_server.lib.conn.execute(
+        "SELECT chapter, kind FROM files WHERE id=?", (fid,)).fetchone()
+    assert row["chapter"] == 9
+    assert row["kind"] == "کاربرگ"
+
+
+def test_destructive_hints_cover_import_export_and_backup(mcp_server):
+    resp = mcp_server.handle_request(
+        {"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
+    by_name = {tool["name"]: tool for tool in resp["result"]["tools"]}
+    for name in ("darspack_import_file", "darspack_export_package",
+                 "darspack_backup_library", "darspack_trash_file"):
+        assert by_name[name]["annotations"] == {
+            "readOnlyHint": False, "destructiveHint": True}, name
+
+
+def test_export_bound_uses_actual_disk_size(mcp_server, tmp_path, monkeypatch):
+    import darspack.mcp.server as server_mod
+
+    fid = _import_sample(mcp_server, tmp_path, "actual-size.txt",
+                         content="محتوای واقعی بزرگ‌تر از سقف تعیین‌شده در آزمون")
+    mcp_server.lib.conn.execute(
+        "UPDATE files SET size_bytes=1 WHERE id=?", (fid,))
+    mcp_server.lib.conn.commit()
+    monkeypatch.setattr(server_mod, "MAX_EXPORT_BYTES", 10)
+    out_path = tmp_path / "too-big.zip"
+    res = _tool_payload(mcp_server, "darspack_export_package", {
+        "file_ids": [fid], "output_path": str(out_path)})
+    assert "error" in res
+    assert not out_path.exists()
+
+
+def test_export_refuses_to_overwrite_a_non_zip_without_overwrite_flag(
+        mcp_server, tmp_path):
+    fid = _import_sample(mcp_server, tmp_path, "overwrite.txt")
+    out_path = tmp_path / "keep-me.txt"
+    out_path.write_text("precious", encoding="utf-8")
+    res = _tool_payload(mcp_server, "darspack_export_package", {
+        "file_ids": [fid], "output_path": str(out_path)})
+    assert "error" in res
+    assert out_path.read_text(encoding="utf-8") == "precious"
+
+    res = _tool_payload(mcp_server, "darspack_export_package", {
+        "file_ids": [fid], "output_path": str(out_path), "overwrite": True})
+    assert res.get("status") == "success"
+    import zipfile
+    assert zipfile.is_zipfile(out_path)
+
+
+def test_backup_bound_uses_actual_disk_size(mcp_server, tmp_path, monkeypatch):
+    import darspack.mcp.server as server_mod
+
+    _import_sample(mcp_server, tmp_path, "backup-size.txt",
+                   content="محتوای پشتیبان بزرگ‌تر از سقف تعیین‌شده در آزمون")
+    monkeypatch.setattr(server_mod, "MAX_BACKUP_BYTES", 10)
+    out_dir = tmp_path / "backups"
+    res = _tool_payload(mcp_server, "darspack_backup_library",
+                        {"output_dir": str(out_dir)})
+    assert "error" in res
+    assert not list(out_dir.glob("*.zip")) if out_dir.exists() else True
+
+
+def test_backup_returns_the_claimed_path(mcp_server, tmp_path, monkeypatch):
+    import darspack.mcp.server as server_mod
+
+    original = server_mod.backup_library
+
+    def claiming(lib, out_file):
+        claimed = Path(str(out_file)).with_name(
+            Path(str(out_file)).stem + "-claimed.zip")
+        return original(lib, claimed)
+
+    monkeypatch.setattr(server_mod, "backup_library", claiming)
+    out_dir = tmp_path / "claimed"
+    res = _tool_payload(mcp_server, "darspack_backup_library",
+                        {"output_dir": str(out_dir)})
+    assert res.get("status") == "success"
+    assert res["path"].endswith("-claimed.zip")
+    assert Path(res["path"]).is_file()
+
+
+def test_import_refuses_a_dangerous_suffix(mcp_server, tmp_path):
+    src = tmp_path / "program.exe"
+    src.write_bytes(b"not a real program")
+    res = _tool_payload(mcp_server, "darspack_import_file",
+                        {"path": str(src)})
+    assert "error" in res
+    assert "dangerous" in res["error"]
+    stats = _tool_payload(mcp_server, "darspack_get_stats", {})
+    assert stats["file_count"] == 0
+
+
+def test_outputs_do_not_disclose_stored_names(mcp_server, tmp_path):
+    fid = _import_sample(mcp_server, tmp_path, "disclose.txt")
+    preview = _tool_payload(mcp_server, "darspack_preview_file",
+                            {"file_id": fid})
+    assert "stored_name" not in preview
+    search = _tool_payload(mcp_server, "darspack_search_files", {})
+    assert all("stored_name" not in item for item in search["results"])
+    unclassified = _tool_payload(
+        mcp_server, "darspack_get_unclassified_files", {})
+    assert all("stored_name" not in item for item in unclassified["files"])
+
+    _tool_payload(mcp_server, "darspack_trash_file", {"file_id": fid})
+    trash = _tool_payload(mcp_server, "darspack_list_trash", {})
+    assert trash["count"] == 1
+    item = trash["items"][0]
+    assert "stored_name" not in item
+    assert "meta" not in item
+    assert item["trash_name"]
+    assert item["original_name"] == "disclose.txt"

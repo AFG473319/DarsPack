@@ -1,0 +1,8 @@
+# Build-only environment for the PyInstaller build jobs in CI and the
+# release workflow: the runtime pins plus the pinned PyInstaller.
+# Deliberately excludes the test/lint tools (pytest, ruff, PyYAML,
+# pytest-timeout, pytest-cov) — gates run from requirements-dev.txt,
+# packaging runs from this file.
+-r requirements.txt
+
+pyinstaller==6.22.3

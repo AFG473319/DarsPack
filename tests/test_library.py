@@ -353,6 +353,7 @@ def test_restore_duplicate_sha_is_flagged(tmp_path):
             ("doc.pdf", "000002.pdf", "doc", 3,
              sha256_file(src), "2026-11-19T00:00:00"))
         lib.conn.commit()
+        (lib.files_dir / "000002.pdf").write_bytes(b"doc")
         with pytest.raises(ValueError, match="already in the library"):
             lib.restore_trash_file("000001.pdf")
         assert (lib.trash_dir / "000001.pdf").exists()  # still in trash
