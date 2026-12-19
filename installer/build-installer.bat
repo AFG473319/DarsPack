@@ -14,8 +14,8 @@ if not exist dist\DarsPack\DarsPack.exe (
 
 rem A stale exe must never reach the installer: it has to be at least as
 rem new as the version source, the packaging metadata and the spec.
-rem Compare modification timestamps (%~tF) lexicographically — the
-rem batch date/time format for this comparison is YYYY/MM/DD HH:MM.
+rem Compare modification timestamps lexicographically — the batch
+rem date/time format for this comparison is YYYY/MM/DD HH:MM.
 for %%F in ("dist\DarsPack\DarsPack.exe") do set "EXE_TIME=%%~tF"
 for %%M in ("src\darspack\__init__.py" "pyproject.toml" "installer\darspack.spec") do (
   if exist "%%~M" (
