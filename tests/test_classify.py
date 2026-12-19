@@ -138,7 +138,11 @@ def test_classify_saves_all_files_in_one_pass(lib, qapp):
     dlg = ClassifyDialog(None, lib, ids)
     dlg.rows[0][1].setCurrentText("فیزیک")
     dlg.rows[0][2].setValue(5)
-    dlg.rows[0][3].setCurrentText("جزوه")
+    # Select by stored value: the picker's visible label follows the
+    # active language, the catalog value does not.
+    kind_combo = dlg.rows[0][3]
+    idx = kind_combo.findData("جزوه")
+    kind_combo.setCurrentIndex(idx if idx >= 0 else 0)
     dlg.rows[1][1].setCurrentText("هنر")
     dlg._save_all()
     rows = {r["id"]: r for r in lib.conn.execute(
@@ -237,7 +241,11 @@ def test_bulk_kind_chapter_lesson_fill_undecided_rows(lib, qapp):
         "SELECT id FROM files ORDER BY id")]
     dlg = ClassifyDialog(None, lib, ids)
     dlg.rows[0][2].setValue(5)                  # chapter
-    dlg.rows[0][3].setCurrentText("جزوه")       # kind
+    # Select by stored value: the picker's visible label follows the
+    # active language, the catalog value does not.
+    kind_combo = dlg.rows[0][3]
+    idx = kind_combo.findData("جزوه")
+    kind_combo.setCurrentIndex(idx if idx >= 0 else 0)       # kind
     dlg.rows[0][4].setValue(2)                  # lesson
     dlg._bulk_apply("chapter")
     dlg._bulk_apply("kind")

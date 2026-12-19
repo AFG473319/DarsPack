@@ -535,8 +535,13 @@ class DarsPackMcpServer:
             return {"error": "Subject name cannot be empty"}
         if not match_key(name):
             return {"error": "Subject name cannot be empty"}
-        with self.lib.conn:
-            sid = db.get_or_create(self.lib.conn, "subjects", name)
+        try:
+            with self.lib.conn:
+                sid = db.get_or_create(self.lib.conn, "subjects", name)
+        except ValueError:
+            # The core's stricter sanitizer refused the name; surface
+            # that as a tool error, never as an agent-facing exception.
+            return {"error": "Subject name is too long or unusable"}
         if sid is None:
             return {"error": "Subject name cannot be empty"}
         return {"id": sid, "name": name, "status": "ok"}

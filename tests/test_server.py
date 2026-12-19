@@ -326,7 +326,7 @@ def test_upload_crash_leaves_nothing_in_library_root(server, monkeypatch):
         f"http://127.0.0.1:{share.port}"
         f"/api/upload?name={urllib.parse.quote('کرش.pdf')}"
         f"&pin={share.pin}", b"half-written")
-    assert status == 500 and json.loads(reply) == {"error": "internal"}
+    assert status == 500 and reply == {"error": "internal"}
     staged = [p.name for p in Path(lib.root).iterdir()
               if p.name.startswith(("upload-", "darspack-upload-"))]
     assert staged == []            # nothing staged in the library root…
