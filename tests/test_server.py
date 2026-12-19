@@ -320,13 +320,13 @@ def test_upload_crash_leaves_nothing_in_library_root(server, monkeypatch):
     def boom(*args, **kwargs):
         raise RuntimeError("simulated crash mid-import")
     monkeypatch.setattr(importer_module, "import_file", boom)
-    try:
-        _post(f"http://127.0.0.1:{share.port}"
-              f"/api/upload?name={urllib.parse.quote('کرش.pdf')}"
-              f"&pin={share.pin}", b"half-written")
-        assert False, "the simulated crash should surface as a dropped request"
-    except (http.client.RemoteDisconnected, ConnectionError, OSError):
-        pass
+    # A handler failure must be answered (JSON 500), never a dead
+    # request thread or a crash dialog in the windowed build.
+    status, reply = _post(
+        f"http://127.0.0.1:{share.port}"
+        f"/api/upload?name={urllib.parse.quote('کرش.pdf')}"
+        f"&pin={share.pin}", b"half-written")
+    assert status == 500 and json.loads(reply) == {"error": "internal"}
     staged = [p.name for p in Path(lib.root).iterdir()
               if p.name.startswith(("upload-", "darspack-upload-"))]
     assert staged == []            # nothing staged in the library root…

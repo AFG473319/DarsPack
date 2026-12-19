@@ -452,6 +452,10 @@ def import_file(lib, src, meta: dict | None = None,
     # user opted in. A parser bug must never block an import, so any
     # failure just leaves the filename suggestion in charge.
     if detect:
+        # Same vocabulary as the rest of the import flow; detect()
+        # uses it only to make its guesses agree with the dialog.
+        subjects_vocab = (subject_names if subject_names is not None
+                          else _subject_names(conn))
         try:
             detected = detect_mod.detect(
                 detect_mod.sample_text(src), Path(shown_name).stem,

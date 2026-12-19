@@ -137,10 +137,14 @@ def test_card_focus_syncs_table_selection_by_id(tmp_path, qapp, monkeypatch):
         win.lib.close()
 
 
-def test_delete_key_in_card_view_targets_focused_card(tmp_path, qapp):
+def test_delete_key_in_card_view_targets_focused_card(tmp_path, qapp,
+                                                      monkeypatch):
     from PySide6.QtCore import QEvent
     from PySide6.QtGui import QKeyEvent
+    from PySide6.QtWidgets import QMessageBox
 
+    monkeypatch.setattr(QMessageBox, "question",
+                        staticmethod(lambda *a, **k: QMessageBox.Yes))
     lib, win = _cards_window(tmp_path, ("a.pdf", "b.pdf"))
     try:
         win.resize(1100, 800)

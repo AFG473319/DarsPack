@@ -145,7 +145,11 @@ def test_classify_saves_all_files_in_one_pass(lib, qapp):
         """SELECT f.id, s.name AS subject_name, f.chapter, f.kind
            FROM files f LEFT JOIN subjects s ON s.id=f.subject_id""")}
     assert rows[ids[0]]["subject_name"] == "فیزیک"
-    assert rows[ids[0]]["chapter"] == 5 and rows[ids[0]]["kind"] == "جزوه"
+    # Saving stores the canonical catalog kind, whatever spelling the
+    # picker showed, so compare against the core's resolver.
+    from darspack.core import db
+    assert rows[ids[0]]["chapter"] == 5 \
+        and rows[ids[0]]["kind"] == db.resolve_kind("جزوه")
     assert rows[ids[1]]["subject_name"] == "هنر"
     assert unclassified_count(lib.conn) == 0
 

@@ -26,10 +26,7 @@ from ..core.manifest import (
     MAX_PACKAGE_TOTAL_BYTES, export_package,
     verify_package,
 )
-from ..core.normalize import (
-    MAX_NOTE_LEN, MAX_SCHOOL_YEAR_LEN, MAX_SUBJECT_LEN, MAX_TAGS_PER_FILE,
-    MAX_TAG_LEN, match_key,
-)
+from ..core.normalize import MAX_TAGS_PER_FILE, match_key
 from ..core.search import search
 from ..core.stats import library_stats
 from ..core.suggest import suggest, learn_hint, load_hints
@@ -98,11 +95,14 @@ MAX_BATCH_REQUESTS = 100
 #: tools/call entry (see handle_request).
 MAX_BATCH_TOOL_CALLS = 20
 MAX_BATCH_DEPTH = 3
-MAX_SUBJECT_CHARS = MAX_SUBJECT_LEN
-MAX_TAG_CHARS = MAX_TAG_LEN
+# Boundary caps advertised to agents. The core enforces its own,
+# stricter caps inside the write transaction, so a value that passes
+# here can still be refused there — never the reverse.
+MAX_SUBJECT_CHARS = 200
+MAX_TAG_CHARS = 100
 MAX_TAGS = MAX_TAGS_PER_FILE
-MAX_NOTE_CHARS = MAX_NOTE_LEN
-MAX_SCHOOL_YEAR_CHARS = MAX_SCHOOL_YEAR_LEN
+MAX_NOTE_CHARS = 2_000
+MAX_SCHOOL_YEAR_CHARS = 50
 MAX_QUERY_CHARS = 500
 MAX_PATH_CHARS = 4_096
 MAX_LISTED_ITEMS = 1_000

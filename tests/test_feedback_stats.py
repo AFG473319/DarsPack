@@ -699,7 +699,8 @@ def test_submit_keeps_the_dialog_when_both_writes_fail(tmp_path, qapp,
     monkeypatch.setattr(dialogs_module, "queue_pending",
                         lambda parent, payload, mirrored=True: False)
 
-    dlg = FeedbackDialog(parent, {"feedback_endpoint": "https://example.test/fb"})
+    dlg = FeedbackDialog(parent, {"feedback_enabled": True,
+                                  "feedback_endpoint": "https://example.test/fb"})
     dlg.message.setPlainText("متن حفظ‌شده در پنجره")
     dlg._submit()
     assert critical == [tr("fb_buffer_failed")]

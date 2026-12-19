@@ -1908,8 +1908,8 @@ class MainWindow(QMainWindow):
             def _fire_nav_reload() -> None:
                 try:
                     self._reload_nav_subjects()
-                except RuntimeError:
-                    pass        # window already destroyed at teardown
+                except Exception:
+                    pass        # window/library already gone at teardown
 
             nav_timer.timeout.connect(_fire_nav_reload)
             self._nav_reload_timer = nav_timer
