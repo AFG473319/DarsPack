@@ -536,10 +536,9 @@ class Library:
         A tmp_* partial import is deleted (and logged). Anything else
         is a file the user dropped into files/ by hand — it is moved
         to .trash, logged with name, size and SHA, and never deleted
-        silently (M5). A file that cannot be removed or moved — locked
+        silently. A file that cannot be removed or moved — locked
         by another program, antivirus holding a just-copied file — is
-        skipped and logged instead of stopping the app from starting
-        (H4).
+        skipped and logged instead of stopping the app from starting.
         """
         name = p.name
         try:
@@ -1305,7 +1304,7 @@ class Library:
             raise FileNotFoundError(
                 f"Trash file not found: {trash_filename}") from exc
 
-        # Always re-hash the actual file (M7): a trashed file may have
+        # Always re-hash the actual file: a trashed file may have
         # been altered while in trash, and the saved hash would then lie
         # about its content. A file that cannot be read fails loudly
         # here instead of being restored with a wrong hash.
@@ -1394,7 +1393,7 @@ class Library:
                     dest = self._claim_free_stored_name(base_stored, None)
                     placeholder_claimed = True
 
-                    # Resolve the subject now, inside the transaction (M7):
+                    # Resolve the subject now, inside the transaction:
                     # the saved subject_id may point at a subject deleted
                     # since the file was trashed; a missing subject is
                     # recreated by name instead of failing the foreign key.
@@ -1465,7 +1464,7 @@ class Library:
         Returns {"deleted": n, "failed": m, "failed_names": [...]}. A
         file that is open in another program (Windows locks it) is
         skipped instead of aborting the whole purge halfway — the user
-        gets the honest count of what went and what stayed (M6). A
+        gets the honest count of what went and what stayed. A
         file that could not be deleted keeps its metadata, so it stays
         listed in the trash instead of vanishing from the record.
         Names are sanitized to basenames (same traversal guard as
@@ -1555,7 +1554,7 @@ class Library:
         Returns {"deleted": n, "failed": m, "failed_names": [...]}. A
         file that is open in another program (Windows locks it) is
         skipped instead of aborting the whole clear halfway — the user
-        gets the honest count of what went and what stayed (M6). A
+        gets the honest count of what went and what stayed. A
         file that could not be deleted keeps its metadata, so it stays
         listed in the trash instead of vanishing from the record.
         """
