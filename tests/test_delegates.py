@@ -74,6 +74,26 @@ def test_kind_badge_delegate_paint_named_beats_empty():
     assert _alpha_pixels(named) > _alpha_pixels(empty)
 
 
+def test_kind_badge_colour_follows_english_labels(qapp):
+    """English mode paints the localized kind label; the badge colour must
+    still come from the stored kind instead of falling back to «سایر»."""
+    from darspack import i18n
+    from darspack.ui.delegates import KIND_BADGES, canonical_kind
+
+    i18n.set_language("en")
+    try:
+        assert canonical_kind(i18n.tr("kind_exam")) == "نمونه‌سوال"
+        image = _table_render(KindBadgeDelegate(), i18n.tr("kind_exam"))
+        wanted = QColor(KIND_BADGES["نمونه‌سوال"]).rgb()
+        other = QColor(KIND_BADGES["سایر"]).rgb()
+        pixels = [QColor(image.pixel(x, y)).rgb()
+                  for x in range(image.width()) for y in range(image.height())]
+        assert wanted in pixels
+        assert other not in pixels
+    finally:
+        i18n.set_language("fa")
+
+
 def test_keycap_delegate_paint_draws_the_keycap():
     assert _alpha_pixels(_table_render(KeycapDelegate(), "Ctrl+Z")) > 0
 

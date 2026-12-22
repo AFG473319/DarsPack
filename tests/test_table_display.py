@@ -3,7 +3,7 @@ import os
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PySide6.QtWidgets import QApplication
+from PySide6.QtWidgets import QApplication, QLabel
 
 from darspack.ui.main_window import (
     TableSortItem, chapter_lesson_display, MainWindow,
@@ -141,6 +141,42 @@ def test_english_mode_cells_have_no_persian_digits(tmp_path, qapp):
                 assert "1405-1406" in year_texts
                 assert not any(ch in PERSIAN_DIGITS
                                for t in year_texts for ch in t)
+            finally:
+                win.lib.close()
+                win.close()
+                win.deleteLater()
+                QApplication.processEvents()
+    finally:
+        i18n.set_language("fa")
+
+
+def test_english_year_column_and_card_chips_fit(tmp_path, qapp):
+    """In English mode the Latin school year must not elide and the card
+    kind chip must show the translated label with its stored-kind colour."""
+    from darspack import i18n
+    from darspack.ui.delegates import KIND_BADGES
+
+    i18n.set_language("en")
+    try:
+        with Library(tmp_path / "lib") as lib:
+            src = tmp_path / "notes.pdf"
+            src.write_bytes(b"notes")
+            import_file(lib, src, meta={"school_year": "1405-1406",
+                                        "kind": "نمونه‌سوال"})
+            win = MainWindow(lib.root,
+                             {"language": "en", "font_size": 10,
+                              "library": str(lib.root)},
+                             tmp_path / "settings.json")
+            try:
+                win.refresh()
+                fm = win.table.fontMetrics()
+                assert win.table.columnWidth(6) >= fm.horizontalAdvance(
+                    "1405-1406") + 8
+                win._set_view_mode("cards")
+                card_chips = win.findChildren(QLabel, "CardKindChip")
+                assert [w.text() for w in card_chips] == [i18n.tr("kind_exam")]
+                assert all(f"color: {KIND_BADGES['نمونه‌سوال']}" in w.styleSheet()
+                           for w in card_chips)
             finally:
                 win.lib.close()
                 win.close()

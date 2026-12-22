@@ -587,9 +587,10 @@ def read_manifest(zip_path) -> list[dict]:
             raise KeyError("manifest.json is abnormally large")
         try:
             manifest = json.loads(zf.read("manifest.json").decode("utf-8"))
-        except ValueError as exc:
+        except (ValueError, RecursionError) as exc:
             # Includes hostile numbers (a 10000-digit int trips the
-            # int-conversion limit as a plain ValueError).
+            # int-conversion limit as a plain ValueError) and deeply
+            # nested JSON (RecursionError).
             raise KeyError("corrupt manifest.json") from exc
     if not isinstance(manifest, dict) or manifest.get("format") != FORMAT:
         raise KeyError("not a darspack package manifest")
@@ -705,7 +706,7 @@ def verify_package(zip_path, progress=None, cancel=None) -> VerifyReport:
             manifest = json.loads(zf.read("manifest.json").decode("utf-8"))
         except KeyError:
             return VerifyReport(False, ["manifest.json در بسته نیست — بسته معتبر نیست"])
-        except (ValueError, UnicodeDecodeError,
+        except (ValueError, UnicodeDecodeError, RecursionError,
                 zipfile.BadZipFile, zlib.error, EOFError, RuntimeError, OSError):
             return VerifyReport(False, ["manifest.json مخدوش است — بسته معتبر نیست"])
 

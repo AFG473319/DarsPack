@@ -282,6 +282,20 @@ def make_year_combo(current: str | None) -> QComboBox:
     return combo
 
 
+def _set_spinbox_value(spin: QSpinBox, value) -> None:
+    """Clamp an untrusted catalog value into a QSpinBox's 32-bit range.
+
+    A hand-edited or corrupted catalog can hold chapter/lesson beyond
+    Qt's signed-int range; QSpinBox.setValue would raise OverflowError
+    and open a crash dialog on the edit/classify screen.
+    """
+    try:
+        number = int(value or 0)
+    except (TypeError, ValueError, OverflowError):
+        number = spin.minimum()
+    spin.setValue(max(spin.minimum(), min(spin.maximum(), number)))
+
+
 def make_spinbox(minimum: int = 0, maximum: int = 40, special_value: str = "—") -> QSpinBox:
     """A number field that renders ۰-۹ in the Persian UI."""
     spin = _PersianSpinBox()
@@ -1645,10 +1659,10 @@ class ClassifyDialog(QDialog):
         header = self.table.horizontalHeader()
         header.setStretchLastSection(False)
         header.setSectionResizeMode(0, QHeaderView.Stretch)
-        for col, width in ((1, 165), (2, 86), (3, 128),
+        for col, width in ((1, 165), (2, 86), (3, 152),
                            (4, 86), (5, 150), (6, 160)):
             header.setSectionResizeMode(col, QHeaderView.Interactive)
-            self.table.setColumnWidth(col, width)
+            self.table.setColumnWidth(col, theme.scaled_int(width))
         name_align = Qt.AlignLeading | Qt.AlignVCenter
         for col in range(len(headers)):
             hi = self.table.horizontalHeaderItem(col)
@@ -1709,6 +1723,9 @@ class ClassifyDialog(QDialog):
                           ("lesson", "bulk_lesson")):
             btn = QPushButton(tr(key))
             btn.setObjectName("BulkBtn")
+            # Narrow screens cap the dialog width and elide these labels;
+            # the full action stays readable on hover.
+            btn.setToolTip(btn.text())
             btn.clicked.connect(lambda _, a=attr: self._bulk_apply(a))
             bulk_layout.addWidget(btn)
         bulk_layout.addStretch(1)
@@ -1853,7 +1870,7 @@ class ClassifyDialog(QDialog):
             # Wide spinbox range: typed chapter/lesson numbers pass
             # through as-is instead of being silently clamped at 40.
             chapter = make_spinbox(0, 999)
-            chapter.setValue(values["chapter"] or 0)
+            _set_spinbox_value(chapter, values["chapter"])
             chapter_wrap = _wrap_table_widget(chapter)
             self.table.setCellWidget(r, 2, chapter_wrap)
 
@@ -1862,7 +1879,7 @@ class ClassifyDialog(QDialog):
             self.table.setCellWidget(r, 3, kind_wrap)
 
             lesson = make_spinbox(0, 999)
-            lesson.setValue(values["lesson"] or 0)
+            _set_spinbox_value(lesson, values["lesson"])
             lesson_wrap = _wrap_table_widget(lesson)
             self.table.setCellWidget(r, 4, lesson_wrap)
 
@@ -1987,7 +2004,7 @@ class ClassifyDialog(QDialog):
                     widget.setCurrentText(value)
             else:                      # chapter / lesson spinboxes
                 if widget.value() == self._BULK_EMPTY[attr]:
-                    widget.setValue(value)
+                    _set_spinbox_value(widget, value)
 
     def _learn_tokens(self, fid: int, subject_name: str,
                       subject_keys: set[str]) -> None:
@@ -2524,14 +2541,14 @@ class MetadataDialog(QDialog):
 
         # Wide range: typed values pass through instead of clamping.
         self.chapter = make_spinbox(0, 999)         # 0 = no chapter
-        self.chapter.setValue(self.row["chapter"] or 0)
+        _set_spinbox_value(self.chapter, self.row["chapter"])
 
         self.kind = make_kind_combo(self.row["kind"])
 
         # A3b: درس (lesson) is a separate number from فصل (chapter) —
         # either, both, or neither may be set (design decision).
         self.lesson = make_spinbox(0, 999)
-        self.lesson.setValue(self.row["lesson"] or 0)
+        _set_spinbox_value(self.lesson, self.row["lesson"])
 
         self.year = make_year_combo(self.row["school_year"])
 
@@ -3220,7 +3237,7 @@ class SettingsDialog(QDialog):
                 return
             try:
                 path.mkdir(parents=True, exist_ok=True)
-            except OSError:
+            except (OSError, ValueError):
                 QMessageBox.warning(
                     self, tr("settings_title"),
                     tr("settings_lib_mkdir_failed"))
@@ -3308,10 +3325,12 @@ class ShareDialog(QDialog):
         self.on_close = on_close
         self._closed_notified = False
         self._stop_requested = False
+        self._qr_host = None
         self.setWindowTitle(tr("share_title"))
-        # Tall content (PIN, URLs, QR) lives in a scroll area: on short
+        # Tall content (PIN, URLs) lives in a scroll area: on short
         # windows the card used to overflow the screen with the stop
-        # buttons unreachable. The scroll area owns the overflow and
+        # buttons unreachable. The scroll area owns the overflow, while
+        # the scannable QR and the exit row stay pinned below it and
         # _fit_to_screen caps the dialog itself to the screen.
         content = QWidget(self)
         content.setAutoFillBackground(False)
@@ -3537,8 +3556,16 @@ class ShareDialog(QDialog):
                 qr_cap = QLabel(tr("qr_caption"))
                 qr_cap.setObjectName("DialogHint")
                 qr_cap.setAlignment(Qt.AlignCenter)
-                layout.addWidget(qr_cap)
-                layout.addWidget(card, 0, Qt.AlignCenter)
+                # The QR stays OUTSIDE the scroll area, above the exit row:
+                # on short displays a clipped QR cannot be scanned, while
+                # the PIN / URL text above it can scroll safely.
+                qr_host = QVBoxLayout()
+                qr_host.setContentsMargins(0, 2, 0, 0)
+                qr_host.setSpacing(6)
+                qr_host.addWidget(qr_cap, 0, Qt.AlignCenter)
+                qr_host.addWidget(card, 0, Qt.AlignCenter)
+                outer_layout.addLayout(qr_host)
+                self._qr_host = qr_host
             except Exception:
                 # A build without the qrcode dependency (it is bundled by
                 # static analysis of this lazy import, so a stripped venv
@@ -3582,6 +3609,7 @@ class ShareDialog(QDialog):
         stop_row.addWidget(stop)
         stop_row.addStretch(1)
         outer_layout.addLayout(stop_row)
+        self._stop_row = stop_row
         polish_dialog(self, 440)
         self._fit_to_screen()
 
@@ -3598,20 +3626,28 @@ class ShareDialog(QDialog):
         self.setMaximumWidth(max_w)
         self.setMaximumHeight(max_h)
         # Open tall enough to show the PIN and the scannable QR together;
-        # only a genuinely short screen forces those into the scroll area.
-        self.setMinimumHeight(min(640, max_h))
+        # only a genuinely short screen forces the upper text to scroll.
+        self.setMinimumHeight(min(520, max_h))
         hint = self.sizeHint()
-        # The scroll area's own hint is only its viewport; the natural
-        # height is the content's, so the dialog opens full-height on
-        # tall screens and caps (scrolling) only on short ones.
+        # The scroll area's own hint is only its viewport; sum the natural
+        # heights of the scroll content and the fixed QR / exit rows so a
+        # tall screen opens at full content height and a short one caps.
         desired_h = hint.height()
         scroll = self.findChild(QScrollArea)
+        outer = self.layout()
         if scroll is not None and scroll.widget() is not None:
-            outer = self.layout()
+            parts = [scroll.widget().sizeHint().height()]
+            fixed = getattr(self, "_qr_host", None)
+            if fixed is not None:
+                parts.append(fixed.sizeHint().height())
+            stop_row = getattr(self, "_stop_row", None)
+            if stop_row is not None:
+                parts.append(stop_row.sizeHint().height())
             margins = outer.contentsMargins() if outer is not None else None
             extra = (margins.top() + margins.bottom()) if margins else 0
-            desired_h = max(desired_h,
-                            scroll.widget().sizeHint().height() + extra)
+            spacing = outer.spacing() * max(0, outer.count() - 1) \
+                if outer is not None else 0
+            desired_h = max(desired_h, sum(parts) + extra + spacing + 6)
         self.resize(min(max(hint.width(), self.minimumWidth()), max_w),
                     min(max(desired_h, self.minimumHeight()), max_h))
 
@@ -4166,7 +4202,9 @@ def _safe_trash_item(item) -> dict:
         original = trash_name
     try:
         size = int(item.get("size") or 0)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
+        # A hand-edited sidecar can hold 1e400 (int(inf) raises
+        # OverflowError); an out-of-range size falls back to 0.
         size = 0
     subject = item.get("subject_name")
     return {
@@ -4539,7 +4577,7 @@ class ExamPackDialog(QDialog):
         self.table.setColumnWidth(0, 42)
         header.sectionClicked.connect(self._on_header_clicked)
         header.setSectionResizeMode(1, QHeaderView.Stretch)
-        for col, width in ((2, 105), (3, 92), (4, 74), (5, 72)):
+        for col, width in ((2, 105), (3, 112), (4, 74), (5, 72)):
             header.setSectionResizeMode(col, QHeaderView.Fixed)
             self.table.setColumnWidth(col, width)
         name_align = Qt.AlignLeading | Qt.AlignVCenter
@@ -4617,7 +4655,8 @@ class ExamPackDialog(QDialog):
             sub_item.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable)
             self.table.setItem(i, 2, sub_item)
 
-            kind_item = QTableWidgetItem(r["kind"] or "—")
+            kind_item = QTableWidgetItem(
+                _kind_display(r["kind"]) if r["kind"] else "—")
             kind_item.setTextAlignment(Qt.AlignCenter)
             kind_item.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable)
             self.table.setItem(i, 3, kind_item)

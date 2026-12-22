@@ -764,3 +764,15 @@ def test_import_package_refuses_when_disk_cannot_hold_it(tmp_path,
     with Library(tmp_path / "receiver") as lib:
         with pytest.raises(ValueError, match="فضای خالی"):
             import_package(lib, pkg)
+
+
+def test_deeply_nested_manifest_is_refused_without_crashing(tmp_path):
+    from darspack.core.manifest import read_manifest, verify_package
+
+    pkg = tmp_path / "nested.zip"
+    payload = ("[" * 2000 + "]" * 2000).encode("ascii")
+    with zipfile.ZipFile(pkg, "w") as zf:
+        zf.writestr("manifest.json", payload)
+    with pytest.raises(KeyError):
+        read_manifest(pkg)
+    assert not verify_package(pkg).ok

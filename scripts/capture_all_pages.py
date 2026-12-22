@@ -30,6 +30,13 @@ class DummyServer:
     def __init__(self, pin=481920, port=8765):
         self.pin = pin
         self.port = port
+        self.read_only = True
+
+    def is_running(self):
+        return True
+
+    def rotate_pin(self):
+        self.pin = 481921
 
 
 def generate_all_screenshots(out_dir: Path):

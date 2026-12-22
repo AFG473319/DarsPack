@@ -13,7 +13,26 @@ from PySide6.QtWidgets import (
 )
 
 from .. import i18n
+from ..i18n import tr
 from . import theme
+
+# Canonical stored kind -> i18n label key, shared with the main window and
+# the dialogs so every badge resolves the same colour in either language.
+KIND_LABEL_KEYS = {
+    "جزوه": "kind_note",
+    "نمونه‌سوال": "kind_exam",
+    "کاربرگ": "kind_worksheet",
+    "تکلیف": "kind_homework",
+    "سایر": "kind_other",
+}
+
+
+def canonical_kind(text: str) -> str:
+    """Resolve a badge's displayed label back to its stored kind key."""
+    for canonical, label_key in KIND_LABEL_KEYS.items():
+        if text == tr(label_key):
+            return canonical
+    return text
 
 # Kind colours are EXACTLY darspack-mobile's kindColors
 # (darspack-mobile/src/ui/theme.ts): the mobile badge paints the text in
@@ -170,7 +189,9 @@ class KindBadgeDelegate(QStyledItemDelegate):
         if not text:
             return
         badges = kind_badges()
-        foreground = badges.get(text, badges["سایر"])
+        # Cells carry the localized kind label; the colour map is keyed by
+        # stored Persian values, so resolve the label before looking up.
+        foreground = badges.get(canonical_kind(text), badges["سایر"])
         painter.save()
         painter.setRenderHint(QPainter.Antialiasing)
         # Paint with the cell's font (the app font scaled by the setting)

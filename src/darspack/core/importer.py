@@ -527,12 +527,18 @@ def import_file(lib, src, meta: dict | None = None,
         stored_sha = sha256_file(tmp)
         stored_size = tmp.stat().st_size
     except OSError as exc:
-        tmp.unlink(missing_ok=True)
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
         return ImportResult("error",
                             f"{shown_name}: {exc.__class__.__name__}",
                             path=src)
     if stored_sha != sha or stored_size != size:
-        tmp.unlink(missing_ok=True)
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
         return ImportResult(
             "error",
             f"«{shown_name}» هنگام کپی تغییر کرد و وارد نشد",
