@@ -5,8 +5,10 @@ The metadata dialog crashed on open when the file had no subject
 column is missing). These tests would have caught it.
 """
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
+from PySide6.QtWidgets import QPushButton
 
 from darspack.core.importer import import_file
 from darspack.core.library import Library
@@ -1395,5 +1397,99 @@ def test_metadata_dialog_save_on_a_locked_db_warns_and_stays(
         dlg._save()
         assert boxes == ["warn"]
         assert dlg.result() != QDialog.Accepted
+    finally:
+        dlg.deleteLater()
+
+
+def test_share_dialog_qr_stays_fully_visible_on_short_screen(qapp):
+    """The QR is the quickest way onto the phone; a clipped QR is
+    unscannable. It lives outside the scroll area, above the exit row."""
+    from PySide6.QtWidgets import QFrame
+
+    from darspack.ui.dialogs import ShareDialog
+
+    server = SimpleNamespace(pin="123456", port=8765,
+                             is_running=lambda: True)
+    dlg = ShareDialog(None, server, ["http://192.168.1.5:8765/"],
+                      on_close=lambda: None)
+    try:
+        dlg.show()
+        qapp.processEvents()
+        card = dlg.findChild(QFrame, "QrCard")
+        assert card is not None
+        bottom = dlg.mapFromGlobal(card.mapToGlobal(card.rect().bottomRight()))
+        top = dlg.mapFromGlobal(card.mapToGlobal(card.rect().topLeft()))
+        assert dlg.rect().contains(top)
+        assert dlg.rect().contains(bottom)
+    finally:
+        dlg._poll_timer.stop()
+        dlg.deleteLater()
+        qapp.processEvents()
+
+
+def test_dialogs_survive_out_of_range_chapter_and_lesson(lib_with_file, qapp):
+    """A corrupted catalog with chapter/lesson beyond Qt's int range must
+    not raise OverflowError when the edit or classify dialog opens."""
+    from darspack.ui.dialogs import ClassifyDialog, MetadataDialog
+
+    lib, file_id, _ = lib_with_file
+    with lib.conn:
+        lib.conn.execute(
+            "UPDATE files SET chapter=?, lesson=? WHERE id=?",
+            (10 ** 18, 10 ** 18, file_id))
+    meta = MetadataDialog(None, lib, file_id)
+    try:
+        assert meta.chapter.value() == 999
+        assert meta.lesson.value() == 999
+    finally:
+        meta.deleteLater()
+    classify = ClassifyDialog(None, lib, [file_id])
+    try:
+        assert classify.rows[0][2].value() == 999
+        assert classify.rows[0][4].value() == 999
+    finally:
+        classify.deleteLater()
+
+
+def test_safe_trash_item_survives_infinite_size(qapp):
+    from darspack.ui.dialogs import _safe_trash_item
+
+    row = _safe_trash_item({"trash_name": "a.pdf", "size": 1e400})
+    assert row["size"] == 0
+
+
+def test_classify_kind_combo_and_bulk_help_in_english(lib_with_file, qapp):
+    from darspack import i18n
+    from darspack.ui.dialogs import ClassifyDialog
+
+    lib, file_id, tmp = lib_with_file
+    src = tmp / "second.pdf"
+    src.write_bytes(b"second")
+    second_id = import_file(lib, src).file_id
+    i18n.set_language("en")
+    try:
+        dlg = ClassifyDialog(None, lib, [file_id, second_id])
+        try:
+            fm = dlg.table.fontMetrics()
+            assert dlg.table.columnWidth(3) >= fm.horizontalAdvance(
+                i18n.tr("kind_exam")) + 20
+            bullets = dlg.findChildren(QPushButton, "BulkBtn")
+            assert bullets and all(b.toolTip() == b.text() for b in bullets)
+        finally:
+            dlg.deleteLater()
+    finally:
+        i18n.set_language("fa")
+
+
+def test_settings_dialog_rejects_nul_library_path_without_crashing(qapp):
+    from darspack.ui.dialogs import SettingsDialog
+
+    settings = {"language": "fa", "font_size": 10}
+    settings_path = Path("unused-settings.json")
+    dlg = SettingsDialog(None, settings, settings_path)
+    try:
+        dlg.library.setText("C:\\temp\\bad\x00library")
+        dlg._save()
+        assert settings.get("library") is None
     finally:
         dlg.deleteLater()

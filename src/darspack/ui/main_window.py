@@ -35,7 +35,8 @@ from ..core.search import search as catalog_search
 from ..i18n import tr
 from . import dialogs, icons, theme, motion
 from .delegates import (FileNameDelegate, FileNameLabel, HoverRowDelegate,
-                        KindBadgeDelegate, RowHover, kind_badge_qss)
+                        KIND_LABEL_KEYS, KindBadgeDelegate, RowHover,
+                        kind_badge_qss)
 from .flow_layout import FlowLayout
 from .smooth_scroll import enable_smooth_scroll
 from .user_errors import ensure_zip_suffix, needs_open_confirmation
@@ -247,15 +248,6 @@ def capped_minimum_size(avail_width: int, avail_height: int,
     """
     return (min(want_width, max(320, int(avail_width) - margin)),
             min(want_height, max(240, int(avail_height) - margin)))
-
-
-KIND_LABEL_KEYS = {
-    "جزوه": "kind_notes",
-    "نمونه‌سوال": "kind_exam",
-    "کاربرگ": "kind_worksheet",
-    "تکلیف": "kind_assignment",
-    "سایر": "kind_other",
-}
 
 
 def kind_display(kind) -> str:
@@ -648,10 +640,13 @@ class MainWindow(QMainWindow):
         header.setStretchLastSection(False)
         header.setMinimumSectionSize(80)
         header.setSectionResizeMode(0, QHeaderView.Stretch)
-        for col, width in ((1, 132), (2, 150), (3, 96),
-                           (4, 80), (5, 112), (6, 82)):
+        # Year needs room for the Latin «1405-1406» in English mode;
+        # every width is re-scaled in apply_font_metrics for large fonts.
+        self._table_col_widths = {1: 132, 2: 150, 3: 96,
+                                  4: 80, 5: 112, 6: 120}
+        for col, width in self._table_col_widths.items():
             header.setSectionResizeMode(col, QHeaderView.Interactive)
-            self.table.setColumnWidth(col, width)
+            self.table.setColumnWidth(col, theme.scaled_int(width))
         self._sort_orders: dict[int, Qt.SortOrder] = {}
         header.setSortIndicator(5, Qt.DescendingOrder)
         header.setSortIndicatorShown(True)
@@ -1061,12 +1056,15 @@ class MainWindow(QMainWindow):
         for btn in (self.packages_button, self.duplicates_button,
                     self.share_button):
             btn.setFixedHeight(theme.scaled_int(30))
-        # Main table rows: grown text needs taller rows, now and later.
+        # Main table rows and columns: grown text needs taller rows and
+        # wider cells, or a year / size / kind label gets elided.
         row_h = theme.scaled_int(theme.METRICS["row_height"])
         header = self.table.verticalHeader()
         header.setDefaultSectionSize(row_h)
         for row in range(self.table.rowCount()):
             header.resizeSection(row, row_h)
+        for col, base_w in getattr(self, "_table_col_widths", {}).items():
+            self.table.setColumnWidth(col, theme.scaled_int(base_w))
 
     def statusBar(self) -> QStatusBar:
         """Keep the status bar scoped to the canvas so the NavRail runs full height."""
@@ -1411,10 +1409,11 @@ class MainWindow(QMainWindow):
                 s_chip.setObjectName("CardSubjChip")
                 chips_row.addWidget(s_chip)
 
-            kind_text = row["kind"] or tr("kind_other")
+            stored_kind = row["kind"] or "سایر"
+            kind_text = kind_display(stored_kind)
             k_chip = QLabel(kind_text)
             k_chip.setObjectName("CardKindChip")
-            k_chip.setStyleSheet(kind_badge_qss(kind_text))
+            k_chip.setStyleSheet(kind_badge_qss(stored_kind))
             chips_row.addWidget(k_chip)
             chips_row.addStretch(1)
             c_layout.addLayout(chips_row)
