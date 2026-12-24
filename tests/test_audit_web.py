@@ -688,3 +688,70 @@ def test_drop_one_pending_removes_only_one_match():
     remaining = fc.drop_one_pending(entries, payload)
     assert len(remaining) == 2
     assert remaining[0]["payload"] == payload
+
+
+# --- share server: declared bounds that must actually be enforced ----------
+
+def test_bind_host_is_honored_and_advertised(tmp_path):
+    with Library(tmp_path / "lib") as lib:
+        share = ShareServer(str(lib.root), bind_host="127.0.0.1")
+        urls = share.start(ttl_seconds=0)
+        try:
+            assert share._httpd.server_address[0] == "127.0.0.1"
+            assert urls == [f"http://127.0.0.1:{share.port}/"]
+        finally:
+            share.stop()
+
+
+def test_read_rate_limit_enforced_on_api_reads(tmp_path):
+    with Library(tmp_path / "lib") as lib:
+        share = ShareServer(str(lib.root), read_rate_limit=3)
+        share.start(ttl_seconds=0)
+        try:
+            codes = [_get(share, f"/api/search?q=&pin={share.pin}")[0]
+                     for _ in range(5)]
+            assert codes == [200, 200, 200, 429, 429]
+            # static client assets stay unthrottled so the page can load
+            assert _get(share, "/index.html")[0] == 200
+        finally:
+            share.stop()
+
+
+def test_failed_uploads_refund_session_quota(tmp_path):
+    """A rejected sync-upload (sha mismatch) must not consume the
+    session's upload quota — only committed imports are charged."""
+    with Library(tmp_path / "lib") as lib:
+        share = ShareServer(str(lib.root), session_upload_limit=2,
+                            write_rate_limit=100)
+        share.start(ttl_seconds=0)
+        try:
+            for name in ("a.pdf", "b.pdf"):
+                status, reply, _ = _post(
+                    share,
+                    f"/api/sync-upload?pin={share.pin}&name={name}"
+                    f"&sha256={'0' * 64}",
+                    b"wrong-content")
+                assert status == 400 and reply["error"] == "sha mismatch"
+            assert _post(share, f"/api/upload?pin={share.pin}&name=ok1.pdf",
+                         b"good one")[0] == 200
+            assert _post(share, f"/api/upload?pin={share.pin}&name=ok2.pdf",
+                         b"good two")[0] == 200
+            status, reply, _ = _post(
+                share, f"/api/upload?pin={share.pin}&name=ok3.pdf",
+                b"good three")
+            assert status == 429 and reply == {"error": "quota"}
+        finally:
+            share.stop()
+
+
+def test_upload_rejects_windows_trailing_dot_executable(tmp_path):
+    with Library(tmp_path / "lib") as lib:
+        share = ShareServer(str(lib.root))
+        share.start(ttl_seconds=0)
+        try:
+            status, reply, _ = _post(
+                share, f"/api/upload?pin={share.pin}&name=evil.exe.",
+                b"MZbytes")
+            assert status == 415 and reply == {"error": "type"}
+        finally:
+            share.stop()

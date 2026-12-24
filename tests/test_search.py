@@ -4,7 +4,7 @@ import pytest
 from darspack.core import db
 from darspack.core.library import Library
 from darspack.core.normalize import match_key
-from darspack.core.search import _tokens, search
+from darspack.core.search import _tokens, search, search_total
 
 
 @pytest.fixture()
@@ -427,3 +427,11 @@ def test_kind_words_match_despite_zwnj_in_stored_kind(lib):
                for r in search(lib.conn, "سوال"))
     assert any(r["original_name"] == "x.pdf"
                for r in search(lib.conn, "نمونه"))
+
+
+def test_search_tolerates_non_string_query_and_negative_limit(lib):
+    """A hostile caller must not crash search() with TypeError, and a
+    negative LIMIT must not become SQLite's unbounded scan."""
+    assert len(search(lib.conn, 123)) == len(search(lib.conn, ""))
+    assert search(lib.conn, "", limit=-1) == []
+    assert search_total(lib.conn, 123) == search_total(lib.conn, "")

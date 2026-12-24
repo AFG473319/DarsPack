@@ -794,6 +794,40 @@ def test_share_dialog_rotate_pin_keeps_latin_digits(lib_with_file, qapp):
     assert "۶۵۴۳۲۱" not in pin_label.text()
 
 
+def test_share_dialog_pin_is_fully_visible_when_viewport_is_squeezed(qapp):
+    """On a short screen (or after adjustSize shrinks the card), the
+    pinned QR + exit rows squeeze the scroll viewport. The six-digit PIN
+    must still be scrolled fully into view on first render, not clipped
+    in half by the viewport edge."""
+    import types
+    from PySide6.QtWidgets import QLabel, QScrollArea
+    from darspack.ui.dialogs import ShareDialog
+
+    server = types.SimpleNamespace(
+        pin="481920", port=8765, is_running=lambda: True)
+    dlg = ShareDialog(None, server,
+                      ["http://192.168.1.5:8765/?pin=481920"],
+                      on_close=lambda: None)
+    try:
+        dlg.show()
+        qapp.processEvents()
+        dlg.adjustSize()        # what the capture harness does
+        dlg._ensure_pin_visible()
+        qapp.processEvents()
+        scroll = dlg.findChild(QScrollArea)
+        pin = dlg.findChild(QLabel, "PinDigits")
+        assert scroll is not None and pin is not None
+        # content.y() is negative the scroll offset; add it to the
+        # PIN's content-relative y to get its viewport position.
+        top = pin.geometry().y() + scroll.widget().geometry().y()
+        bottom = top + pin.geometry().height()
+        assert 0 <= top and bottom <= scroll.viewport().height(), (
+            f"PIN y={top}..{bottom} clipped by viewport "
+            f"height={scroll.viewport().height()}")
+    finally:
+        dlg.close()
+
+
 def test_bulk_edit_subject_db_locked_shows_warning_not_crash(lib_with_file, qapp, monkeypatch):
     import sqlite3
     from darspack.core import db

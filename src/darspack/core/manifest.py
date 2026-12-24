@@ -800,6 +800,15 @@ def verify_package(zip_path, progress=None, cancel=None) -> VerifyReport:
                 problems.append(f"رکورد نامعتبر در فهرست بسته: {name}")
                 listed.add(arc)
                 continue
+            # The display name in the manifest sets the stored file's
+            # extension on import, so a safe member path with a dangerous
+            # display name (files/safe.pdf + name «evil.exe») must be
+            # refused here as well as on the member path.
+            if has_dangerous_suffix(clean["name"]):
+                problems.append(
+                    f"فایل اجرایی یا اسکریپتی در بسته است: {clean['name']}")
+                listed.add(arc)
+                continue
             reason = member_path_problem(arc)
             if reason is not None:
                 problems.append(
@@ -873,8 +882,12 @@ def verify_extracted(entries, base_dir) -> VerifyReport:
         if reason is not None:
             problems.append(f"نام فایل در ویندوز معتبر نیست: {arc}")
             continue
-        if not arc.startswith("files/") or has_dangerous_suffix(arc):
+        if not arc.startswith("files/"):
             problems.append(f"مسیر فایل خارج از پوشه‌ی files/ است: {name}")
+            continue
+        if has_dangerous_suffix(arc) or has_dangerous_suffix(
+                str(entry.get("name") or "")):
+            problems.append(f"فایل اجرایی یا اسکریپتی در بسته است: {name}")
             continue
         staged = base.joinpath(*arc.split("/"))
         try:
@@ -918,12 +931,14 @@ def _restore_package_fields(conn, entry: dict, file_id: int) -> None:
 
 
 def _fill_blank_fields(conn, entry: dict, file_id: int) -> None:
-    """Fill only the blank fields of an already-present file from the
-    package (note, subject, teacher, tags). A non-empty local value
-    is never overwritten, and file names never merge."""
+    """Fill only a duplicate row's blank note and legacy teacher.
+
+    Subject and tags stay pre-fill only, exactly as on a fresh import:
+    categorizing belongs to the user, so re-importing a package must
+    never silently classify a file the user left in «بدون درس»."""
     from . import db as dbmod
     row = conn.execute(
-        "SELECT subject_id, teacher_id FROM files WHERE id=?",
+        "SELECT teacher_id FROM files WHERE id=?",
         (file_id,)).fetchone()
     if row is None:
         return
@@ -933,11 +948,6 @@ def _fill_blank_fields(conn, entry: dict, file_id: int) -> None:
         if current is not None and not (current["note"] or "").strip():
             conn.execute("UPDATE files SET note=? WHERE id=?",
                          (entry["note"], file_id))
-    if row["subject_id"] is None and entry.get("subject"):
-        subject_id = dbmod.get_or_create(conn, "subjects", entry["subject"])
-        if subject_id is not None:
-            conn.execute("UPDATE files SET subject_id=? WHERE id=?",
-                         (subject_id, file_id))
     teacher = entry.get("teacher")
     if teacher and row["teacher_id"] is None \
             and _has_column(conn, "files", "teacher_id"):
@@ -945,17 +955,6 @@ def _fill_blank_fields(conn, entry: dict, file_id: int) -> None:
         if teacher_id is not None:
             conn.execute("UPDATE files SET teacher_id=? WHERE id=?",
                          (teacher_id, file_id))
-    if entry.get("tags"):
-        existing = {r["name"] for r in conn.execute(
-            """SELECT t.name FROM tags t JOIN file_tags ft
-               ON ft.tag_id = t.id WHERE ft.file_id=?""", (file_id,))}
-        for tag in entry["tags"]:
-            if tag not in existing:
-                tag_id = dbmod.get_or_create(conn, "tags", tag)
-                if tag_id is not None:
-                    conn.execute(
-                        "INSERT OR IGNORE INTO file_tags(file_id, tag_id) "
-                        "VALUES (?,?)", (file_id, tag_id))
     conn.commit()
 
 
@@ -998,7 +997,7 @@ def import_package(lib, zip_path, keep_duplicate: bool = False,
     the whole import (ValueError) with nothing imported and the
     staging folder discarded; then import each staged file through
     the normal importer with its manifest metadata (subject/tags as
-    pre-fill only for new files; note/import date/teacher restored).
+    pre-fill only, never auto-stored; note/import date/teacher restored).
     A file whose content is already in the library is reported as a
     duplicate and only its blank fields are filled from the package.
     A healed file (bytes restored into a row that already existed)
@@ -1070,6 +1069,13 @@ def import_package(lib, zip_path, keep_duplicate: bool = False,
             if cancel is not None and cancel():
                 raise InterruptedError("لغو شد — بسته وارد نشد")
             staged = root.joinpath(*entry["path"].split("/"))
+            if has_dangerous_suffix(entry["name"]) or \
+                    has_dangerous_suffix(entry["path"]):
+                results.append(ImportResult(
+                    status="error",
+                    message_fa=f"فایل اجرایی یا اسکریپتی رد شد: {entry['name']}",
+                    path=staged))
+                continue
             meta = {"kind": entry.get("kind"), "chapter": entry.get("chapter"),
                     "lesson": entry.get("lesson"),
                     "school_year": entry.get("school_year"),

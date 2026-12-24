@@ -21,7 +21,11 @@ def dangerous_suffix_of(name) -> str:
     """The dangerous suffix `name` ends with (lowercase), or ""."""
     if not isinstance(name, str):
         return ""
-    text = name.strip().lower()
+    # Windows strips trailing dots and spaces when creating a file:
+    # «evil.exe.» and «evil.exe » both become an executable «evil.exe».
+    # Strip them before reading the suffix so a trailing-dot disguise
+    # cannot slip past the upload, package and open guards.
+    text = name.strip().rstrip(". ").lower()
     dot = text.rfind(".")
     if dot < 0:
         return ""

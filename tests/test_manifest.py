@@ -776,3 +776,53 @@ def test_deeply_nested_manifest_is_refused_without_crashing(tmp_path):
     with pytest.raises(KeyError):
         read_manifest(pkg)
     assert not verify_package(pkg).ok
+
+
+def test_dangerous_suffix_catches_windows_trailing_dot_and_space():
+    from darspack.core.content_safety import has_dangerous_suffix
+
+    for name in ("evil.exe", "evil.exe.", "evil.exe...", "evil.exe ",
+                 "notes.pdf.exe", "run.BAT.", "a.ps1 "):
+        assert has_dangerous_suffix(name), name
+    assert not has_dangerous_suffix("notes.exe.pdf")
+    assert not has_dangerous_suffix("...")
+
+
+def test_verify_refuses_dangerous_display_name_despite_safe_member(tmp_path):
+    """A manifest can set «name» independently of «path»; the importer
+    derives the stored file's suffix from «name», so verify must refuse
+    a safe member (files/safe.pdf) paired with «evil.exe»."""
+    from darspack.core.manifest import import_package, verify_package
+
+    data = b"MZ executable bytes"
+    pkg = _write_raw_package(
+        tmp_path / " disguised.zip", {"files/safe.pdf": data},
+        _manifest([_entry("files/safe.pdf", data, name="evil.exe")]))
+    report = verify_package(pkg)
+    assert not report.ok
+    with Library(tmp_path / "receiver") as lib:
+        with pytest.raises(ValueError):
+            import_package(lib, pkg)
+        assert lib.conn.execute("SELECT COUNT(*) c FROM files").fetchone()[
+            "c"] == 0
+
+
+def test_package_reimport_does_not_auto_apply_subject(tmp_path):
+    """Classification-first: importing the same package twice must not
+    silently fill the subject of a file the user left unclassified."""
+    from darspack.core.manifest import import_package
+
+    data = b"lesson content"
+    pkg = _write_raw_package(
+        tmp_path / "subject.zip", {"files/a.pdf": data},
+        _manifest([_entry("files/a.pdf", data, name="a.pdf",
+                          subject="ریاضی", tags=["امتحان"])]))
+    with Library(tmp_path / "receiver") as lib:
+        first = import_package(lib, pkg)
+        assert first[0].status == "imported"
+        assert lib.conn.execute("SELECT subject_id FROM files").fetchone()[
+            "subject_id"] is None
+        second = import_package(lib, pkg)
+        assert second[0].status == "duplicate"
+        assert lib.conn.execute("SELECT subject_id FROM files").fetchone()[
+            "subject_id"] is None

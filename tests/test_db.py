@@ -301,3 +301,47 @@ def test_get_or_create_name_that_normalizes_to_empty(conn):
 # (the old raw-SQL test_hint_rules_token_upsert was removed: it tested
 # SQLite's ON CONFLICT, not DarsPack code — suggest.learn_hint is the real
 # upsert path and is pinned by test_learn_hint_round_trip_through_the_table)
+
+
+def test_concurrent_migration_on_old_catalog_never_races(tmp_path):
+    """Four threads opening an old catalog at once must all succeed.
+
+    A deferred transaction reads a stale user_version / WAL snapshot and
+    then fails on the first write with «attempt to write a readonly
+    database»; BEGIN IMMEDIATE serializes the version check and the writes.
+    """
+    import threading
+
+    for round_no in range(10):
+        path = tmp_path / f"old-{round_no}.db"
+        c = db.connect(path)
+        c.executescript(db.SCHEMA.replace(
+            "lesson       INTEGER,", "-- lesson added by migration"))
+        c.commit()
+        c.close()
+        barrier = threading.Barrier(4)
+        errors = []
+
+        def worker():
+            conn = db.connect(path)
+            try:
+                barrier.wait(timeout=10)
+                db.init_schema(conn)
+            except Exception as exc:
+                errors.append(exc)
+            finally:
+                conn.close()
+
+        threads = [threading.Thread(target=worker) for _ in range(4)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=15)
+        assert errors == []
+        check = db.connect(path)
+        try:
+            assert db._has_column(check, "files", "lesson")
+            assert check.execute("PRAGMA user_version").fetchone()[0] == (
+                db.SCHEMA_VERSION)
+        finally:
+            check.close()
