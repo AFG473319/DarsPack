@@ -100,6 +100,11 @@ def _build_where(query: str = "", subject_id: int | None = None,
     :prefix — the row query adds those itself — so the same WHERE can
     feed both the paged SELECT and the COUNT(*).
     """
+    # Catalog search is a public core entry point: a non-string query
+    # (e.g. a malformed JSON-RPC argument) must degrade to an empty
+    # query rather than raise TypeError from match_key().
+    if not isinstance(query, str):
+        query = ""
     tokens = _tokens(match_key(query))
     params = {
         "subject_id": subject_id,
@@ -140,7 +145,12 @@ def search(conn, query: str = "", subject_id: int | None = None,
     """
     where, params, tokens = _build_where(
         query, subject_id, kind, school_year, unclassified_only)
-    params["limit"] = limit
+    # SQLite treats a negative LIMIT as "unbounded"; a stray -1 from a
+    # caller must not turn a paged browse into a full-table scan.
+    try:
+        params["limit"] = max(0, int(limit))
+    except (TypeError, ValueError):
+        params["limit"] = 0
 
     if tokens:
         # Prefix rank on the FIRST token only — later tokens are filters,

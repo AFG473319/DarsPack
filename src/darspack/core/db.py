@@ -11,6 +11,8 @@ from __future__ import annotations
 import datetime as _dt
 import sqlite3
 import threading
+import time
+from contextlib import contextmanager
 
 # Keep in lockstep with SCHEMA's CHECK constraint on files.kind.
 ALLOWED_KINDS = ("جزوه", "نمونه‌سوال", "کاربرگ", "تکلیف", "سایر")
@@ -138,9 +140,39 @@ _SCHEMA_LOCK = threading.Lock()
 def init_schema(conn: sqlite3.Connection) -> None:
     """Create all tables if missing, then migrate; safe to call on every open."""
     with _SCHEMA_LOCK:
+        # executescript commits implicitly before running, so DDL and the
+        # migrations below cannot share one transaction; the lock keeps
+        # threads of this process from racing DDL against each other.
         conn.executescript(SCHEMA)
         conn.commit()
-        migrate(conn)
+    migrate(conn)
+
+
+@contextmanager
+def _immediate_tx(conn: sqlite3.Connection):
+    """Serialize a short write transaction; join an existing one."""
+    if conn.in_transaction:
+        yield
+        return
+    # On Windows a WAL checkpoint restarting the -shm file can make
+    # BEGIN IMMEDIATE transiently return SQLITE_READONLY ("attempt to
+    # write a readonly database") even though the catalog is writable.
+    # A short bounded retry rides out the checkpoint without widening
+    # the write lock.
+    for attempt in range(6):
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            break
+        except sqlite3.OperationalError as exc:
+            if "readonly" not in str(exc).lower() or attempt == 5:
+                raise
+            time.sleep(0.01)
+    try:
+        yield
+        conn.commit()
+    except BaseException:
+        conn.rollback()
+        raise
 
 
 # --- schema migrations (INF-1) ---------------------------------------------
@@ -169,49 +201,58 @@ def migrate(conn: sqlite3.Connection) -> None:
     safe on BOTH kinds of database: fresh installs (whose SCHEMA already
     has every column) and old v0 catalogs (which need the actual ALTER).
     """
-    version = conn.execute("PRAGMA user_version").fetchone()[0]
-    if version > SCHEMA_VERSION:
-        # A catalog written by a newer app version may hold columns
-        # and meanings this build cannot know; opening it silently
-        # could corrupt it. Refuse loudly instead of downgrading.
-        raise ValueError(
-            f"catalog schema v{version} is newer than this app "
-            f"understands (v{SCHEMA_VERSION}); update the app")
-    if version == SCHEMA_VERSION:
-        return
-    for target in range(version + 1, SCHEMA_VERSION + 1):
-        with conn:                      # one transaction per migration step
-            if target == 1 and not _has_column(conn, "files", "lesson"):
-                try:
+    # BEGIN IMMEDIATE takes the write lock BEFORE user_version is read, so
+    # two processes or threads opening the same old catalog serialize here:
+    # the second sees the version the first committed and skips its steps.
+    # A deferred transaction would read a stale version (and a stale WAL
+    # snapshot), then fail on the first write with "attempt to write a
+    # readonly database" or a duplicate ALTER.
+    with _SCHEMA_LOCK:
+        # Fast path: a read-only version check needs no write lock. Most
+        # opens are already current, so they never touch the WAL writer.
+        version = conn.execute("PRAGMA user_version").fetchone()[0]
+        if version == SCHEMA_VERSION:
+            return
+        if version > SCHEMA_VERSION:
+            raise ValueError(
+                f"catalog schema v{version} is newer than this app "
+                f"understands (v{SCHEMA_VERSION}); update the app")
+        with _immediate_tx(conn):
+            # Re-read under the write lock: another process or thread may
+            # have finished migrating while we waited for it.
+            version = conn.execute("PRAGMA user_version").fetchone()[0]
+            if version == SCHEMA_VERSION:
+                return
+            if version > SCHEMA_VERSION:
+                raise ValueError(
+                    f"catalog schema v{version} is newer than this app "
+                    f"understands (v{SCHEMA_VERSION}); update the app")
+            for target in range(version + 1, SCHEMA_VERSION + 1):
+                if target == 1 and not _has_column(conn, "files", "lesson"):
                     conn.execute("ALTER TABLE files ADD COLUMN lesson INTEGER")
-                except sqlite3.OperationalError:
-                    # a concurrent first-open in another process may have
-                    # added it between the check and the ALTER
-                    if not _has_column(conn, "files", "lesson"):
-                        raise
-            if target == 3:
-                # Indexes also live in SCHEMA (created on every open);
-                # repeating them here keeps an old catalog that skipped
-                # straight to migrate() covered, and trims the log.
-                conn.execute(
-                    "CREATE INDEX IF NOT EXISTS idx_files_subject"
-                    " ON files(subject_id)")
-                conn.execute(
-                    "CREATE INDEX IF NOT EXISTS idx_files_available"
-                    " ON files(available)")
-                conn.execute(
-                    "CREATE INDEX IF NOT EXISTS idx_log_ts"
-                    " ON activity_log(ts)")
-                _trim_activity_log(conn)
-            if target == 2:
-                # Carry the old single-winner rules over as votes; the
-                # hint_votes table itself comes from SCHEMA above.
-                conn.execute(
-                    """INSERT OR IGNORE INTO hint_votes(token, subject_id, hits, last_used)
-                       SELECT token, subject_id, hits, last_used FROM hint_rules
-                       WHERE subject_id IS NOT NULL AND hits > 0""")
-            conn.execute(f"PRAGMA user_version = {target}")
-            log(conn, "migrate", f"schema v{target}")
+                if target == 3:
+                    # Indexes also live in SCHEMA (created on every open);
+                    # repeating them here keeps an old catalog that skipped
+                    # straight to migrate() covered, and trims the log.
+                    conn.execute(
+                        "CREATE INDEX IF NOT EXISTS idx_files_subject"
+                        " ON files(subject_id)")
+                    conn.execute(
+                        "CREATE INDEX IF NOT EXISTS idx_files_available"
+                        " ON files(available)")
+                    conn.execute(
+                        "CREATE INDEX IF NOT EXISTS idx_log_ts"
+                        " ON activity_log(ts)")
+                    _trim_activity_log(conn)
+                if target == 2:
+                    # Carry the old single-winner rules over as votes; the
+                    # hint_votes table itself comes from SCHEMA above.
+                    conn.execute(
+                        """INSERT OR IGNORE INTO hint_votes(token, subject_id, hits, last_used)
+                           SELECT token, subject_id, hits, last_used FROM hint_rules
+                           WHERE subject_id IS NOT NULL AND hits > 0""")
+                conn.execute(f"PRAGMA user_version = {target}")
+                log(conn, "migrate", f"schema v{target}")
 
 
 def _trim_activity_log(conn: sqlite3.Connection) -> None:

@@ -343,10 +343,19 @@ async function api(path, options) {
   if (res.status === 403) {
     let data = {};
     try { if (res.json) data = await res.json(); } catch (_) {}
-    storageDel('darspack-pin');
-    showPin();
-    const err = new Error(data.error === 'lockout' ? 'lockout' : 'bad pin');
-    err.code = data.error || 'pin';
+    // Only a PIN failure ends the session. A view-only share answers 403
+    // with {"error": "readonly"} on writes; logging out there would kick a
+    // valid viewer back to the PIN screen even though browsing still works.
+    if (!data.error || data.error === 'pin' || data.error === 'lockout') {
+      storageDel('darspack-pin');
+      showPin();
+      const err = new Error(data.error === 'lockout' ? 'lockout' : 'bad pin');
+      err.code = data.error || 'pin';
+      throw err;
+    }
+    const err = new Error('http 403');
+    err.status = 403;
+    err.code = data.error;
     throw err;
   }
   if (failed) {
@@ -647,13 +656,20 @@ async function upload() {
             $('upstatus').textContent =
               `در حال ارسال ${faNum(i + 1)} از ${faNum(files.length)} (${faNum(pct)}٪): ${file.name}`;
           });
-        if (res.status === 403) {
+        if (res.status === 403 && (!res.data || !res.data.error ||
+            res.data.error === 'pin' || res.data.error === 'lockout')) {
           storageDel('darspack-pin');
           showPin();
           $('pinerr').textContent = (res.data && res.data.error === 'lockout')
             ? 'به دلیل اشتباه پیاپی، ۳۰ ثانیه قفل شد؛ کمی صبر کنید.'
             : 'نشست شما منقضی شد؛ رمز را دوباره وارد کنید.';
           return;
+        }
+        if (res.status === 403 && res.data &&
+            res.data.error === 'readonly') {
+          errCount++;
+          lastMsg = 'این اشتراک فقط برای نمایش است؛ ارسال فایل ممکن نیست.';
+          break;
         }
         if (res.status === 413) {
           errCount++;

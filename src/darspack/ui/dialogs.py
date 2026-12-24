@@ -3344,6 +3344,7 @@ class ShareDialog(QDialog):
         scroll.setFrameShape(QFrame.NoFrame)
         scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         scroll.setWidget(content)
+        self._scroll = scroll
         # setWidget re-enables auto-fill on the content (see Settings):
         # named parts + no auto-fill keep the dark dialog background.
         content.setObjectName("DialogScrollBody")
@@ -3433,6 +3434,7 @@ class ShareDialog(QDialog):
         pin_label.setLayoutDirection(Qt.LeftToRight)
         pin_label.setTextInteractionFlags(Qt.TextSelectableByMouse)
         layout.addWidget(pin_label)
+        self._pin_label = pin_label
         pin_hint = QLabel(tr("share_pin_hint"))
         pin_hint.setObjectName("DialogHint")
         pin_hint.setAlignment(Qt.AlignCenter)
@@ -3545,7 +3547,14 @@ class ShareDialog(QDialog):
                 from PySide6.QtSvgWidgets import QSvgWidget
                 qr = QSvgWidget()
                 qr.load(qr_svg_bytes(lan))
-                qr.setFixedSize(180, 180)
+                # A shorter screen caps the dialog to 92% of its height;
+                # a smaller QR leaves the scroll viewport tall enough to
+                # show the PIN and mode controls together on first paint.
+                scr = self.screen() or QApplication.primaryScreen()
+                short_screen = (scr is not None
+                                and scr.availableGeometry().height() < 680)
+                qr_side = 136 if short_screen else 180
+                qr.setFixedSize(qr_side, qr_side)
                 card = QFrame()
                 card.setObjectName("QrCard")
                 card.setStyleSheet(
@@ -3613,6 +3622,18 @@ class ShareDialog(QDialog):
         polish_dialog(self, 440)
         self._fit_to_screen()
 
+    def _ensure_pin_visible(self) -> None:
+        try:
+            scroll = getattr(self, "_scroll", None)
+            pin = getattr(self, "_pin_label", None)
+            if scroll is None or pin is None or not self.isVisible():
+                return
+            scroll.ensureWidgetVisible(pin)
+        except RuntimeError:
+            # WA_DeleteOnClose can destroy the C++ dialog before a
+            # deferred layout-ensure callback runs.
+            return
+
     def _fit_to_screen(self) -> None:
         """Cap the dialog to the current screen at any size or DPI:
         never taller than 92% of the available height, never wider
@@ -3650,6 +3671,12 @@ class ShareDialog(QDialog):
             desired_h = max(desired_h, sum(parts) + extra + spacing + 6)
         self.resize(min(max(hint.width(), self.minimumWidth()), max_w),
                     min(max(desired_h, self.minimumHeight()), max_h))
+        # The resize squeezes the scroll viewport on short screens; defer
+        # one event-loop turn so the layout settles and the PIN is scrolled
+        # fully into view on the very first render (even when the parent
+        # window is hidden and showEvent never fires).
+        from PySide6.QtCore import QTimer
+        QTimer.singleShot(0, self, self._ensure_pin_visible)
 
     def _count_files(self) -> int:
         parent = self.parent()
@@ -3720,6 +3747,15 @@ class ShareDialog(QDialog):
         if timer is not None and self.server.is_running():
             timer.start()
         super().showEvent(event)
+        from PySide6.QtCore import QTimer
+        QTimer.singleShot(0, self, self._ensure_pin_visible)
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        # A resize (screen fit, adjustSize(), user drag) can squeeze the
+        # scroll viewport so the PIN is half-clipped; keep it in view.
+        from PySide6.QtCore import QTimer
+        QTimer.singleShot(0, self, self._ensure_pin_visible)
 
     def hideEvent(self, event) -> None:
         timer = getattr(self, "_poll_timer", None)

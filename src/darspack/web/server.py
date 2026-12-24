@@ -489,9 +489,11 @@ class ShareServer:
                     self._write_stamps.pop(ip, None)
 
     def admit_write(self, ip: str, upload_bytes: int = 0) -> str | None:
-        """Gate one write request and charge it at once (kept for
-        direct callers); the upload routes use reserve/settle. Returns
-        None to admit, else "rate"/"quota"."""
+        """Gate one write request and charge it at once (used by the
+        metadata-only sync-meta route); upload routes use
+        reserve_write + _settle_reservation/_refund_reservation so a
+        failed upload never consumes the session's quota. Returns None
+        to admit, else "rate"/"quota"."""
         denied, token = self.reserve_write(ip, upload_bytes)
         if denied is not None:
             return denied
@@ -552,7 +554,7 @@ class ShareServer:
         self._stopping = False
         self._reset_session_counters()
         handler = _make_handler(self)
-        self._httpd = ThreadingHTTPServer(("0.0.0.0", self.port), handler)
+        self._httpd = ThreadingHTTPServer((self.bind_host, self.port), handler)
         # Non-daemon handler threads (fixes limitations #18): daemon
         # threads are never tracked by ThreadingMixIn, so server_close()
         # returned while a request thread was still inside its SQLite
@@ -575,6 +577,10 @@ class ShareServer:
             self._ttl_timer = threading.Timer(ttl, self._auto_stop)
             self._ttl_timer.daemon = True
             self._ttl_timer.start()
+        # A specific bind (e.g. 127.0.0.1 in tests or a locked-down
+        # session) must not advertise LAN addresses that cannot reach it.
+        if self.bind_host not in ("0.0.0.0", "::"):
+            return [f"http://{self.bind_host}:{self.port}/"]
         return [f"http://{ip}:{self.port}/" for ip in local_ips()]
 
     def _auto_stop(self) -> None:
@@ -852,6 +858,14 @@ def _make_handler(server: ShareServer):
             self._json({"error": "pin"}, 403)
             return False
 
+        def _read_ok(self) -> bool:
+            """Per-IP read window over authenticated /api reads only —
+            static client assets stay unthrottled so the page always loads."""
+            if server.admit_read(self.client_address[0]):
+                return True
+            self._json({"error": "rate"}, 429)
+            return False
+
         # ---- routes ---------------------------------------------------
 
         def do_GET(self) -> None:
@@ -890,11 +904,11 @@ def _make_handler(server: ShareServer):
             elif route.startswith("/fonts/"):
                 self._serve_font(route)
             elif route == "/api/manifest":
-                if self._pin_ok():
+                if self._pin_ok() and self._read_ok():
                     from ..web.sync import catalog_manifest
                     self._json(catalog_manifest(_library().conn))
             elif route == "/api/sync-manifest":
-                if self._pin_ok():
+                if self._pin_ok() and self._read_ok():
                     # Full sync manifest for the mobile app (protocol
                     # v1): one entry per content hash with metadata,
                     # plus this library's trashed hashes so the peer
@@ -911,7 +925,7 @@ def _make_handler(server: ShareServer):
                     self._json(sync_manifest(lib.conn, trashed,
                                              files_dir=lib.files_dir))
             elif route == "/api/search":
-                if self._pin_ok():
+                if self._pin_ok() and self._read_ok():
                     from ..core.search import search, search_total
                     # C6: the API honors the filters it documents —
                     # subject_id / kind / unclassified pass straight
@@ -943,7 +957,7 @@ def _make_handler(server: ShareServer):
                         "total": total,
                         "truncated": total > len(rows)})
             elif route == "/api/subjects":
-                if self._pin_ok():
+                if self._pin_ok() and self._read_ok():
                     # D1: the phone's filter chips — one SQL for every
                     # subject WITH its file count, plus the «بدون درس»
                     # count, so the client needs no per-chip requests
@@ -961,7 +975,7 @@ def _make_handler(server: ShareServer):
                         "unclassified": unclassified_count(_library().conn),
                         "truncated": len(rows) > MAX_SUBJECTS_RESPONSE})
             elif route.startswith("/api/file/"):
-                if self._pin_ok():
+                if self._pin_ok() and self._read_ok():
                     self._serve_file(route.rsplit("/", 1)[-1], query)
             else:
                 self._send(404, "not found".encode(), "text/plain")
@@ -1023,263 +1037,272 @@ def _make_handler(server: ShareServer):
                 self.close_connection = True   # body (partly) unread
                 self._json({"error": "size"}, 413)
                 return
-            denied = server.admit_write(self.client_address[0], length)
-            if denied is not None:
-                self.close_connection = True   # body unread
-                self._json({"error": denied}, 429)
-                return
-            # M10: a full disk must fail fast with a clear error, not
-            # halfway through the copy — the staging temp plus the final
-            # copy both need room, on top of a reserve for the catalog.
+            denied, token = server.reserve_write(
+                self.client_address[0], length)
+            settled = False
             try:
-                free = shutil.disk_usage(server.library_root).free
-            except OSError:
-                self.close_connection = True
-                self._json({"error": "space"}, 507)
-                return
-            if free < length + _DISK_RESERVE:
-                self.close_connection = True   # body (partly) unread
-                self._json({"error": "space"}, 507)
-                return
-            # B4: the upload is staged in the OS temp folder, never in the
-            # library root — a crash between create and import leaves at
-            # worst a stray temp file nobody sees, and nothing that the
-            # orphan sweep or a library listing can mistake for library data.
-            # G4: optional pre-fill hints. On a PLAIN upload kind/lesson
-            # are ignored entirely — a LAN uploader does not classify;
-            # the desktop classify dialog does that later. subject is
-            # NEVER stored on a plain upload either (classification-
-            # first) — it travels back as `prefill` and the file lands
-            # in «بدون درس». Sync-upload is the owner's other device:
-            # its already-confirmed metadata is stored (see below), and
-            # may ride in an X-DarsPack-Meta JSON header (preferred) or
-            # in the legacy query parameters the v1 client sends.
-            from ..core import db
-            meta: dict = {}
-            header_meta: dict = {}
-            if is_sync:
-                raw_header = self.headers.get("X-DarsPack-Meta")
-                if raw_header:
-                    if len(raw_header.encode("utf-8", "ignore")) > \
-                            MAX_META_HEADER_BYTES:
-                        self.close_connection = True
-                        self._json({"error": "meta"}, 400)
-                        return
-                    try:
-                        parsed_header = json.loads(raw_header)
-                    except (ValueError, RecursionError):
-                        self.close_connection = True
-                        self._json({"error": "meta"}, 400)
-                        return
-                    if not isinstance(parsed_header, dict):
-                        self.close_connection = True
-                        self._json({"error": "meta"}, 400)
-                        return
-                    header_meta = parsed_header
-                    for field in ("subject", "kind", "school_year",
-                                  "note", "sha256"):
-                        if field in header_meta and \
-                                not isinstance(header_meta[field], str):
-                            self.close_connection = True
-                            self._json({"error": "meta"}, 400)
-                            return
-                    for field in ("chapter", "lesson"):
-                        if field in header_meta and \
-                                header_meta[field] is not None and \
-                                type(header_meta[field]) is not int:
-                            self.close_connection = True
-                            self._json({"error": "meta"}, 400)
-                            return
-                    if "tags" in header_meta and not (
-                            isinstance(header_meta["tags"], list)
-                            and all(isinstance(t, str)
-                                    for t in header_meta["tags"])):
-                        self.close_connection = True
-                        self._json({"error": "meta"}, 400)
-                        return
-
-            def _hint_str(key, param):
-                if key in header_meta:
-                    return header_meta[key]
-                return (query.get(param) or [None])[0]
-
-            kind_hint = _hint_str("kind", "kind")
-            lesson_hint = header_meta["lesson"] if "lesson" in header_meta \
-                else _int_param(query, "lesson")
-            subject_hint = _hint_str("subject", "subject")
-            if isinstance(subject_hint, str):
-                subject_hint = clean_text(subject_hint, 200) or None
-            if is_sync and kind_hint:
-                resolved_kind = db.resolve_kind(kind_hint)
-                if resolved_kind is None:
+                if denied is not None:
                     self.close_connection = True   # body unread
-                    self._json({"error": "kind"}, 400)
+                    self._json({"error": denied}, 429)
                     return
-                meta["kind"] = resolved_kind
-            if is_sync and lesson_hint is not None:
-                meta["lesson"] = lesson_hint
-            if subject_hint:
-                meta["subject"] = subject_hint
-            # Sync-upload extras: chapter/school_year/tags travel like
-            # the other hints; sha256 is required and must be 64 hex
-            # (checked again against the staged bytes below — a sync
-            # client always knows the hash it is sending).
-            chapter_hint = header_meta["chapter"] \
-                if "chapter" in header_meta else _int_param(query, "chapter")
-            school_year_hint = _hint_str("school_year", "school_year")
-            note_hint = _hint_str("note", "note")
-            tags_list = header_meta["tags"] if "tags" in header_meta \
-                else (query.get("tag") or [])
-            expected_sha = _hint_str("sha256", "sha256") or ""
-            expected_sha = expected_sha.strip().lower()
-            if is_sync:
-                if not re.fullmatch(r"[0-9a-f]{64}", expected_sha):
-                    self.close_connection = True   # body unread
-                    self._json({"error": "sha"}, 400)
-                    return
-                if chapter_hint is not None:
-                    meta["chapter"] = chapter_hint
-                cleaned_year = clean_text(school_year_hint, 50)
-                if cleaned_year:
-                    meta["school_year"] = cleaned_year
-                meta["tags"] = [clean_text(t, 100) for t in tags_list]
-                meta["tags"] = [t for t in meta["tags"] if t][:50]
-            safe_suffix = re.sub(r"[^A-Za-z0-9._-]", "", Path(name).suffix)[:16]
-            try:
-                fd, tmp_name = tempfile.mkstemp(prefix="darspack-upload-",
-                                                suffix=safe_suffix or ".bin")
-            except OSError:
-                self.close_connection = True
-                self._json({"error": "space"}, 507)
-                return
-            tmp = Path(tmp_name)
-            try:
+                # M10: a full disk must fail fast with a clear error, not
+                # halfway through the copy — the staging temp plus the final
+                # copy both need room, on top of a reserve for the catalog.
                 try:
-                    with os.fdopen(fd, "wb") as f:
-                        remaining = length
-                        started_at = time.monotonic()
-                        while remaining:
-                            if server._stopping:
-                                # M12: sharing was stopped mid-upload — stop
-                                # reading now; the partial temp file is removed
-                                # by the finally below, nothing is imported.
-                                break
-                            if time.monotonic() - started_at >= \
-                                    server.transfer_timeout_seconds:
-                                break   # total-transfer deadline
-                            chunk = self.rfile.read(min(1 << 20, remaining))
-                            if not chunk:
-                                break
-                            remaining -= len(chunk)
-                            f.write(chunk)
-                except TimeoutError:
-                    # a client that stalls mid-body (declared more bytes
-                    # than it sends, never EOF) burns the handler's 5 s
-                    # socket timeout here. TimeoutError IS an OSError
-                    # subclass and used to surface as 507 «space» — a
-                    # stalled body is an incomplete upload, not a disk
-                    # problem (fixed 2026-11-28).
-                    self.close_connection = True
-                    self._json({"error": "incomplete"}, 400)
-                    return
+                    free = shutil.disk_usage(server.library_root).free
                 except OSError:
                     self.close_connection = True
                     self._json({"error": "space"}, 507)
                     return
-                if remaining > 0:
-                    self.close_connection = True
-                    self._json({"error": "incomplete"}, 400)
+                if free < length + _DISK_RESERVE:
+                    self.close_connection = True   # body (partly) unread
+                    self._json({"error": "space"}, 507)
                     return
+                # B4: the upload is staged in the OS temp folder, never in the
+                # library root — a crash between create and import leaves at
+                # worst a stray temp file nobody sees, and nothing that the
+                # orphan sweep or a library listing can mistake for library data.
+                # G4: optional pre-fill hints. On a PLAIN upload kind/lesson
+                # are ignored entirely — a LAN uploader does not classify;
+                # the desktop classify dialog does that later. subject is
+                # NEVER stored on a plain upload either (classification-
+                # first) — it travels back as `prefill` and the file lands
+                # in «بدون درس». Sync-upload is the owner's other device:
+                # its already-confirmed metadata is stored (see below), and
+                # may ride in an X-DarsPack-Meta JSON header (preferred) or
+                # in the legacy query parameters the v1 client sends.
+                from ..core import db
+                meta: dict = {}
+                header_meta: dict = {}
                 if is_sync:
-                    # The bytes are fully staged, so a mismatch can be
-                    # answered (and the connection reused) instead of
-                    # importing content under a wrong identity.
-                    from ..core.hashing import sha256_file
+                    raw_header = self.headers.get("X-DarsPack-Meta")
+                    if raw_header:
+                        if len(raw_header.encode("utf-8", "ignore")) > \
+                                MAX_META_HEADER_BYTES:
+                            self.close_connection = True
+                            self._json({"error": "meta"}, 400)
+                            return
+                        try:
+                            parsed_header = json.loads(raw_header)
+                        except (ValueError, RecursionError):
+                            self.close_connection = True
+                            self._json({"error": "meta"}, 400)
+                            return
+                        if not isinstance(parsed_header, dict):
+                            self.close_connection = True
+                            self._json({"error": "meta"}, 400)
+                            return
+                        header_meta = parsed_header
+                        for field in ("subject", "kind", "school_year",
+                                      "note", "sha256"):
+                            if field in header_meta and \
+                                    not isinstance(header_meta[field], str):
+                                self.close_connection = True
+                                self._json({"error": "meta"}, 400)
+                                return
+                        for field in ("chapter", "lesson"):
+                            if field in header_meta and \
+                                    header_meta[field] is not None and \
+                                    type(header_meta[field]) is not int:
+                                self.close_connection = True
+                                self._json({"error": "meta"}, 400)
+                                return
+                        if "tags" in header_meta and not (
+                                isinstance(header_meta["tags"], list)
+                                and all(isinstance(t, str)
+                                        for t in header_meta["tags"])):
+                            self.close_connection = True
+                            self._json({"error": "meta"}, 400)
+                            return
+
+                def _hint_str(key, param):
+                    if key in header_meta:
+                        return header_meta[key]
+                    return (query.get(param) or [None])[0]
+
+                kind_hint = _hint_str("kind", "kind")
+                lesson_hint = header_meta["lesson"] if "lesson" in header_meta \
+                    else _int_param(query, "lesson")
+                subject_hint = _hint_str("subject", "subject")
+                if isinstance(subject_hint, str):
+                    subject_hint = clean_text(subject_hint, 200) or None
+                if is_sync and kind_hint:
+                    resolved_kind = db.resolve_kind(kind_hint)
+                    if resolved_kind is None:
+                        self.close_connection = True   # body unread
+                        self._json({"error": "kind"}, 400)
+                        return
+                    meta["kind"] = resolved_kind
+                if is_sync and lesson_hint is not None:
+                    meta["lesson"] = lesson_hint
+                if subject_hint:
+                    meta["subject"] = subject_hint
+                # Sync-upload extras: chapter/school_year/tags travel like
+                # the other hints; sha256 is required and must be 64 hex
+                # (checked again against the staged bytes below — a sync
+                # client always knows the hash it is sending).
+                chapter_hint = header_meta["chapter"] \
+                    if "chapter" in header_meta else _int_param(query, "chapter")
+                school_year_hint = _hint_str("school_year", "school_year")
+                note_hint = _hint_str("note", "note")
+                tags_list = header_meta["tags"] if "tags" in header_meta \
+                    else (query.get("tag") or [])
+                expected_sha = _hint_str("sha256", "sha256") or ""
+                expected_sha = expected_sha.strip().lower()
+                if is_sync:
+                    if not re.fullmatch(r"[0-9a-f]{64}", expected_sha):
+                        self.close_connection = True   # body unread
+                        self._json({"error": "sha"}, 400)
+                        return
+                    if chapter_hint is not None:
+                        meta["chapter"] = chapter_hint
+                    cleaned_year = clean_text(school_year_hint, 50)
+                    if cleaned_year:
+                        meta["school_year"] = cleaned_year
+                    meta["tags"] = [clean_text(t, 100) for t in tags_list]
+                    meta["tags"] = [t for t in meta["tags"] if t][:50]
+                safe_suffix = re.sub(r"[^A-Za-z0-9._-]", "", Path(name).suffix)[:16]
+                try:
+                    fd, tmp_name = tempfile.mkstemp(prefix="darspack-upload-",
+                                                    suffix=safe_suffix or ".bin")
+                except OSError:
+                    self.close_connection = True
+                    self._json({"error": "space"}, 507)
+                    return
+                tmp = Path(tmp_name)
+                try:
                     try:
-                        actual_sha = sha256_file(tmp)
+                        with os.fdopen(fd, "wb") as f:
+                            remaining = length
+                            started_at = time.monotonic()
+                            while remaining:
+                                if server._stopping:
+                                    # M12: sharing was stopped mid-upload — stop
+                                    # reading now; the partial temp file is removed
+                                    # by the finally below, nothing is imported.
+                                    break
+                                if time.monotonic() - started_at >= \
+                                        server.transfer_timeout_seconds:
+                                    break   # total-transfer deadline
+                                chunk = self.rfile.read(min(1 << 20, remaining))
+                                if not chunk:
+                                    break
+                                remaining -= len(chunk)
+                                f.write(chunk)
+                    except TimeoutError:
+                        # a client that stalls mid-body (declared more bytes
+                        # than it sends, never EOF) burns the handler's 5 s
+                        # socket timeout here. TimeoutError IS an OSError
+                        # subclass and used to surface as 507 «space» — a
+                        # stalled body is an incomplete upload, not a disk
+                        # problem (fixed 2026-11-28).
+                        self.close_connection = True
+                        self._json({"error": "incomplete"}, 400)
+                        return
                     except OSError:
+                        self.close_connection = True
                         self._json({"error": "space"}, 507)
                         return
-                    if actual_sha != expected_sha:
-                        self._json({"error": "sha mismatch",
-                                    "sha256": expected_sha}, 400)
+                    if remaining > 0:
+                        self.close_connection = True
+                        self._json({"error": "incomplete"}, 400)
                         return
-                from ..core.importer import import_file
-                try:
-                    result = import_file(_library(), tmp, display_name=name,
-                                         meta=meta or None)
-                except sqlite3.OperationalError as exc:
-                    # H1: another writer (a big desktop import, a second
-                    # phone) held the lock past the 5 s busy timeout.
-                    # Answer JSON so the phone can say "try again in a
-                    # moment" instead of dropping the connection. Any
-                    # other sqlite error is answered 500 by the do_POST
-                    # wrapper — a raw drop is never the right answer.
-                    if "locked" not in str(exc) and "busy" not in str(exc):
-                        raise
-                    self._json({"error": "busy"}, 503)
-                    return
-                except OSError:
-                    # The free-space check above raced a concurrent
-                    # upload, or antivirus locked the staged file — the
-                    # body is already here, so answer 507 instead of
-                    # silently dropping the connection.
-                    self._json({"error": "space"}, 507)
-                    return
+                    if is_sync:
+                        # The bytes are fully staged, so a mismatch can be
+                        # answered (and the connection reused) instead of
+                        # importing content under a wrong identity.
+                        from ..core.hashing import sha256_file
+                        try:
+                            actual_sha = sha256_file(tmp)
+                        except OSError:
+                            self._json({"error": "space"}, 507)
+                            return
+                        if actual_sha != expected_sha:
+                            self._json({"error": "sha mismatch",
+                                        "sha256": expected_sha}, 400)
+                            return
+                    from ..core.importer import import_file
+                    try:
+                        result = import_file(_library(), tmp, display_name=name,
+                                             meta=meta or None)
+                    except sqlite3.OperationalError as exc:
+                        # H1: another writer (a big desktop import, a second
+                        # phone) held the lock past the 5 s busy timeout.
+                        # Answer JSON so the phone can say "try again in a
+                        # moment" instead of dropping the connection. Any
+                        # other sqlite error is answered 500 by the do_POST
+                        # wrapper — a raw drop is never the right answer.
+                        if "locked" not in str(exc) and "busy" not in str(exc):
+                            raise
+                        self._json({"error": "busy"}, 503)
+                        return
+                    except OSError:
+                        # The free-space check above raced a concurrent
+                        # upload, or antivirus locked the staged file — the
+                        # body is already here, so answer 507 instead of
+                        # silently dropping the connection.
+                        self._json({"error": "space"}, 507)
+                        return
+                finally:
+                    try:
+                        tmp.unlink(missing_ok=True)
+                    except OSError:
+                        # Windows: antivirus/indexer can hold the fresh temp
+                        # for a moment. The sweep clears strays at next open.
+                        pass
+                reply = {"status": result.status, "message": result.message_fa}
+                if result.prefill:
+                    reply["prefill"] = result.prefill
+                if is_sync:
+                    # Store the sender's already-confirmed metadata (the
+                    # importer stored chapter/lesson/kind/school_year from
+                    # meta; subject/note/tags land here), or fill blanks
+                    # on the existing rows when the content is a repeat.
+                    from ..web.sync import (apply_fill, apply_full_meta,
+                                           clean_sync_meta)
+                    clean = clean_sync_meta({
+                        "subject": subject_hint, "chapter": chapter_hint,
+                        "lesson": lesson_hint, "kind": kind_hint,
+                        "school_year": school_year_hint, "note": note_hint,
+                        "tags": tags_list})
+                    try:
+                        if result.status == "imported" and result.file_id \
+                                and not getattr(result, "healed", False):
+                            applied = apply_full_meta(
+                                _library().conn, result.file_id, clean)["applied"]
+                            reply.update({"sha256": expected_sha,
+                                          "meta_applied": applied,
+                                          "meta_conflicts": [], "rows": 1})
+                        elif result.status == "duplicate" or \
+                                getattr(result, "healed", False):
+                            # A heal restored bytes into a PRE-EXISTING row:
+                            # local metadata wins, the sender's only fills
+                            # blanks — exactly like a duplicate.
+                            merged = apply_fill(
+                                _library().conn, expected_sha, clean,
+                                file_id=result.existing_id or result.file_id,
+                                files_dir=_library().files_dir)
+                            reply.update({"sha256": expected_sha,
+                                          "meta_applied": sorted(
+                                              set(merged["applied"])
+                                              | set(result.filled or [])),
+                                          "meta_conflicts": merged["conflicts"],
+                                          "rows": merged["rows"]})
+                        else:
+                            reply.update({"sha256": expected_sha,
+                                          "meta_applied": []})
+                    except sqlite3.OperationalError as exc:
+                        if "locked" not in str(exc) and "busy" not in str(exc):
+                            raise
+                        self._json({"error": "busy"}, 503)
+                        return
+                self._json(reply)
+                settled = True
             finally:
-                try:
-                    tmp.unlink(missing_ok=True)
-                except OSError:
-                    # Windows: antivirus/indexer can hold the fresh temp
-                    # for a moment. The sweep clears strays at next open.
-                    pass
-            reply = {"status": result.status, "message": result.message_fa}
-            if result.prefill:
-                reply["prefill"] = result.prefill
-            if is_sync:
-                # Store the sender's already-confirmed metadata (the
-                # importer stored chapter/lesson/kind/school_year from
-                # meta; subject/note/tags land here), or fill blanks
-                # on the existing rows when the content is a repeat.
-                from ..web.sync import (apply_fill, apply_full_meta,
-                                       clean_sync_meta)
-                clean = clean_sync_meta({
-                    "subject": subject_hint, "chapter": chapter_hint,
-                    "lesson": lesson_hint, "kind": kind_hint,
-                    "school_year": school_year_hint, "note": note_hint,
-                    "tags": tags_list})
-                try:
-                    if result.status == "imported" and result.file_id \
-                            and not getattr(result, "healed", False):
-                        applied = apply_full_meta(
-                            _library().conn, result.file_id, clean)["applied"]
-                        reply.update({"sha256": expected_sha,
-                                      "meta_applied": applied,
-                                      "meta_conflicts": [], "rows": 1})
-                    elif result.status == "duplicate" or \
-                            getattr(result, "healed", False):
-                        # A heal restored bytes into a PRE-EXISTING row:
-                        # local metadata wins, the sender's only fills
-                        # blanks — exactly like a duplicate.
-                        merged = apply_fill(
-                            _library().conn, expected_sha, clean,
-                            file_id=result.existing_id or result.file_id,
-                            files_dir=_library().files_dir)
-                        reply.update({"sha256": expected_sha,
-                                      "meta_applied": sorted(
-                                          set(merged["applied"])
-                                          | set(result.filled or [])),
-                                      "meta_conflicts": merged["conflicts"],
-                                      "rows": merged["rows"]})
-                    else:
-                        reply.update({"sha256": expected_sha,
-                                      "meta_applied": []})
-                except sqlite3.OperationalError as exc:
-                    if "locked" not in str(exc) and "busy" not in str(exc):
-                        raise
-                    self._json({"error": "busy"}, 503)
-                    return
-            self._json(reply)
+                if settled:
+                    server._settle_reservation(token)
+                else:
+                    server._refund_reservation(token)
             # Committed NOW (fixes limitations #17): this request thread's
             # connection outlives the request, and an uncommitted write
             # used to hold SQLite's write lock for the whole share session

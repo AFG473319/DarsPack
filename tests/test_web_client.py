@@ -442,3 +442,65 @@ def test_client_shows_try_again_message_when_server_is_busy():
     html = CLIENT.read_text(encoding="utf-8")
     assert "error === 'busy'" in html
     assert "سرور مشغول است" in html
+
+
+@pytest.mark.skipif(shutil.which("node") is None,
+                    reason="node not installed — readonly-403 check skipped")
+def test_client_readonly_403_does_not_log_the_viewer_out(tmp_path):
+    """A view-only share answers uploads with 403 {"error":"readonly"}.
+    That must show a 'view-only' message and keep the saved PIN, not
+    kick a valid viewer back to the PIN screen."""
+    harness = tmp_path / "readonly_harness.js"
+    harness.write_text("""
+const fs = require('fs');
+const vm = require('vm');
+const html = fs.readFileSync(process.argv[2], 'utf8');
+const source = html.match(/<script>([\\s\\S]*)<\\/script>/)[1];
+const elements = {};
+const make = () => ({ style: {}, textContent: '', innerHTML: '', value: '',
+                      classList: { add(){}, remove(){} } });
+const document = { getElementById: id => (elements[id] ||= make()) };
+const store = { 'darspack-pin': '123456' };
+const localStorage = {
+  getItem: k => (k in store ? store[k] : null),
+  setItem: (k, v) => { store[k] = String(v); },
+  removeItem: k => { delete store[k]; },
+};
+const fetch = async (url) => {
+  if (url.includes('/api/subjects'))
+    return { status: 200, json: async () => ({ subjects: [], unclassified: 0 }) };
+  return { status: 200, json: async () => ({ files: [], total: 0, truncated: false }) };
+};
+const context = { document, localStorage, fetch, setTimeout, clearTimeout,
+                  console, encodeURIComponent, JSON };
+vm.createContext(context);
+vm.runInContext(source, context);
+// Simulate the boot search having shown the file list.
+context.showFiles();
+const XHR = function () {};
+XHR.prototype.open = function () {};
+XHR.prototype.send = function () {
+  this.status = 403;
+  this.responseText = JSON.stringify({ error: 'readonly' });
+  this.onload();
+};
+context.XMLHttpRequest = XHR;
+const up = document.getElementById('up');
+up.files = [{ name: 'note.pdf', size: 12 }];
+context.upload().then(() => {
+  console.log(JSON.stringify({
+    pin: store['darspack-pin'] || '',
+    status: document.getElementById('upstatus').textContent,
+    pinboxDisplay: elements['pinbox'].style.display || '',
+  }));
+  process.exit(0);
+});
+""", encoding="utf-8")
+    result = subprocess.run(["node", str(harness), str(CLIENT)],
+                            capture_output=True, text=True, encoding="utf-8",
+                            timeout=30)
+    assert result.returncode == 0, result.stderr
+    out = json.loads(result.stdout.strip().splitlines()[-1])
+    assert out["pin"] == "123456", "view-only 403 must not clear the PIN"
+    assert out["pinboxDisplay"] != "block", "viewer must stay on the file list"
+    assert "فقط برای نمایش" in out["status"]
