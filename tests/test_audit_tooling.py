@@ -453,6 +453,23 @@ def test_hygiene_flags_obvious_secret_shape(tmp_path):
 
 @pytest.mark.skipif(_bash() is None or shutil.which("git") is None,
                     reason="bash/git not available")
+def test_hygiene_ignores_binary_files_and_placeholders(tmp_path):
+    repo = _git_repo(tmp_path)
+    token = "ghp_" + "A" * 36          # built at runtime, not a literal
+    (repo / "secret.bin").write_bytes(b"\x00binary\n" + token.encode())
+    (repo / "notes.txt").write_text(
+        f'password = "example-{token}"\n', encoding="utf-8")
+    subprocess.run(["git", "add", "secret.bin", "notes.txt",
+                    "scripts/check_hygiene.sh"],
+                   cwd=repo, check=True, capture_output=True, timeout=60)
+    env = dict(os.environ, GUARD_NAMES="never-matches-anything")
+    proc = subprocess.run([_bash(), "scripts/check_hygiene.sh"], cwd=repo,
+                          env=env, capture_output=True, text=True, timeout=60)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+
+
+@pytest.mark.skipif(_bash() is None or shutil.which("git") is None,
+                    reason="bash/git not available")
 def test_hygiene_matches_non_ascii_paths(tmp_path):
     repo = _git_repo(tmp_path)
     guarded = "پنهان.md"

@@ -73,24 +73,20 @@ EOF
 # a credential scanner — it only looks for shapes that never belong
 # in a repository. Binary files are skipped; lines with obviously
 # placeholder values (empty, or made of x/*/example tokens) pass.
-secret_hits=""
-while IFS= read -r file; do
-  [ -z "$file" ] || [ ! -f "$file" ] && continue
-  case "$file" in
-    *.png|*.jpg|*.jpeg|*.gif|*.ico|*.ttf|*.otf|*.zip|*.gz|*.exe|*.dll|*.pyc) continue ;;
-  esac
-  if grep -Iq . "$file" 2>/dev/null; then
-    hits="$(grep -InE -- \
+# One git grep pass over tracked files replaces a per-file grep loop
+# (which forks twice for every tracked file and stalls on Windows CI).
+# Pathspec exclusions skip known binary formats; -I skips any remaining
+# NUL-containing file. git grep prints path:line:text, so the same
+# placeholder filter and unique filename extraction still apply.
+secret_hits="$(git grep -IInE -- \
       '-----BEGIN [A-Z ]*PRIVATE KEY-----|ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16}|(password|passwd|secret|api[_-]?key)[[:space:]]*[:=][[:space:]]*"[^"[:space:]]{7,}"' \
-      "$file" 2>/dev/null | grep -viE 'example|placeholder|changeme|your[-_]|xxxx|\*\*\*|test[-_]?only|dummy|redacted' || true)"
-    if [ -n "$hits" ]; then
-      secret_hits="${secret_hits}
-$file"
-    fi
-  fi
-done <<EOF
-$tracked
-EOF
+      -- . \
+      ':(exclude)*.png' ':(exclude)*.jpg' ':(exclude)*.jpeg' \
+      ':(exclude)*.gif' ':(exclude)*.ico' ':(exclude)*.ttf' \
+      ':(exclude)*.otf' ':(exclude)*.zip' ':(exclude)*.gz' \
+      ':(exclude)*.exe' ':(exclude)*.dll' ':(exclude)*.pyc' \
+    2>/dev/null | grep -viE 'example|placeholder|changeme|your[-_]|xxxx|\*\*\*|test[-_]?only|dummy|redacted' \
+    | cut -d: -f1 | sort -u || true)"
 
 if [ -n "$secret_hits" ]; then
   echo "::error::Tracked text file(s) match an obvious secret shape:"
