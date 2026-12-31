@@ -1,3 +1,4 @@
+import pytest
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QApplication, QMessageBox, QTableWidget
 from darspack import i18n
@@ -284,6 +285,51 @@ def test_move_to_trash_keeps_row_when_move_fails(tmp_path, monkeypatch):
             "SELECT COUNT(*) c FROM files").fetchone()["c"] == 1
         assert list(lib.trash_meta_dir.glob("*.json")) == []
         assert list(lib.trash_dir.iterdir()) == []
+
+
+def test_move_to_trash_restores_bytes_when_catalog_delete_fails(
+        tmp_path, monkeypatch):
+    """A busy database during the catalog DELETE must not strand a
+    catalogued file in .trash/: the file goes back to files/ and its
+    sidecar is removed so the row and its bytes agree again."""
+    import sqlite3
+
+    with Library(tmp_path / "lib") as lib:
+        src = tmp_path / "doc.pdf"
+        src.write_bytes(b"precious")
+        r = import_file(lib, src)
+        stored = lib.stored_path(
+            lib.conn.execute(
+                "SELECT * FROM files WHERE id=?", (r.file_id,)).fetchone())
+
+        class LockedConn:
+            """Fail only the catalog DELETE; forward everything else."""
+
+            def __init__(self, real):
+                self._real = real
+
+            def execute(self, sql, *a, **kw):
+                if isinstance(sql, str) and sql.startswith("DELETE FROM files"):
+                    raise sqlite3.OperationalError("database is locked")
+                return self._real.execute(sql, *a, **kw)
+
+            def __getattr__(self, name):
+                return getattr(self._real, name)
+
+            def __enter__(self):
+                return self._real.__enter__()
+
+            def __exit__(self, *exc):
+                return self._real.__exit__(*exc)
+
+        monkeypatch.setattr(lib, "conn", LockedConn(lib.conn))
+        with pytest.raises(sqlite3.OperationalError):
+            lib.move_to_trash(r.file_id)
+        assert lib.conn.execute(
+            "SELECT COUNT(*) c FROM files").fetchone()["c"] == 1
+        assert stored.is_file() and stored.read_bytes() == b"precious"
+        assert list(lib.trash_dir.iterdir()) == []
+        assert list(lib.trash_meta_dir.iterdir()) == []
 
 
 def _trash_three(lib, tmp_path):

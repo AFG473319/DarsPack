@@ -1239,9 +1239,27 @@ class Library:
                 trash_name = self._planned_trash_name(src_file.name)
                 src_file = None
 
-        with self.conn:
-            self.conn.execute("DELETE FROM files WHERE id=?", (file_id,))
-            db.log(self.conn, "delete", row["original_name"])
+        try:
+            with self.conn:
+                self.conn.execute("DELETE FROM files WHERE id=?", (file_id,))
+                db.log(self.conn, "delete", row["original_name"])
+        except BaseException:
+            # The catalog transaction rolled back, so the row still points
+            # at src_file. Put the bytes back and drop the sidecar; leaving
+            # them in .trash/ would strand a catalogued file in the bin.
+            # Never overwrite src_file: if something else claimed that name
+            # meanwhile, leave the copy safely in trash with its sidecar.
+            if src_file is not None and trash_name:
+                trashed = self.trash_dir / trash_name
+                try:
+                    if not src_file.exists() and trashed.is_file() \
+                            and not trashed.is_symlink():
+                        os.replace(trashed, src_file)
+                        _unlink_quietly(
+                            self.trash_meta_dir / f"{trash_name}.json")
+                except OSError:
+                    pass
+            raise
 
         return {
             "id": file_id,
