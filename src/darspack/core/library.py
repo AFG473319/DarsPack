@@ -977,7 +977,10 @@ class Library:
                                [str(t).strip() for t in expected_tags])
         clean_subject = (None if subject_name is None
                          else self._clean_subject_name(subject_name))
-        with self.conn:
+        # BEGIN IMMEDIATE takes the write lock before _apply_metadata_entry
+        # reads the row for its drift check, so a concurrent edit cannot
+        # commit between that read and the UPDATE.
+        with db.immediate_tx(self.conn):
             self._apply_metadata_entry(file_id, cleaned, clean_subject,
                                        clean_tags, expected,
                                        clean_expected_tags)
@@ -1035,7 +1038,10 @@ class Library:
                 else [str(t).strip() for t in raw_expected_tags])
             prepared.append((file_id, cleaned, clean_subject, clean_tags,
                              expected, clean_expected_tags))
-        with self.conn:
+        # Hold the write lock across both phases: an optimistic drift
+        # check that reads under a deferred transaction can be defeated
+        # by another writer committing between phase 1 and phase 2.
+        with db.immediate_tx(self.conn):
             # Phase 1: every row exists and no snapshot has drifted.
             for file_id, cleaned, _sn, _tags, expected, exp_tags \
                     in prepared:

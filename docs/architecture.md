@@ -94,6 +94,8 @@ CREATE TABLE files (
 );
 CREATE INDEX idx_files_sha ON files(sha256);
 CREATE INDEX idx_files_name_norm ON files(name_norm);
+CREATE INDEX idx_files_subject ON files(subject_id);
+CREATE INDEX idx_files_available ON files(available);
 CREATE TABLE tags (
   id INTEGER PRIMARY KEY, name TEXT NOT NULL, normalized TEXT NOT NULL UNIQUE
 );
@@ -105,9 +107,15 @@ CREATE TABLE file_tags (
 CREATE TABLE activity_log (  -- user log: what the user did, when
   id INTEGER PRIMARY KEY, ts TEXT NOT NULL, action TEXT NOT NULL, detail TEXT DEFAULT ''
 );
+CREATE INDEX idx_log_ts ON activity_log(ts);
 CREATE TABLE hint_rules (    -- learned token→subject memory (A4): pre-fill only
   token TEXT PRIMARY KEY, subject_id INTEGER REFERENCES subjects(id),
   hits INTEGER NOT NULL DEFAULT 0, last_used TEXT NOT NULL
+);
+CREATE TABLE hint_votes (    -- one vote count per token + candidate subject
+  token TEXT NOT NULL, subject_id INTEGER NOT NULL REFERENCES subjects(id) ON DELETE CASCADE,
+  hits INTEGER NOT NULL DEFAULT 0, last_used TEXT NOT NULL,
+  PRIMARY KEY (token, subject_id)
 );
 CREATE TABLE import_skips (  -- duplicates the importer refused to copy
   id INTEGER PRIMARY KEY, ts TEXT NOT NULL, sha256 TEXT NOT NULL,
@@ -191,7 +199,8 @@ Allows students and teachers to curate revision bundles (`ExamPackDialog`) filte
 
 - Import/hash: one `QThread` worker per batch, progress signals → progress bar; UI never blocks.
 - Web server: its own `ThreadingHTTPServer` thread, started/stopped by the share toggle.
-- SQLite: one connection per thread, WAL mode; writes serialized by a single `threading.Lock`. Simple, explainable, sufficient for one user.
+- SQLite: one connection per thread, WAL mode, foreign keys ON, 5-second busy timeout. Concurrent writers are serialized by SQLite's write lock, not a Python mutex. Two narrow `threading.Lock`s cover operations that span SQLite and disk: `db._SCHEMA_LOCK` serializes first-open schema setup/migration, and `Library._move_lock` serializes filesystem moves (trash, restore, sweep) within one `Library` instance.
+- Optimistic edits: `db.immediate_tx()` takes `BEGIN IMMEDIATE` before reading the row, so the read and the write of a metadata update or migration share one write transaction and a concurrent edit cannot slip between them. `with conn:` alone is not enough: Python's sqlite3 starts a deferred transaction only on the first DML statement, leaving a gap after the read.
 
 ## 6. LAN web client & sync (opt-in)
 

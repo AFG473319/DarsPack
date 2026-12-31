@@ -639,3 +639,69 @@ def test_list_trash_skips_directories(tmp_path):
         (lib.trash_dir / "real.pdf").write_bytes(b"real")
         items = lib.list_trash()
         assert [i["trash_name"] for i in items] == ["real.pdf"]
+
+
+def _plant_note_row(lib, note="original"):
+    lib.conn.execute(
+        """INSERT INTO files(stored_name, original_name, name_norm,
+           size_bytes, sha256, imported_at, note)
+           VALUES ('000001.pdf', 'a.pdf', 'a', 1, 'sha-note', 't', ?)""",
+        (note,))
+    lib.conn.commit()
+    return lib.conn.execute("SELECT id FROM files").fetchone()["id"]
+
+
+def test_metadata_drift_check_holds_the_write_lock(tmp_path, monkeypatch):
+    # The drift check reads the row before the UPDATE. Without a write
+    # transaction started first, a second connection can commit a new
+    # value between those two statements and the UPDATE overwrites it
+    # silently, defeating the optimistic concurrency guard.
+    with Library(tmp_path / "lib") as lib:
+        fid = _plant_note_row(lib)
+        other = sqlite3.connect(str(lib.db_path), timeout=0.05)
+        blocked = []
+        real_check = lib._check_drift
+
+        def racing_check(row, cleaned, expected):
+            real_check(row, cleaned, expected)
+            try:
+                with other:
+                    other.execute("UPDATE files SET note=? WHERE id=?",
+                                  ("concurrent", fid))
+            except sqlite3.OperationalError:
+                blocked.append(True)
+
+        monkeypatch.setattr(lib, "_check_drift", racing_check)
+        lib.update_file_metadata(fid, expected={"note": "original"},
+                                 note="mine")
+        assert blocked == [True]
+        assert lib.file_metadata(fid)["note"] == "mine"
+        other.close()
+
+
+def test_atomic_metadata_batch_checks_drift_under_the_write_lock(
+        tmp_path, monkeypatch):
+    with Library(tmp_path / "lib") as lib:
+        fid = _plant_note_row(lib)
+        other = sqlite3.connect(str(lib.db_path), timeout=0.05)
+        blocked = []
+        real_check = lib._check_drift
+
+        def racing_check(row, cleaned, expected):
+            real_check(row, cleaned, expected)
+            try:
+                with other:
+                    other.execute("UPDATE files SET note=? WHERE id=?",
+                                  ("concurrent", fid))
+            except sqlite3.OperationalError:
+                blocked.append(True)
+
+        monkeypatch.setattr(lib, "_check_drift", racing_check)
+        rows = lib.update_files_metadata_atomic(
+            [{"file_id": fid, "values": {"note": "mine"},
+              "expected": {"note": "original"}}])
+        # Phase 1 (preflight drift check) and phase 2 (per-entry check in
+        # _apply_metadata_entry) both run while the write lock is held.
+        assert blocked == [True, True]
+        assert rows[0]["note"] == "mine"
+        other.close()

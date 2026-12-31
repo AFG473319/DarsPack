@@ -149,8 +149,16 @@ def init_schema(conn: sqlite3.Connection) -> None:
 
 
 @contextmanager
-def _immediate_tx(conn: sqlite3.Connection):
-    """Serialize a short write transaction; join an existing one."""
+def immediate_tx(conn: sqlite3.Connection):
+    """Serialize a short write transaction; join an existing one.
+
+    Callers whose correctness depends on reading a consistent snapshot
+    immediately before writing (migrations, optimistic drift checks)
+    enter here instead of using ``with conn:``, which opens a deferred
+    read transaction and allows another writer to commit between the
+    read and the write. Additive cleanup: callers that already own a
+    transaction keep it, so nested use is safe.
+    """
     if conn.in_transaction:
         yield
         return
@@ -217,7 +225,7 @@ def migrate(conn: sqlite3.Connection) -> None:
             raise ValueError(
                 f"catalog schema v{version} is newer than this app "
                 f"understands (v{SCHEMA_VERSION}); update the app")
-        with _immediate_tx(conn):
+        with immediate_tx(conn):
             # Re-read under the write lock: another process or thread may
             # have finished migrating while we waited for it.
             version = conn.execute("PRAGMA user_version").fetchone()[0]
