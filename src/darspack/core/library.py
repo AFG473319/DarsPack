@@ -252,6 +252,10 @@ class Library:
         self.db_path = self.root / "catalog.db"
         self.files_dir = self.root / "files"
         self.conn = None
+        # True when an existing catalog lost its rows (truncated/zero-byte
+        # file, power loss) while files/ still holds catalogued bytes.
+        # Startup leaves those files in place and asks the UI to warn.
+        self.catalog_empty_with_files = False
         # Serializes filesystem moves (trash/restore/sweep) between
         # threads sharing this Library instance; destinations are
         # re-checked under the lock so a move never clobbers a file
@@ -270,12 +274,44 @@ class Library:
         catalog_existed = self.db_path.exists()
         self.conn = db.connect(self.db_path)
         if self.maintain:
+            # Read the ownership stamp BEFORE init_schema stamps it.
+            # An existing catalog without our stamp is either a truncated
+            # / zero-byte catalog or a legacy one; with 0 file rows and
+            # real files in files/ we must never sweep (C1).
+            established = (self.conn.execute(
+                "PRAGMA application_id").fetchone()[0] == db.CATALOG_APP_ID)
             db.init_schema(self.conn)      # creates tables + runs migrations
             self.seed_subjects()
             if catalog_existed:
-                self.sweep_orphans()
+                if not established and self._catalog_is_empty_with_files():
+                    self.catalog_empty_with_files = True
+                    self._log_sweep(
+                        "sweep_skip",
+                        "unverified empty catalog: stored files preserved")
+                else:
+                    self.sweep_orphans()
             self.health_check()
         return self
+
+    def _catalog_is_empty_with_files(self) -> bool:
+        """True if the catalog has no file rows but files/ has stored bytes."""
+        if self.conn is None:
+            return False
+        if self.conn.execute("SELECT 1 FROM files LIMIT 1").fetchone() is not None:
+            return False
+        try:
+            entries = list(self.files_dir.iterdir())
+        except OSError:
+            return False
+        for p in entries:
+            if p.name in {".trash", ".trash_meta"} or p.name.startswith("tmp_"):
+                continue
+            try:
+                if not p.is_symlink() and p.is_file():
+                    return True
+            except OSError:
+                continue
+        return False
 
     @classmethod
     def for_background(cls, root) -> "Library":
@@ -571,10 +607,35 @@ class Library:
                 "sweep_skip", f"{name} (trash folder unusable, left in place)")
             return
         dest = self._trash_dest_for(name)
+        claimed_meta = None
         try:
-            os.replace(p, dest)
+            # A swept file has no catalog row, but its original filename
+            # and content hash still belong to the user. A sidecar keeps
+            # that identity on restore instead of listing it as 000001.pdf
+            # with "?" for the subject.
+            if self._internal_subdir_ok(self.trash_meta_dir):
+                self.trash_meta_dir.mkdir(parents=True, exist_ok=True)
+                if not self._internal_subdir_ok(self.trash_meta_dir):
+                    raise OSError("trash meta folder unusable")
+                claimed_meta = _try_claim_destination(
+                    self.trash_meta_dir, f"{dest.name}.json")
+                if claimed_meta is not None:
+                    _write_sidecar_atomic(claimed_meta, {
+                        "original_name": name,
+                        "stored_name": name,
+                        "size": size,
+                        "sha256": digest,
+                        "deleted_at": datetime.now().isoformat(),
+                        "swept": True,
+                    })
+            try:
+                os.replace(p, dest)
+            except OSError:
+                _unlink_quietly(claimed_meta)
+                raise
         except OSError:
-            _unlink_quietly(dest)      # only the placeholder we claimed
+            _unlink_quietly(dest)      # only the placeholders we claimed
+            _unlink_quietly(claimed_meta)
             self._log_sweep("sweep_skip", f"{name} (locked, left in place)")
             return
         self._log_sweep(
