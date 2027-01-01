@@ -181,16 +181,28 @@ _SCHEMA_LOCK = threading.Lock()
 
 def init_schema(conn: sqlite3.Connection) -> None:
     """Create all tables if missing, then migrate; safe to call on every open."""
-    with _SCHEMA_LOCK:
-        if not _owns_catalog(conn):
-            raise ForeignCatalogError(
-                "this catalog.db belongs to another application, not DarsPack")
-        # executescript commits implicitly before running, so DDL and the
-        # migrations below cannot share one transaction; the lock keeps
-        # threads of this process from racing DDL against each other.
-        conn.executescript(SCHEMA)
-        conn.commit()
-    migrate(conn)
+    # On Windows a WAL checkpoint restarting -shm can make a DDL write
+    # transiently report SQLITE_READONLY even though the catalog is
+    # writable. Bound the retry around the whole idempotent setup;
+    # ownership errors are ValueError and propagate immediately.
+    for attempt in range(6):
+        try:
+            with _SCHEMA_LOCK:
+                if not _owns_catalog(conn):
+                    raise ForeignCatalogError(
+                        "this catalog.db belongs to another application, "
+                        "not DarsPack")
+                # executescript commits implicitly before running, so DDL
+                # and the migrations below cannot share one transaction;
+                # the lock keeps threads of this process from racing DDL.
+                conn.executescript(SCHEMA)
+                conn.commit()
+            migrate(conn)
+            return
+        except sqlite3.OperationalError as exc:
+            if "readonly" not in str(exc).lower() or attempt == 5:
+                raise
+            time.sleep(0.01)
 
 
 @contextmanager
@@ -276,7 +288,7 @@ def migrate(conn: sqlite3.Connection) -> None:
             # (or a fresh one whose schema was just created) is marked
             # without racing another opener's header write.
             if conn.execute("PRAGMA application_id").fetchone()[0] != CATALOG_APP_ID:
-                conn.execute(f"PRAGMA application_id = {CATALOG_APP_ID}")
+                _stamp_application_id(conn)
             # Re-read under the write lock: another process or thread may
             # have finished migrating while we waited for it.
             version = conn.execute("PRAGMA user_version").fetchone()[0]
@@ -332,6 +344,23 @@ def migrate(conn: sqlite3.Connection) -> None:
                             "skipped stored_name unique index (duplicates)")
                 conn.execute(f"PRAGMA user_version = {target}")
                 log(conn, "migrate", f"schema v{target}")
+
+
+def _stamp_application_id(conn: sqlite3.Connection) -> None:
+    """Write the ownership stamp, riding out a Windows WAL checkpoint restart.
+
+    A WAL checkpoint restarting -shm can transiently report SQLITE_READONLY
+    on a header write even though the catalog is writable (the same reason
+    ``immediate_tx`` retries BEGIN IMMEDIATE).
+    """
+    for attempt in range(6):
+        try:
+            conn.execute(f"PRAGMA application_id = {CATALOG_APP_ID}")
+            return
+        except sqlite3.OperationalError as exc:
+            if "readonly" not in str(exc).lower() or attempt == 5:
+                raise
+            time.sleep(0.01)
 
 
 def check_compatibility(conn: sqlite3.Connection) -> None:

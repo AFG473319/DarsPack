@@ -389,8 +389,9 @@ class Library:
                 self.conn.execute(
                     "UPDATE files SET available=1 WHERE id=?", (file_id,))
             db.log(self.conn, "healthcheck",
-                   f"deep={int(deep)} missing={len(missing)}"
-                   f" healed={len(healed)}")
+                   (f"deep=1 missing={len(missing)} healed={len(healed)}"
+                    if deep else
+                    f"missing={len(missing)} healed={len(healed)}"))
         # Only files actually absent or corrupt count as problems; a
         # healed flag is good news, not a missing file.
         return len(missing)
