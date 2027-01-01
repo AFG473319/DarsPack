@@ -1376,24 +1376,6 @@ def _file_exists(conn, fid: int) -> bool:
                         (fid,)).fetchone() is not None
 
 
-def _save_tags(conn, fid: int, text: str) -> None:
-    """Replace a file's tags with the comma/«،»-separated text field.
-
-    Shared by the classify and metadata save paths — one definition of
-    what a tag field means (B12).
-    """
-    conn.execute("DELETE FROM file_tags WHERE file_id=?", (fid,))
-    for tag in text.replace(",", "،").split("،"):
-        tag = tag.strip()
-        if not tag:
-            continue
-        tag_id = db.get_or_create(conn, "tags", tag)
-        if tag_id is not None:
-            conn.execute(
-                "INSERT OR IGNORE INTO file_tags(file_id, tag_id) VALUES (?,?)",
-                (fid, tag_id))
-
-
 KIND_VALUES = ("جزوه", "نمونه‌سوال", "کاربرگ", "تکلیف", "سایر")
 
 # Canonical (stored) kind -> i18n display key, so the picker follows the
@@ -2036,50 +2018,11 @@ class ClassifyDialog(QDialog):
                 return
         subject_keys = {match_key(r["name"])
                         for r in conn.execute("SELECT name FROM subjects")}
-        update_atomic = getattr(self.lib,
-                                "update_files_metadata_atomic", None)
-        if callable(update_atomic):
-            self._save_all_atomic(update_atomic, all_values, subject_keys)
-            return
-        update = getattr(self.lib, "update_file_metadata", None)
-        if callable(update):
-            self._save_all_via_core(update, all_values, subject_keys)
-            return
-        skipped = 0
-        try:
-            with conn:
-                for fid, values in all_values:
-                    # A file deleted while this dialog was open (trash, web
-                    # client, another instance) is skipped, not a crash.
-                    if not _file_exists(conn, fid):
-                        skipped += 1
-                        continue
-                    name = values["subject"].strip()
-                    subject_id = (db.get_or_create(conn, "subjects", name)
-                                  if name else None)
-                    kind_value = validated_kind(
-                        values["kind"], self._rows_by_id[fid]["kind"])
-                    conn.execute(
-                        """UPDATE files SET subject_id=?, chapter=?, kind=?,
-                           lesson=?, school_year=? WHERE id=?""",
-                        (subject_id, values["chapter"] or None,
-                         kind_value, values["lesson"] or None,
-                         latin_digits(values["year"]) or None, fid))
-                    if name:
-                        self._learn_tokens(fid, name, subject_keys)
-                    _save_tags(conn, fid, values["tags"])
-                db.log(conn, "classify",
-                       f"{len(all_values) - skipped} files")
-        except sqlite3.IntegrityError:
-            QMessageBox.warning(self, self.windowTitle(), tr("err_file_gone"))
-            return
-        except sqlite3.OperationalError:
-            QMessageBox.warning(self, self.windowTitle(), tr("err_db_busy"))
-            return
-        if skipped:
-            QMessageBox.information(self, self.windowTitle(), tr("err_file_gone"))
-        self._discard_confirmed = True
-        self.accept()
+        # The core atomic API is the only save path: a legacy direct-SQL
+        # fallback updated tags outside the field transaction without a
+        # drift guard, so a concurrent edit could be silently overwritten.
+        self._save_all_atomic(self.lib.update_files_metadata_atomic,
+                              all_values, subject_keys)
 
     def _save_all_atomic(self, apply_atomic, all_values,
                          subject_keys) -> None:
@@ -2153,56 +2096,6 @@ class ClassifyDialog(QDialog):
         if skipped:
             QMessageBox.information(self, self.windowTitle(),
                                     tr("err_file_gone"))
-        self._discard_confirmed = True
-        self.accept()
-
-    def _save_all_via_core(self, update, all_values, subject_keys) -> None:
-        """Save through Library.update_file_metadata when the core
-        offers it: only changed fields are sent, with the open-time
-        snapshot as `expected`, so a concurrent edit surfaces as a
-        reopen message instead of a silent overwrite."""
-        conn = self.lib.conn
-        skipped = 0
-        try:
-            for fid, values in all_values:
-                if not _file_exists(conn, fid):
-                    skipped += 1
-                    continue
-                name = values["subject"].strip()
-                subject_id = (db.get_or_create(conn, "subjects", name)
-                              if name else None)
-                kind_value = validated_kind(
-                    values["kind"], self._rows_by_id[fid]["kind"]) or None
-                new_values = {
-                    "subject_id": subject_id,
-                    "chapter": values["chapter"] or None,
-                    "kind": kind_value,
-                    "lesson": values["lesson"] or None,
-                    "school_year": latin_digits(values["year"]) or None,
-                }
-                changed, expected = _changed_expected(
-                    self._open_snapshot.get(fid, {}), new_values)
-                try:
-                    update(fid, expected=expected, **changed)
-                except KeyError:
-                    skipped += 1
-                    continue
-                with conn:
-                    if name:
-                        self._learn_tokens(fid, name, subject_keys)
-                    _save_tags(conn, fid, values["tags"])
-            with conn:
-                db.log(conn, "classify",
-                       f"{len(all_values) - skipped} files")
-        except ValueError as exc:
-            QMessageBox.warning(self, self.windowTitle(),
-                                _metadata_update_error_text(exc))
-            return
-        except sqlite3.OperationalError:
-            QMessageBox.warning(self, self.windowTitle(), tr("err_db_busy"))
-            return
-        if skipped:
-            QMessageBox.information(self, self.windowTitle(), tr("err_file_gone"))
         self._discard_confirmed = True
         self.accept()
 
@@ -2625,38 +2518,7 @@ class MetadataDialog(QDialog):
             QMessageBox.warning(self, self.windowTitle(),
                                 tr("err_kind_not_allowed"))
             return
-        update = getattr(self.lib, "update_file_metadata", None)
-        if callable(update):
-            self._save_via_core(update, kind_value)
-            return
-        try:
-            with conn:
-                subject_text = self.subject.currentText().strip()
-                subject_id = (db.get_or_create(conn, "subjects",
-                                               subject_text)
-                              if subject_text else None)
-                if subject_text and subject_id is None:
-                    # a name with no searchable text changes nothing
-                    subject_id = self.row["subject_id"]
-                chapter = self.chapter.value() or None
-                conn.execute(
-                    """UPDATE files SET subject_id=?, chapter=?, lesson=?,
-                       kind=?, school_year=?, note=?
-                       WHERE id=?""",
-                    (subject_id, chapter, self.lesson.value() or None,
-                     kind_value or None,
-                     latin_digits(self.year.currentText().strip()) or None,
-                     self.note.text(), self.file_id))
-                _save_tags(conn, self.file_id, self.tags.text())
-                db.log(conn, "edit_meta", f"id={self.file_id}")
-        except sqlite3.IntegrityError:
-            QMessageBox.warning(self, self.windowTitle(), tr("err_file_gone"))
-            self.reject()
-            return
-        except sqlite3.OperationalError:   # e.g. "database is locked"
-            QMessageBox.warning(self, self.windowTitle(), tr("err_db_busy"))
-            return
-        self.accept()
+        self._save_via_core(self.lib.update_file_metadata, kind_value)
 
     def _save_via_core(self, update, kind_value) -> None:
         """Save changed fields through Library.update_file_metadata
@@ -2836,7 +2698,6 @@ class BulkEditDialog(QDialog):
         return values, subject_name, subject_unusable
 
     def _apply(self) -> None:
-        conn = self.lib.conn
         values, subject_name, subject_unusable = self._chosen_values()
         use_subject = bool(
             subject_name and subject_name != tr("bulk_none")
@@ -2848,39 +2709,14 @@ class BulkEditDialog(QDialog):
             # nothing (usable) chosen → no write at all
             self.reject()
             return
-        apply_atomic = getattr(self.lib,
-                               "update_files_metadata_atomic", None)
         try:
-            if callable(apply_atomic):
-                entries = []
-                for fid in self.file_ids:
-                    entry = {"file_id": fid, "values": dict(values)}
-                    if use_subject:
-                        entry["subject_name"] = subject_name
-                    entries.append(entry)
-                apply_atomic(entries)
-            else:
-                with conn:
-                    sets, params = [], []
-                    if use_subject:
-                        subject_id = db.get_or_create(
-                            conn, "subjects", subject_name)
-                        if subject_id is not None:
-                            sets.append("subject_id=?")
-                            params.append(subject_id)
-                    for field in ("chapter", "lesson", "kind",
-                                  "school_year"):
-                        if field in values:
-                            sets.append(f"{field}=?")
-                            params.append(values[field])
-                    if sets:
-                        for fid in self.file_ids:
-                            conn.execute(
-                                f"UPDATE files SET "
-                                f"{', '.join(sets)} WHERE id=?",
-                                (*params, fid))
-                        db.log(conn, "bulk_edit",
-                               f"{len(self.file_ids)} files")
+            entries = []
+            for fid in self.file_ids:
+                entry = {"file_id": fid, "values": dict(values)}
+                if use_subject:
+                    entry["subject_name"] = subject_name
+                entries.append(entry)
+            self.lib.update_files_metadata_atomic(entries)
         except ValueError:
             # e.g. an overlong subject: the core validates the whole
             # batch before writing anything, so a retry is safe.

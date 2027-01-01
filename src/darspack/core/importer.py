@@ -201,7 +201,19 @@ def _heal_missing_row(conn, files_dir, sha, shown_name, tmp, fill):
                 "UPDATE files SET available=1, size_bytes=? WHERE id=?",
                 (tmp_size, row["id"]))
             db.log(conn, "heal", f"{shown_name} → {dest.name}")
-            shutil.copy2(first_dest, dest)
+            # Stage the twin copy in files/ and publish it atomically: a
+            # crash mid-copy used to leave a partial file under the twin's
+            # stored_name while its catalog row claimed available=1.
+            staged = dest.parent / f"tmp_heal-{uuid.uuid4().hex}"
+            try:
+                shutil.copy2(first_dest, staged)
+                os.replace(staged, dest)
+            except BaseException:
+                try:
+                    staged.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                raise
         if healed_id is None:
             healed_id = row["id"]
     return healed_id

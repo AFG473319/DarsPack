@@ -31,6 +31,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 from .. import asset_path
+from ..core import db
 from ..core.content_safety import has_dangerous_suffix
 from ..core.library import Library
 from ..core.normalize import (MAX_NOTE_LEN, MAX_SCHOOL_YEAR_LEN,
@@ -62,7 +63,19 @@ def _open_server_library(root: str) -> Library:
     library first, so the schema already exists and the server threads
     only need to read/query.
     """
-    return Library(root, maintain=False).open()
+    # sqlite3.connect would create a zero-byte catalog.db on a folder
+    # without one (the desktop's empty-catalog guard would then treat
+    # every stored file as needing recovery). Refuse to open instead.
+    catalog = Path(root) / "catalog.db"
+    if not catalog.is_file():
+        raise FileNotFoundError(f"library not initialized: {catalog}")
+    lib = Library(root, maintain=False).open()
+    try:
+        db.check_compatibility(lib.conn)
+    except Exception:
+        lib.close()
+        raise
+    return lib
 
 CLIENT_DIR: Path
 if getattr(sys, "frozen", False):

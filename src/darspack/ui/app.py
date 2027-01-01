@@ -16,7 +16,7 @@ from PySide6.QtWidgets import QApplication, QMessageBox
 
 from .. import APP_NAME, asset_path
 from .. import i18n
-from ..paths import default_library_path
+from ..paths import default_library_path, library_location_risk
 from . import theme
 from . import motion
 from .user_errors import atomic_write_text
@@ -173,7 +173,7 @@ def _recover_library_path(raw_text: str) -> Path | None:
     return None
 
 
-def load_settings() -> tuple[dict, Path, bool]:
+def load_settings(warnings: list[str] | None = None) -> tuple[dict, Path, bool]:
     """Read settings.json from the (possibly default) library folder.
 
     Returns (settings, settings_path, damaged). A corrupt file, a
@@ -217,6 +217,10 @@ def load_settings() -> tuple[dict, Path, bool]:
             settings["library"] = str(library)
             damaged = True
         else:
+            # A typo in the configured path used to create and open an
+            # empty library silently, looking like total data loss.
+            if not candidate.exists() and warnings is not None:
+                warnings.append("library_missing")
             library = candidate
     try:
         library.mkdir(parents=True, exist_ok=True)
@@ -519,7 +523,8 @@ def run() -> None:
     app = QApplication(sys.argv)
     _install_excepthook()
 
-    settings, settings_path, damaged = load_settings()
+    warnings: list[str] = []
+    settings, settings_path, damaged = load_settings(warnings=warnings)
     i18n.set_language(settings.get("language", "fa"))
     # A second copy shows a message and exits instead of opening
     # a second window on the same library; permission/path errors report cleanly.
@@ -580,6 +585,20 @@ def run() -> None:
     # no shortcut registration to take one from.
     window.setWindowIcon(app.windowIcon())
     _set_window_class_icon(int(window.winId()))
+    # Data-safety warnings: never silent about an empty-catalog recovery,
+    # a mistyped/missing configured library, or a cloud/USB location.
+    if getattr(getattr(window, "lib", None), "catalog_empty_with_files", False):
+        QMessageBox.warning(
+            window, i18n.tr("empty_catalog_title"),
+            i18n.tr("empty_catalog_msg").format(path=settings["library"]))
+    if "library_missing" in warnings:
+        QMessageBox.warning(
+            window, i18n.tr("library_risk_title"),
+            i18n.tr("library_missing_msg").format(path=settings["library"]))
+    if library_location_risk(Path(settings["library"])) is not None:
+        QMessageBox.warning(
+            window, i18n.tr("library_risk_title"),
+            i18n.tr("library_cloud_msg").format(path=settings["library"]))
     if _smoke_requested():
         print("DarsPack ready", flush=True)
         sys.exit(_smoke_run(window, app))

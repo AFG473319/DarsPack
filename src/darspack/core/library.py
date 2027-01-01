@@ -85,13 +85,24 @@ def safe_member_path(base, stored_name) -> Path:
     return safe_stored_path(base, stored_name)
 
 
-def _row_file_present(files_dir, row) -> bool:
-    """True if the row's file really is in files/ with the catalogued size."""
+def _row_file_intact(files_dir, row, deep: bool = False) -> bool:
+    """True if the row's file is in files/ with the catalogued size (and hash)."""
     try:
         path = safe_member_path(files_dir, row["stored_name"])
-        return path.is_file() and path.stat().st_size == row["size_bytes"]
+        if (files_dir / row["stored_name"]).is_symlink():
+            return False
+        if not path.is_file() or path.stat().st_size != row["size_bytes"]:
+            return False
+        if deep and sha256_file(path) != row["sha256"]:
+            return False
+        return True
     except (OSError, ValueError, TypeError, KeyError, IndexError):
         return False
+
+
+def _row_file_present(files_dir, row) -> bool:
+    """True if the row's file really is in files/ with the catalogued size."""
+    return _row_file_intact(files_dir, row, deep=False)
 
 
 def _sidecar_text(value, fallback: str = "", max_len: int = MAX_NAME_LEN) -> str:
@@ -252,6 +263,10 @@ class Library:
         self.db_path = self.root / "catalog.db"
         self.files_dir = self.root / "files"
         self.conn = None
+        # True when an existing catalog lost its rows (truncated/zero-byte
+        # file, power loss) while files/ still holds catalogued bytes.
+        # Startup leaves those files in place and asks the UI to warn.
+        self.catalog_empty_with_files = False
         # Serializes filesystem moves (trash/restore/sweep) between
         # threads sharing this Library instance; destinations are
         # re-checked under the lock so a move never clobbers a file
@@ -270,12 +285,44 @@ class Library:
         catalog_existed = self.db_path.exists()
         self.conn = db.connect(self.db_path)
         if self.maintain:
+            # Read the ownership stamp BEFORE init_schema stamps it.
+            # An existing catalog without our stamp is either a truncated
+            # / zero-byte catalog or a legacy one; with 0 file rows and
+            # real files in files/ we must never sweep (C1).
+            established = (self.conn.execute(
+                "PRAGMA application_id").fetchone()[0] == db.CATALOG_APP_ID)
             db.init_schema(self.conn)      # creates tables + runs migrations
             self.seed_subjects()
             if catalog_existed:
-                self.sweep_orphans()
+                if not established and self._catalog_is_empty_with_files():
+                    self.catalog_empty_with_files = True
+                    self._log_sweep(
+                        "sweep_skip",
+                        "unverified empty catalog: stored files preserved")
+                else:
+                    self.sweep_orphans()
             self.health_check()
         return self
+
+    def _catalog_is_empty_with_files(self) -> bool:
+        """True if the catalog has no file rows but files/ has stored bytes."""
+        if self.conn is None:
+            return False
+        if self.conn.execute("SELECT 1 FROM files LIMIT 1").fetchone() is not None:
+            return False
+        try:
+            entries = list(self.files_dir.iterdir())
+        except OSError:
+            return False
+        for p in entries:
+            if p.name in {".trash", ".trash_meta"} or p.name.startswith("tmp_"):
+                continue
+            try:
+                if not p.is_symlink() and p.is_file():
+                    return True
+            except OSError:
+                continue
+        return False
 
     @classmethod
     def for_background(cls, root) -> "Library":
@@ -306,25 +353,28 @@ class Library:
             "WHERE EXISTS (SELECT 1 FROM files f WHERE f.subject_id = s.id) "
             "ORDER BY s.name").fetchall()
 
-    def health_check(self) -> int:
-        """Verify every stored file is still on disk (B1) — return how many are not.
+    def health_check(self, deep: bool = False) -> int:
+        """Verify every stored file is still on disk (B1) — return problems.
 
-        DarsPack's headline promise is «یک بار ذخیره کن، برای همیشه نگه
-        دار», but a file can vanish behind the catalog's back (bad USB
-        sync, antivirus, an over-eager cleaner). A row whose file is
-        missing or whose size no longer matches gets available=0; a row
-        whose file is fine gets reset to 1 (heals the flag after the file
-        is re-imported). One stat per file — milliseconds even for
-        thousands; the full re-hash stays in package verify, on demand.
+        The startup pass is size-only (one stat per file, milliseconds
+        even for thousands). ``deep=True`` additionally re-hashes every
+        file against its catalogued SHA-256, catching same-size corruption
+        (bit rot, a bad copy, edited bytes) that a size check misses; the
+        UI exposes it as an on-demand integrity check.
+
+        A row whose file is missing, corrupt or whose size no longer
+        matches gets available=0; a row whose file is fine gets reset to
+        1 (heals the flag after the file is re-imported).
         """
         rows = self.conn.execute(
-            "SELECT id, stored_name, size_bytes, available FROM files").fetchall()
+            "SELECT id, stored_name, size_bytes, sha256, available"
+            " FROM files").fetchall()
         missing = []
         healed = []
         for row in rows:
             # Fresh disk truth, never the stored flag alone: an unsafe
             # stored_name or an unreadable stat counts as missing.
-            ok = _row_file_present(self.files_dir, row)
+            ok = _row_file_intact(self.files_dir, row, deep=deep)
             if not ok:
                 missing.append(row["id"])
             elif row["available"] != 1:
@@ -339,8 +389,10 @@ class Library:
                 self.conn.execute(
                     "UPDATE files SET available=1 WHERE id=?", (file_id,))
             db.log(self.conn, "healthcheck",
-                   f"missing={len(missing)} healed={len(healed)}")
-        # Only files actually absent from disk count as problems; a
+                   (f"deep=1 missing={len(missing)} healed={len(healed)}"
+                    if deep else
+                    f"missing={len(missing)} healed={len(healed)}"))
+        # Only files actually absent or corrupt count as problems; a
         # healed flag is good news, not a missing file.
         return len(missing)
 
@@ -571,10 +623,35 @@ class Library:
                 "sweep_skip", f"{name} (trash folder unusable, left in place)")
             return
         dest = self._trash_dest_for(name)
+        claimed_meta = None
         try:
-            os.replace(p, dest)
+            # A swept file has no catalog row, but its original filename
+            # and content hash still belong to the user. A sidecar keeps
+            # that identity on restore instead of listing it as 000001.pdf
+            # with "?" for the subject.
+            if self._internal_subdir_ok(self.trash_meta_dir):
+                self.trash_meta_dir.mkdir(parents=True, exist_ok=True)
+                if not self._internal_subdir_ok(self.trash_meta_dir):
+                    raise OSError("trash meta folder unusable")
+                claimed_meta = _try_claim_destination(
+                    self.trash_meta_dir, f"{dest.name}.json")
+                if claimed_meta is not None:
+                    _write_sidecar_atomic(claimed_meta, {
+                        "original_name": name,
+                        "stored_name": name,
+                        "size": size,
+                        "sha256": digest,
+                        "deleted_at": datetime.now().isoformat(),
+                        "swept": True,
+                    })
+            try:
+                os.replace(p, dest)
+            except OSError:
+                _unlink_quietly(claimed_meta)
+                raise
         except OSError:
-            _unlink_quietly(dest)      # only the placeholder we claimed
+            _unlink_quietly(dest)      # only the placeholders we claimed
+            _unlink_quietly(claimed_meta)
             self._log_sweep("sweep_skip", f"{name} (locked, left in place)")
             return
         self._log_sweep(
@@ -1169,6 +1246,7 @@ class Library:
                 src_file = candidate_path
 
         trash_name = ""
+        lost_meta = ""
         if src_file is not None:
             try:
                 has_file = src_file.is_file()
@@ -1236,13 +1314,24 @@ class Library:
                     _unlink_quietly(claimed_meta)
                     raise
             else:
+                # The catalogued bytes vanished behind the app's back.
+                # Keep the row removal contract, but preserve its
+                # metadata in the activity log so the user can still
+                # identify what was lost.
                 trash_name = self._planned_trash_name(src_file.name)
+                tag_names = [r[0] for r in self.conn.execute(
+                    "SELECT t.name FROM tags t JOIN file_tags ft"
+                    " ON ft.tag_id=t.id WHERE ft.file_id=?", (file_id,))]
+                lost_meta = (
+                    f" (missing on disk; subject={row['subject_name'] or ''},"
+                    f" size={row['size_bytes']}, sha256={row['sha256']},"
+                    f" tags={', '.join(tag_names)})")
                 src_file = None
 
         try:
             with self.conn:
                 self.conn.execute("DELETE FROM files WHERE id=?", (file_id,))
-                db.log(self.conn, "delete", row["original_name"])
+                db.log(self.conn, "delete", row["original_name"] + lost_meta)
         except BaseException:
             # The catalog transaction rolled back, so the row still points
             # at src_file. Put the bytes back and drop the sidecar; leaving

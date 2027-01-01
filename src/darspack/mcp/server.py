@@ -256,15 +256,19 @@ class DarsPackMcpServer:
         lib = Library(root, maintain=False)
         try:
             lib.open()
-            tables = {row[0] for row in lib.conn.execute(
-                "SELECT name FROM sqlite_master WHERE type='table' "
-                "AND name IN ('files', 'subjects')")}
+            db.check_compatibility(lib.conn)
+        except (db.ForeignCatalogError, db.CatalogNotInitialisedError) as exc:
+            lib.close()
+            raise self._not_initialised() from exc
+        except ValueError as exc:
+            lib.close()
+            raise LibraryNotInitialisedError(
+                f"catalog incompatible: {exc}; open the library in the "
+                f"desktop app first (library folder: {self.library_path})"
+            ) from exc
         except Exception as exc:
             lib.close()
             raise self._not_initialised() from exc
-        if not {"files", "subjects"} <= tables:
-            lib.close()
-            raise self._not_initialised()
         self._lib = lib
         return self._lib
 

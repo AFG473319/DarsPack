@@ -17,6 +17,42 @@ from contextlib import contextmanager
 # Keep in lockstep with SCHEMA's CHECK constraint on files.kind.
 ALLOWED_KINDS = ("جزوه", "نمونه‌سوال", "کاربرگ", "تکلیف", "سایر")
 
+#: SQLite's database-file ownership stamp (ASCII "DSPK"). Set once when
+#: DarsPack initialises a catalog and checked BEFORE any pragma that writes
+#: to the file (notably journal_mode=WAL), so pointing the app at another
+#: program's ``catalog.db`` can never mutate that database.
+CATALOG_APP_ID = 0x4453504B
+
+
+class ForeignCatalogError(ValueError):
+    """The existing catalog.db does not belong to DarsPack."""
+
+
+class CatalogNotInitialisedError(ValueError):
+    """A catalog.db exists but carries no DarsPack schema yet."""
+
+
+def _owns_catalog(conn: sqlite3.Connection) -> bool:
+    """True when `conn` is a fresh or DarsPack-owned catalog.
+
+    Legacy catalogs created before ``application_id`` was introduced have
+    app_id 0 but carry DarsPack's tables; they are adopted (and stamped by
+    ``init_schema``). Any other non-zero application_id, or any existing
+    database with tables that are not ours, is foreign and must be left
+    untouched.
+    """
+    app_id = conn.execute("PRAGMA application_id").fetchone()[0]
+    if app_id == CATALOG_APP_ID:
+        return True
+    if app_id != 0:
+        return False
+    tables = {row[0] for row in conn.execute(
+        "SELECT name FROM sqlite_master WHERE type='table'")}
+    if not tables:                       # brand-new empty database file
+        return True
+    return ({"files", "subjects"} <= tables
+            and _has_column(conn, "files", "sha256"))
+
 
 def resolve_kind(kind: object) -> str | None:
     """Map user/import kind text to a canonical ALLOWED_KINDS value, or None.
@@ -126,6 +162,12 @@ def connect(db_path) -> sqlite3.Connection:
     """
     conn = sqlite3.connect(db_path, timeout=5.0, check_same_thread=False)
     conn.row_factory = sqlite3.Row
+    # Ownership BEFORE journal_mode: switching a foreign database to WAL
+    # would mutate its header even if we closed without writing a table.
+    if not _owns_catalog(conn):
+        conn.close()
+        raise ForeignCatalogError(
+            "this catalog.db belongs to another application, not DarsPack")
     conn.execute("PRAGMA journal_mode=WAL")   # readers never block the writer
     conn.execute("PRAGMA foreign_keys=ON")
     return conn
@@ -139,13 +181,28 @@ _SCHEMA_LOCK = threading.Lock()
 
 def init_schema(conn: sqlite3.Connection) -> None:
     """Create all tables if missing, then migrate; safe to call on every open."""
-    with _SCHEMA_LOCK:
-        # executescript commits implicitly before running, so DDL and the
-        # migrations below cannot share one transaction; the lock keeps
-        # threads of this process from racing DDL against each other.
-        conn.executescript(SCHEMA)
-        conn.commit()
-    migrate(conn)
+    # On Windows a WAL checkpoint restarting -shm can make a DDL write
+    # transiently report SQLITE_READONLY even though the catalog is
+    # writable. Bound the retry around the whole idempotent setup;
+    # ownership errors are ValueError and propagate immediately.
+    for attempt in range(6):
+        try:
+            with _SCHEMA_LOCK:
+                if not _owns_catalog(conn):
+                    raise ForeignCatalogError(
+                        "this catalog.db belongs to another application, "
+                        "not DarsPack")
+                # executescript commits implicitly before running, so DDL
+                # and the migrations below cannot share one transaction;
+                # the lock keeps threads of this process from racing DDL.
+                conn.executescript(SCHEMA)
+                conn.commit()
+            migrate(conn)
+            return
+        except sqlite3.OperationalError as exc:
+            if "readonly" not in str(exc).lower() or attempt == 5:
+                raise
+            time.sleep(0.01)
 
 
 @contextmanager
@@ -190,7 +247,7 @@ def immediate_tx(conn: sqlite3.Connection):
 # each inside a transaction, and the version is bumped only after success,
 # so an interrupted migration simply re-runs on the next open.
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 
 #: activity_log rows kept; the oldest are trimmed past this bound.
 MAX_ACTIVITY_LOG_ROWS = 10000
@@ -219,13 +276,19 @@ def migrate(conn: sqlite3.Connection) -> None:
         # Fast path: a read-only version check needs no write lock. Most
         # opens are already current, so they never touch the WAL writer.
         version = conn.execute("PRAGMA user_version").fetchone()[0]
-        if version == SCHEMA_VERSION:
+        app_id = conn.execute("PRAGMA application_id").fetchone()[0]
+        if version == SCHEMA_VERSION and app_id == CATALOG_APP_ID:
             return
         if version > SCHEMA_VERSION:
             raise ValueError(
                 f"catalog schema v{version} is newer than this app "
                 f"understands (v{SCHEMA_VERSION}); update the app")
         with immediate_tx(conn):
+            # Stamp ownership under the write lock so a legacy catalog
+            # (or a fresh one whose schema was just created) is marked
+            # without racing another opener's header write.
+            if conn.execute("PRAGMA application_id").fetchone()[0] != CATALOG_APP_ID:
+                _stamp_application_id(conn)
             # Re-read under the write lock: another process or thread may
             # have finished migrating while we waited for it.
             version = conn.execute("PRAGMA user_version").fetchone()[0]
@@ -259,8 +322,73 @@ def migrate(conn: sqlite3.Connection) -> None:
                         """INSERT OR IGNORE INTO hint_votes(token, subject_id, hits, last_used)
                            SELECT token, subject_id, hits, last_used FROM hint_rules
                            WHERE subject_id IS NOT NULL AND hits > 0""")
+                if target == 4:
+                    # One stored name must never be shared by two rows:
+                    # trashing one would move the file the other still
+                    # points at. A partial index allows the legacy empty
+                    # stored_name default. If an existing catalog already
+                    # has duplicates, refuse to break startup and log it
+                    # instead — the index is skipped until repaired.
+                    dup = conn.execute(
+                        """SELECT stored_name FROM files
+                           WHERE stored_name <> ''
+                           GROUP BY stored_name HAVING COUNT(*) > 1
+                           LIMIT 1""").fetchone()
+                    if dup is None:
+                        conn.execute(
+                            "CREATE UNIQUE INDEX IF NOT EXISTS"
+                            " idx_files_stored_name ON files(stored_name)"
+                            " WHERE stored_name <> ''")
+                    else:
+                        log(conn, "migrate",
+                            "skipped stored_name unique index (duplicates)")
                 conn.execute(f"PRAGMA user_version = {target}")
                 log(conn, "migrate", f"schema v{target}")
+
+
+def _stamp_application_id(conn: sqlite3.Connection) -> None:
+    """Write the ownership stamp, riding out a Windows WAL checkpoint restart.
+
+    A WAL checkpoint restarting -shm can transiently report SQLITE_READONLY
+    on a header write even though the catalog is writable (the same reason
+    ``immediate_tx`` retries BEGIN IMMEDIATE).
+    """
+    for attempt in range(6):
+        try:
+            conn.execute(f"PRAGMA application_id = {CATALOG_APP_ID}")
+            return
+        except sqlite3.OperationalError as exc:
+            if "readonly" not in str(exc).lower() or attempt == 5:
+                raise
+            time.sleep(0.01)
+
+
+def check_compatibility(conn: sqlite3.Connection) -> None:
+    """Verify a catalog opened without maintenance is ours and current.
+
+    Background servers (LAN, MCP) open the existing catalog with
+    ``maintain=False`` so they never run schema init or the orphan sweep.
+    Without this check they would happily query a foreign or older
+    catalog, producing missing-column errors or stale writes.
+    """
+    if not _owns_catalog(conn):
+        raise ForeignCatalogError(
+            "this catalog.db belongs to another application, not DarsPack")
+    version = conn.execute("PRAGMA user_version").fetchone()[0]
+    tables = {row[0] for row in conn.execute(
+        "SELECT name FROM sqlite_master WHERE type='table'")}
+    if version == 0 and not tables:
+        raise CatalogNotInitialisedError("empty catalog file")
+    if not {"files", "subjects"} <= tables:
+        raise CatalogNotInitialisedError("catalog is missing DarsPack tables")
+    if version > SCHEMA_VERSION:
+        raise ValueError(
+            f"catalog schema v{version} is newer than this app "
+            f"understands (v{SCHEMA_VERSION}); update the app")
+    if version < SCHEMA_VERSION:
+        raise ValueError(
+            f"catalog schema v{version} is older than v{SCHEMA_VERSION}; "
+            "open the library in the desktop app first")
 
 
 def _trim_activity_log(conn: sqlite3.Connection) -> None:
