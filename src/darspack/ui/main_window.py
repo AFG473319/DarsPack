@@ -2448,7 +2448,7 @@ class MainWindow(QMainWindow):
         for row in rows:
             try:
                 self.lib.move_to_trash(row["id"])
-            except (OSError, KeyError, sqlite3.OperationalError):
+            except (OSError, KeyError, ValueError, sqlite3.DatabaseError):
                 failed.append(row["original_name"])
                 continue
             moved.append(row)
