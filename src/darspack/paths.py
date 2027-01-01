@@ -89,3 +89,37 @@ def default_library_path() -> Path:
     it falls back to ``$XDG_DATA_HOME/DarsPackLibrary``.
     """
     return user_documents_dir() / APP_DIR_NAME
+
+
+#: Folder names that indicate a third-party cloud sync client.
+_CLOUD_MARKERS = (
+    "onedrive", "dropbox", "google drive", "icloud", "nextcloud",
+    "syncthing", "pcloud", "yandex disk", "yandexdisk", "mega",
+)
+
+
+def library_location_risk(path) -> str | None:
+    """Return ``"cloud"`` / ``"removable"`` for risky library locations.
+
+    A live WAL catalog under a cloud sync client or on a USB/network
+    drive can be corrupted when the sync tool copies -wal/-shm mid-write
+    or the drive is pulled. Detection is heuristic (folder names plus
+    Windows GetDriveTypeW) and only drives a warning — never blocks use.
+    """
+    try:
+        resolved = Path(path).resolve()
+    except (OSError, ValueError):
+        return None
+    for part in resolved.parts:
+        low = part.lower()
+        if any(marker in low for marker in _CLOUD_MARKERS):
+            return "cloud"
+    if is_windows():
+        try:
+            import ctypes
+            drive = resolved.anchor
+            if drive and ctypes.windll.kernel32.GetDriveTypeW(drive) in (2, 4, 5):
+                return "removable"
+        except Exception:
+            pass
+    return None
