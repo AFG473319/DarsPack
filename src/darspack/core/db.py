@@ -28,6 +28,10 @@ class ForeignCatalogError(ValueError):
     """The existing catalog.db does not belong to DarsPack."""
 
 
+class CatalogNotInitialisedError(ValueError):
+    """A catalog.db exists but carries no DarsPack schema yet."""
+
+
 def _owns_catalog(conn: sqlite3.Connection) -> bool:
     """True when `conn` is a fresh or DarsPack-owned catalog.
 
@@ -328,6 +332,34 @@ def migrate(conn: sqlite3.Connection) -> None:
                             "skipped stored_name unique index (duplicates)")
                 conn.execute(f"PRAGMA user_version = {target}")
                 log(conn, "migrate", f"schema v{target}")
+
+
+def check_compatibility(conn: sqlite3.Connection) -> None:
+    """Verify a catalog opened without maintenance is ours and current.
+
+    Background servers (LAN, MCP) open the existing catalog with
+    ``maintain=False`` so they never run schema init or the orphan sweep.
+    Without this check they would happily query a foreign or older
+    catalog, producing missing-column errors or stale writes.
+    """
+    if not _owns_catalog(conn):
+        raise ForeignCatalogError(
+            "this catalog.db belongs to another application, not DarsPack")
+    version = conn.execute("PRAGMA user_version").fetchone()[0]
+    tables = {row[0] for row in conn.execute(
+        "SELECT name FROM sqlite_master WHERE type='table'")}
+    if version == 0 and not tables:
+        raise CatalogNotInitialisedError("empty catalog file")
+    if not {"files", "subjects"} <= tables:
+        raise CatalogNotInitialisedError("catalog is missing DarsPack tables")
+    if version > SCHEMA_VERSION:
+        raise ValueError(
+            f"catalog schema v{version} is newer than this app "
+            f"understands (v{SCHEMA_VERSION}); update the app")
+    if version < SCHEMA_VERSION:
+        raise ValueError(
+            f"catalog schema v{version} is older than v{SCHEMA_VERSION}; "
+            "open the library in the desktop app first")
 
 
 def _trim_activity_log(conn: sqlite3.Connection) -> None:
