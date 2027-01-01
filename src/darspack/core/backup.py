@@ -64,16 +64,45 @@ _RESTORE_GUIDE = """بازگردانی پشتیبان درس‌پک — راهن
   3. محتوای پشتیبان را در یک پوشه‌ی مرحله‌ای جدا باز کنید و مطمئن شوید
      catalog.db و پوشه‌ی files/ کامل کنار هم هستند (مرحله‌بندی، نه جابه‌جایی
      مستقیم وسط کتابخانه‌ی فعلی).
-  4. catalog.db (و catalog.db-wal / catalog.db-shm اگر وجود دارند) را از
-     کتابخانه پاک کنید، سپس از پوشه‌ی مرحله‌ای به ترتیب جابه‌جا کنید:
+  4. catalog.db و catalog.db-wal و catalog.db-shm را از کتابخانه پاک کنید
+     (ماندن -wal / -shm قدیمی، تراکنش‌های کهنه را روی کاتالوگ بازگردانی‌شده
+     اعمال می‌کند). سپس از پوشه‌ی مرحله‌ای به ترتیب جابه‌جا کنید:
      catalog.db، کل پوشه‌ی files/، و اگر در پشتیبان هستند settings.json
      (در ریشه‌ی کتابخانه) را جایگزین کنید. محتوای trash/ از ریشه‌ی پشتیبان
      را به files/.trash/ و محتوای trash_meta/ را به files/.trash_meta/
      کپی کنید؛ سطل زباله فقط در این دو مسیر خوانده می‌شود.
-  5. برنامه را دوباره باز کنید؛ «بررسی سلامت» در شروع، هر problem را نشان می‌دهد.
+  5. اگر کتابخانه را روی رایانه یا حساب کاربری دیگری بازگردانی می‌کنید،
+     کلید «library» در settings.json را به مسیر جدید کتابخانه تغییر دهید؛
+     در غیر این صورت برنامه در مسیر قدیم یک کتابخانه‌ی خالی می‌سازد.
+  6. برنامه را دوباره باز کنید؛ «بررسی سلامت» در شروع، هر problem را نشان می‌دهد
+     و «بررسی عمیق سلامت» در منوی بسته‌ها، اثر انگشت SHA-256 تک‌تک فایل‌ها را هم
+     بازبینی می‌کند.
 
-هشدار: بسته‌ی پشتیبان را روی همان دیسک نگه ندارید — فلش یا مسیر دیگری بهتر است.
+هشدار: بسته‌ی پشتیبان رمزگذاری نشده است و روی همان دیسک نگه داشتن آن،
+در برابر خرابی دیسک کمکی نمی‌کند — فلش یا مسیر دیگری بهتر است.
 """
+
+
+def _safe_trash_files(base: Path):
+    """Yield plain files under `base`, never following symlinks/junctions."""
+    base = Path(base)
+    try:
+        resolved_base = base.resolve()
+        for dirpath, dirnames, filenames in os.walk(base, followlinks=False):
+            dirnames[:] = [name for name in dirnames
+                           if not (Path(dirpath) / name).is_symlink()]
+            for filename in sorted(filenames):
+                p = Path(dirpath) / filename
+                try:
+                    if p.is_symlink() or not p.is_file():
+                        continue
+                    if not p.resolve().is_relative_to(resolved_base):
+                        continue
+                except OSError:
+                    continue
+                yield p
+    except OSError:
+        return
 
 
 def backup_filename(today=None, directory=None) -> str:
@@ -227,22 +256,22 @@ def backup_library(lib, out_path, progress=None) -> dict:
                         zf.write(settings, "settings.json")
                     trash_dir = Path(lib.files_dir) / ".trash"
                     if trash_dir.is_dir():
-                        for trashed in sorted(trash_dir.rglob("*")):
-                            if trashed.is_file():
-                                arc = "trash/" + trashed.relative_to(
-                                    trash_dir).as_posix()
-                                zf.write(trashed, arc)
+                        for trashed in _safe_trash_files(trash_dir):
+                            arc = "trash/" + trashed.relative_to(
+                                trash_dir).as_posix()
+                            zf.write(trashed, arc)
                     # Trash sidecars ride along so restored trash
                     # keeps its metadata; without them a restored
-                    # file would list with blank metadata.
+                    # file would list with blank metadata. Symlinks
+                    # are never followed: a planted link must not pull
+                    # an outside file into the backup.
                     trash_meta_dir = Path(lib.files_dir) / ".trash_meta"
                     if trash_meta_dir.is_dir():
-                        for sidecar in sorted(trash_meta_dir.rglob("*")):
-                            if sidecar.is_file():
-                                arc = "trash_meta/" + \
-                                    sidecar.relative_to(
-                                        trash_meta_dir).as_posix()
-                                zf.write(sidecar, arc)
+                        for sidecar in _safe_trash_files(trash_meta_dir):
+                            arc = "trash_meta/" + \
+                                sidecar.relative_to(
+                                    trash_meta_dir).as_posix()
+                            zf.write(sidecar, arc)
             finally:
                 snap_conn.close()
         # Reopen the finished archive (both halves included) before

@@ -85,13 +85,24 @@ def safe_member_path(base, stored_name) -> Path:
     return safe_stored_path(base, stored_name)
 
 
-def _row_file_present(files_dir, row) -> bool:
-    """True if the row's file really is in files/ with the catalogued size."""
+def _row_file_intact(files_dir, row, deep: bool = False) -> bool:
+    """True if the row's file is in files/ with the catalogued size (and hash)."""
     try:
         path = safe_member_path(files_dir, row["stored_name"])
-        return path.is_file() and path.stat().st_size == row["size_bytes"]
+        if (files_dir / row["stored_name"]).is_symlink():
+            return False
+        if not path.is_file() or path.stat().st_size != row["size_bytes"]:
+            return False
+        if deep and sha256_file(path) != row["sha256"]:
+            return False
+        return True
     except (OSError, ValueError, TypeError, KeyError, IndexError):
         return False
+
+
+def _row_file_present(files_dir, row) -> bool:
+    """True if the row's file really is in files/ with the catalogued size."""
+    return _row_file_intact(files_dir, row, deep=False)
 
 
 def _sidecar_text(value, fallback: str = "", max_len: int = MAX_NAME_LEN) -> str:
@@ -342,25 +353,28 @@ class Library:
             "WHERE EXISTS (SELECT 1 FROM files f WHERE f.subject_id = s.id) "
             "ORDER BY s.name").fetchall()
 
-    def health_check(self) -> int:
-        """Verify every stored file is still on disk (B1) — return how many are not.
+    def health_check(self, deep: bool = False) -> int:
+        """Verify every stored file is still on disk (B1) — return problems.
 
-        DarsPack's headline promise is «یک بار ذخیره کن، برای همیشه نگه
-        دار», but a file can vanish behind the catalog's back (bad USB
-        sync, antivirus, an over-eager cleaner). A row whose file is
-        missing or whose size no longer matches gets available=0; a row
-        whose file is fine gets reset to 1 (heals the flag after the file
-        is re-imported). One stat per file — milliseconds even for
-        thousands; the full re-hash stays in package verify, on demand.
+        The startup pass is size-only (one stat per file, milliseconds
+        even for thousands). ``deep=True`` additionally re-hashes every
+        file against its catalogued SHA-256, catching same-size corruption
+        (bit rot, a bad copy, edited bytes) that a size check misses; the
+        UI exposes it as an on-demand integrity check.
+
+        A row whose file is missing, corrupt or whose size no longer
+        matches gets available=0; a row whose file is fine gets reset to
+        1 (heals the flag after the file is re-imported).
         """
         rows = self.conn.execute(
-            "SELECT id, stored_name, size_bytes, available FROM files").fetchall()
+            "SELECT id, stored_name, size_bytes, sha256, available"
+            " FROM files").fetchall()
         missing = []
         healed = []
         for row in rows:
             # Fresh disk truth, never the stored flag alone: an unsafe
             # stored_name or an unreadable stat counts as missing.
-            ok = _row_file_present(self.files_dir, row)
+            ok = _row_file_intact(self.files_dir, row, deep=deep)
             if not ok:
                 missing.append(row["id"])
             elif row["available"] != 1:
@@ -375,8 +389,9 @@ class Library:
                 self.conn.execute(
                     "UPDATE files SET available=1 WHERE id=?", (file_id,))
             db.log(self.conn, "healthcheck",
-                   f"missing={len(missing)} healed={len(healed)}")
-        # Only files actually absent from disk count as problems; a
+                   f"deep={int(deep)} missing={len(missing)}"
+                   f" healed={len(healed)}")
+        # Only files actually absent or corrupt count as problems; a
         # healed flag is good news, not a missing file.
         return len(missing)
 
@@ -1230,6 +1245,7 @@ class Library:
                 src_file = candidate_path
 
         trash_name = ""
+        lost_meta = ""
         if src_file is not None:
             try:
                 has_file = src_file.is_file()
@@ -1297,13 +1313,24 @@ class Library:
                     _unlink_quietly(claimed_meta)
                     raise
             else:
+                # The catalogued bytes vanished behind the app's back.
+                # Keep the row removal contract, but preserve its
+                # metadata in the activity log so the user can still
+                # identify what was lost.
                 trash_name = self._planned_trash_name(src_file.name)
+                tag_names = [r[0] for r in self.conn.execute(
+                    "SELECT t.name FROM tags t JOIN file_tags ft"
+                    " ON ft.tag_id=t.id WHERE ft.file_id=?", (file_id,))]
+                lost_meta = (
+                    f" (missing on disk; subject={row['subject_name'] or ''},"
+                    f" size={row['size_bytes']}, sha256={row['sha256']},"
+                    f" tags={', '.join(tag_names)})")
                 src_file = None
 
         try:
             with self.conn:
                 self.conn.execute("DELETE FROM files WHERE id=?", (file_id,))
-                db.log(self.conn, "delete", row["original_name"])
+                db.log(self.conn, "delete", row["original_name"] + lost_meta)
         except BaseException:
             # The catalog transaction rolled back, so the row still points
             # at src_file. Put the bytes back and drop the sidecar; leaving
