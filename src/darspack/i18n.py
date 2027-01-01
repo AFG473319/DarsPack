@@ -453,6 +453,17 @@ STRINGS = {
         "err_search_failed": "جست‌وجو انجام نشد؛ دوباره تلاش کنید.",
         "pkg_too_many_members": "این بسته بیش از حد فایل دارد: {count} فایل (حداکثر {cap}).",
         "pkg_import_refused": "بسته معتبر نیست و وارد نشد.",
+        # --- data-safety hardening (append-only) ---
+        "btn_verify_library": "بررسی عمیق سلامت",
+        "backup_incomplete_title": "پشتیبان ناقص است",
+        "backup_incomplete_msg": "پشتیبان ساخته شد در «{path}»، اما {count} فایل کاتالوگ روی دیسک گم یا ناسالم بود و وارد پشتیبان نشد:\n{names}\nپیش از تکیه بر این پشتیبان، فایل‌ها یا پشتیبان قبلی را بررسی کنید.",
+        "integrity_ok": "همه‌ی {count} فایل سالم‌اند (اثر انگشت SHA-256 تأیید شد).",
+        "integrity_problems": "{count} فایل گم یا تغییر کرده است و به‌عنوان دردسترس‌نبودن علامت‌گذاری شد.",
+        "empty_catalog_title": "کاتالوگ خالی است؛ فایل‌ها نگه داشته شدند",
+        "empty_catalog_msg": "پایگاه داده در «{path}» ردیف فایلی ندارد، اما پوشه‌ی files/ هنوز فایل دارد. برای جلوگیری از از دست رفتن اطلاعات، هیچ فایلی جابه‌جا یا پاک نشد. از پوشه‌ی فعلی یک کپی امن بگیرید و سپس از پشتیبان قبلی بازگردانی کنید.",
+        "library_risk_title": "هشدار درباره‌ی محل کتابخانه",
+        "library_missing_msg": "مسیر کتابخانه‌ی تنظیم‌شده در «{path}» پیدا نشد. یک کتابخانه‌ی خالی در آنجا ساخته شد؛ اگر کتابخانه‌ی شما جای دیگری است، در تنظیمات مسیر درست را انتخاب کنید — فایل‌هایتان پاک نشده‌اند.",
+        "library_cloud_msg": "کتابخانه در مسیر همگام‌سازی ابری یا دیسک جداشدنی «{path}» قرار دارد. همگام‌سازها یا قطع ناگهانی دیسک می‌توانند به پایگاه داده آسیب بزنند؛ یک پشتیبان در فلش یا جای مطمئن نگه دارید.",
     },
     "en": {
         "app_title": "DarsPack",
@@ -895,6 +906,17 @@ STRINGS = {
         "err_search_failed": "Search failed; please try again.",
         "pkg_too_many_members": "This package has too many files: {count} (maximum {cap}).",
         "pkg_import_refused": "The package is not valid and was not imported.",
+        # --- data-safety hardening (append-only) ---
+        "btn_verify_library": "Verify library integrity",
+        "backup_incomplete_title": "Incomplete backup",
+        "backup_incomplete_msg": "A backup was created at \"{path}\", but {count} catalogued file(s) were missing or corrupt on disk and were not included:\n{names}\nCheck those files or an earlier backup before relying on this one.",
+        "integrity_ok": "All {count} files are intact (SHA-256 verified).",
+        "integrity_problems": "{count} file(s) are missing or changed and were marked unavailable.",
+        "empty_catalog_title": "Empty catalog — files preserved",
+        "empty_catalog_msg": "The database at \"{path}\" has no file rows, but files/ still holds files. Nothing was moved or deleted to prevent data loss. Take a safe copy of this folder, then restore from an earlier backup.",
+        "library_risk_title": "Library location warning",
+        "library_missing_msg": "The configured library path \"{path}\" did not exist, so an empty library was created there. If your library lives elsewhere, pick it in Settings — your files were not deleted.",
+        "library_cloud_msg": "The library is inside a cloud-synced or removable location \"{path}\". Sync tools or an unexpectedly removed drive can corrupt the catalog; keep a backup on a flash drive or another trusted location.",
     },
 }
 

@@ -879,6 +879,36 @@ class BackupWorker(QObject):
                     pass
 
 
+class IntegrityWorker(QObject):
+    """Deep (SHA-256) library integrity check off the UI thread.
+
+    `done` carries {"problems": int, "count": int} or {"error": localized}.
+    """
+
+    done = Signal(object)
+
+    def __init__(self, library_root):
+        super().__init__()
+        self.library_root = str(library_root)
+
+    @Slot()
+    def run(self) -> None:
+        lib = None
+        try:
+            lib = Library.for_background(self.library_root)
+            count = lib.conn.execute("SELECT COUNT(*) c FROM files").fetchone()["c"]
+            problems = _call_core(lib.health_check, deep=True)
+            self.done.emit({"problems": problems, "count": count})
+        except Exception as exc:
+            self.done.emit({"error": user_error_text(exc)})
+        finally:
+            if lib is not None:
+                try:
+                    lib.close()
+                except Exception:
+                    pass
+
+
 class SearchWorker(QObject):
     """Run the catalog search off the UI thread for refresh().
 

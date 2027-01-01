@@ -509,6 +509,8 @@ class MainWindow(QMainWindow):
                           self.open_exam_pack_dialog)
         self._menu_action(self.packages_menu, tr("btn_verify"), "circle-check",
                           self.verify_package)
+        self._menu_action(self.packages_menu, tr("btn_verify_library"),
+                          "circle-check", self.verify_library_integrity)
         self._menu_action(self.packages_menu, tr("btn_import_pkg"),
                           "folder-open", self.import_package)
         self._menu_action(self.packages_menu, tr("btn_backup"),
@@ -2655,10 +2657,47 @@ class MainWindow(QMainWindow):
             return
         info = result.get("info") or {}
         path = info.get("path", "")
+        missing = info.get("missing") or []
+        if missing:
+            shown = "\n".join(f"• {name}" for name in missing[:10])
+            if len(missing) > 10:
+                shown += f"\n… (+{i18n.num(len(missing) - 10)})"
+            self.statusBar().showMessage(tr("backup_incomplete_title"), 8000)
+            QMessageBox.warning(
+                self, tr("backup_incomplete_title"),
+                tr("backup_incomplete_msg").format(
+                    path=path, count=i18n.num(len(missing)), names=shown))
+            return
         self.statusBar().showMessage(
             tr("backup_done").format(path=path), 6000)
         QMessageBox.information(
             self, tr("btn_backup"), tr("backup_done").format(path=path))
+
+    def verify_library_integrity(self) -> None:
+        """Re-hash every stored file against its catalogued SHA-256."""
+        from .workers import IntegrityWorker
+        worker = IntegrityWorker(str(self.lib.root))
+        self._integrity_worker = worker
+        self.statusBar().showMessage(tr("pkg_verifying"), 3000)
+
+        def on_done(result: dict) -> None:
+            self._integrity_worker = None
+            if "error" in result:
+                QMessageBox.critical(self, APP_NAME, result["error"])
+                return
+            self.refresh()
+            if result["problems"]:
+                QMessageBox.warning(
+                    self, tr("btn_verify_library"),
+                    tr("integrity_problems").format(
+                        count=i18n.num(result["problems"])))
+            else:
+                QMessageBox.information(
+                    self, tr("btn_verify_library"),
+                    tr("integrity_ok").format(count=i18n.num(result["count"])))
+
+        worker.done.connect(on_done)
+        self._integrity_thread = start_worker(worker, parent=self)
 
     def _selected_rows(self) -> list:
         ids = set()
@@ -3278,7 +3317,9 @@ class MainWindow(QMainWindow):
                                          ("_dups_worker", "_dups_thread"),
                                          ("_pkg_worker", "_pkg_thread"),
                                          ("_search_worker", "_search_thread"),
-                                         ("_backup_worker", "_backup_thread")):
+                                         ("_backup_worker", "_backup_thread"),
+                                         ("_integrity_worker",
+                                          "_integrity_thread")):
             worker = getattr(self, worker_attr, None)
             thread = getattr(self, thread_attr, None)
             if thread is not None and thread.isRunning():
